@@ -1,120 +1,159 @@
-<p align="center">
-  <img src="assets/banner.jpg" alt="gpu-profile-triage — CUDA IMMA/INT SASS &amp; Faial Agent Skill" width="100%">
-</p>
+<div align="center">
+
+<img src="assets/banner.jpg" alt="gpu-profile-triage — CUDA IMMA/INT SASS &amp; Faial Agent Skill" width="100%">
 
 # gpu-profile-triage
 
-Standalone AI coding-agent skill, unified CUDA profiling/verification CLI (`scripts/gpu_diag.py`), self-contained Docker toolchain (`docker/`), and 348-recipe empirical knowledge base (`references/recipes/`) for zero-guessing GPU kernel optimization.
+**Evidence-gated CUDA profiling, SASS auditing, and formal verification for AI coding agents.**
 
-## Purpose & Target Pipeline
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B%20(stdlib%20only)-3776AB?style=flat-square&logo=python&logoColor=white)](#dependencies)
+[![Target: sm_89 Ada](https://img.shields.io/badge/Target-sm__89%20Ada%20%C2%B7%20IMMA%2FINT-76B900?style=flat-square&logo=nvidia&logoColor=white)](#target-scope--limitations)
+[![KB: 348 Recipes](https://img.shields.io/badge/KB-348%20Recipes-1f2937?style=flat-square)](references/recipes-index.md)
 
-`gpu-profile-triage` enforces a fail-closed profiling and verification workflow so agents and engineers stop guessing from partial profiler tables, cherry-picked benchmarks, or unverified SASS assumptions:
+[Install](#install-for-ai-agents) · [Workflow](#how-it-works) · [Dependencies](#dependencies) · [Limitations](#target-scope--limitations) · [CLI Reference](#cli--layout)
 
-- **Primary target:** `IMMA` (`s8.s8` / `u8.s8` / `s4.s4`), `BMMA` (1-bit), and `dp4a` **Pure-INT quantized pipelines** (sub-8-bit / sub-5-bit weight unpack, Ozaki-2 / CRT integer-tensor FP32 emulation, quantized KV caches, fused epilogues, and GPU-autonomous CUDA Graph loops).
-- **Hardware calibration:** SASS pipe-cycle weights (`FFMA/FADD = 1.0c`, `INT32/IMAD/I2FP = 2.0c`, `IMAD.WIDE/HI = 4.0c`, `F2I/I2F/MUFU = 8.0c` on `VQ_MUFU`), occupancy heuristics, and empirical KB cards are calibrated primarily on **consumer NVIDIA `sm_89` Ada Lovelace (RTX 4060 Ti 16 GB, 34 SMs, 288 GB/s, 165 W)**.
-- **Unified workflow (`gpu_diag.py`):**
-  1. **Capture & Scaling Floor:** `env-check`, clock-locked `nsys-capture` (`--best-of N`, CV/bimodality gate), `ncu-capture` (C++ template regex translation + auto-merge), `cost-fit` (constant vs variable ceiling + short-prompt/long-decode hardcode gate).
-  2. **Micro-Arch & SASS Analysis:** `nsys`, `ncu` (including derived warp-stall `%` on Nsight Compute 2025/2026 `--set full`), `sass-stalls`, `sass-conflicts`, `sass-verify`, `audit` (0 B stack spills, Pure-INT global+SMEM FP gate, CFG-based pointer-vs-arithmetic `IMAD.WIDE/HI` & `MUFU` offload checks), `hygiene` (LOC, ASCII, `__CUDA_ARCH__`, static bans, dead `__device__`/`inline` helpers, `jscpd` clones).
-  3. **100% Coverage Gate:** `triage` (`manifest` + 4-bucket conserved `headroom` + `advise` + `scaffold-response`) and fail-closed `check-coverage` (`F001..F0NN`).
-  4. **Formal & Cross-Rung Verification:** `faial` (DRF/BC/UA with C++ `constexpr` AST folding & warp shims), `ptxas-matrix` (`sm_61..sm_121a` zero-spill & ELF callee classification), `sanitize` (all 4 `compute-sanitizer` tools), `diff`, `ablate`, `ledger`, `proof-packet`.
+</div>
 
-## Real Limitations
+---
 
-- **Linux-first:** Host profiling and environment checks rely on Linux `/proc` & `/sys` interfaces (`/proc/sys/kernel/perf_event_paranoid`, `/sys/kernel/mm/transparent_hugepage/enabled`, `/proc/self/status`) and NVIDIA Linux CLI tools.
-- **Consumer `sm_89` Ada calibration bias:** Default Pure-INT rules, `VQ_MUFU` (`F2I`/`MUFU`) contention advice, `IMAD.WIDE/HI` vs `FFMA` cycle weights, and many KB speedups are tuned for consumer `sm_86`/`sm_89`/`sm_120` (half-rate INT32, 1:64 FP64, limited VRAM/TDP). Datacenter GPUs (`sm_80`, `sm_90a`, `sm_100a`) have different FP64/TMA/WGMMA/UMMA ratios; cross-rung `ptxas-matrix` still checks compilation, registers, and spills across `sm_61..sm_121a`, and `audit` thresholds can be tuned or verified with NCU/ablation proof.
-- **Live profiling privileges:** `ncu-capture` and `nsys-capture --clocks` require either GPU performance counter access (`NVreg_RestrictProfilingToAdminUsers=0` or `CAP_SYS_ADMIN`/root) or passwordless `sudo -n` for `ncu` and `nvidia-smi -lgc/-rgc`. Without them, static analysis (`audit`, `hygiene`, `faial`, `ptxas-matrix`, `kb-lint`, `recipes`) and offline report parsing (`nsys`, `ncu`, `triage`) still work in full.
-- **Docker dependency for formal/legacy tools:** `faial` (static DRF/BC/UA) and legacy `sm_61`/`sm_70` `ptxas-matrix` compilation require a running Docker daemon. Images are built automatically on first use from `docker/Dockerfile.*` and reused via a warm TTL pool container (`gpu_diag.py docker down` cleans up).
-- **Upstream `faial-cost` limits:** `faial-cost` cannot symbolically unroll loops whose bounds depend on thread-local runtime variables or certain C++20 lambda capture initializers; in those cases, back up clean `faial --mode drf` with `sass-conflicts` and `sanitize`.
-- **Non-CUDA backends:** KB recipes include cross-vendor notes, but `gpu_diag.py` automation (`nsys`/`ncu`/`ptxas-matrix`/`faial`/`sanitize`/`sass-verify`) is CUDA-specific.
+AI agents guess when optimizing CUDA kernels. They misread partial profiler tables, ignore spills or bank conflicts, and accept slow workarounds.
 
-## Dependencies
+`gpu-profile-triage` bundles a standalone skill (`SKILL.md`), a zero-dependency Python CLI (`scripts/gpu_diag.py`), self-building Docker containers (`docker/`), and **348 recipes** (`references/recipes/`) into one fail-closed loop.
 
-`scripts/gpu_diag.py` uses **Python standard library only** (zero `pip` dependencies).
+## What You Get
 
-| Dependency | Scope | Required? | Purpose |
-| --- | --- | --- | --- |
-| **Python >= 3.10** | Core CLI & tests | **Yes** | Runs `scripts/gpu_diag.py` and `scripts/test_gpu_diag.py` |
-| **NVIDIA CUDA Toolkit** (`nvcc`, `cuobjdump`, `nvdisasm`, `compute-sanitizer`) | Compile, SASS & Sanitizer | For CUDA gates | `audit --binary`, `sass-verify`, `ptxas-matrix` (`sm_75+`), `sanitize` |
-| **NVIDIA Driver + `nvidia-smi`** | Live GPU & clocks | For live GPU | `env-check`, GPU arch detection, `--clocks` lock/unlock |
-| **Nsight Systems (`nsys`)** | Timeline capture | For `nsys*` | `nsys-capture`, `nsys`, `cost-fit`, `diff`, `triage` |
-| **Nsight Compute (`ncu`)** | Kernel micro-arch | For `ncu*` | `ncu-capture`, `ncu`, `sass-stalls`, `sass-conflicts` |
-| **Docker** (daemon accessible) | Containers | For `faial` & legacy `ptxas` | Auto-builds `gpu-triage-faial:2024.08`, `gpu-triage-cuda-legacy:12.4` (`sm_61`/`sm_70`), optional `gpu-triage-cuda-modern:13.4` |
-| **`c++filt`** (`binutils`) | Symbol demangling | Optional | Clean C++ kernel names in `audit`/`ptxas-matrix` (graceful fallback if absent) |
-| **`jscpd`** (Node/Bun CLI) | Duplicate clone gate | Optional | `hygiene --strict` copy-paste detection (bypassable via `--no-dup-check`) |
-| **`ruff`** | Python static lint | Optional (dev/test) | Used by `test_57_ruff_static_analysis_gate_zero_errors` (skips if absent) |
+- **Clock-locked capture & parsing** — `nsys-capture` and `ncu-capture` lock GPU clocks, translate C++ template names, and derive exact warp-stall `%` on Nsight Compute 2025/2026.
+- **100% coverage gate** — `triage` groups every bottleneck into `F001..F0NN`; `check-coverage` blocks edits until every finding has a numeric disposition.
+- **SASS & Pure-INT auditing** — `audit` and `sass-verify` enforce 0 B stack spills, catch unintended FP32/FP16 global or SMEM materialization, and separate 64-bit pointer `IMAD.WIDE` from scalar math via CFG liveness.
+- **Formal & cross-arch proof** — `faial` proves data-race and bank-conflict freedom in a pooled Docker container; `ptxas-matrix` compiles across `sm_61..sm_121a`; `sanitize` runs all 4 `compute-sanitizer` tools.
 
-## Automated Installation for AI Agents
+## How It Works
 
-An AI coding agent can install and verify this skill automatically in any workspace without modifying host Python environments.
+```mermaid
+flowchart LR
+    A["1. Capture<br/>nsys / ncu / audit"] --> B["2. Triage<br/>F001..F0NN + KB"]
+    B --> C{"3. Coverage<br/>100%?"}
+    C -- No --> B
+    C -- Yes --> D["4. Edit Kernel"]
+    D --> E["5. Prove<br/>faial · ptxas · sanitize · diff"]
+```
 
-### Option A — Install as a Git Submodule in a Project (Recommended)
+Example compact output on a live kernel:
+
+```text
+NCU Report: kernel.ncu-repz (1 kernels, full)
+  [0] k_imma_gemm<128, 64> | 90.7us SM=54.5% DRAM=94.6% TC=56.6% L2=87.5% occ=24.7/33.3% regs=111 MIO=1.3%(0.29x) BC=0
+      Stalls: long_scoreboard=43.4% math_pipe_throttle=21.3% wait=12.1% barrier=6.9% | mio_pcsamp=2.46%
+PTXAS Cross-Rung Matrix: kernel.cu | PASS | 6 row(s) across 6 arch(s) (0 B stack, 0 spills)
+```
+
+---
+
+## Target Scope & Limitations
+
+> [!IMPORTANT]
+> Built for **`IMMA` / `BMMA` / `dp4a` Pure-INT pipelines** (sub-8-bit / sub-5-bit weights, Ozaki-2, quantized KV caches) and calibrated on **consumer NVIDIA `sm_89` Ada Lovelace (RTX 4060 Ti 16 GB)**.
+
+Real boundaries to know before adopting:
+
+- **Linux only** — host checks read `/proc` & `/sys` and call Linux NVIDIA CLI tools.
+- **Consumer Ada bias** — default cycle weights (`FFMA=1c`, `INT32=2c`, `IMAD.WIDE=4c`, `F2I/MUFU=8c`) and Pure-INT rules target consumer `sm_86`/`sm_89`/`sm_120`. Datacenter GPUs (`sm_80`/`sm_90a`/`sm_100a`) have different FP64/TMA/WGMMA ratios, though `ptxas-matrix` still checks spills across `sm_61..sm_121a`.
+- **Live profiling needs privileges** — `ncu-capture` and `--clocks` need either `NVreg_RestrictProfilingToAdminUsers=0` (with `--no-sudo`) or passwordless `sudo -n` for `ncu` and `nvidia-smi`. Offline trace parsing and static audits need no privileges.
+- **Docker for formal & legacy checks** — `faial` (DRF/BC/UA) and legacy `sm_61`/`sm_70` `ptxas-matrix` auto-build bundled Docker images on first run and reuse a warm TTL container.
+- **Upstream `faial-cost` limits** — loops with thread-local runtime bounds or some C++20 lambda captures cannot be unrolled symbolically; back up clean `faial --mode drf` with `sass-conflicts` and `sanitize`.
+
+---
+
+## Install for AI Agents
+
+Give an agent this block to add the skill as a git submodule and verify the host toolchain:
 
 ```bash
-# 1. Add submodule into your agent skills directory
+# 1. Add as a submodule in your repo
 git submodule add -b main https://github.com/ChezRD/gpu-profile-triage.git .agents/skills/gpu-profile-triage
 git submodule update --init --recursive .agents/skills/gpu-profile-triage
 
-# 2. Verify CLI, KB integrity, and host toolchain
+# 2. Verify KB integrity and local GPU/profiler environment
 DIAG=".agents/skills/gpu-profile-triage/scripts/gpu_diag.py"
 python3 "$DIAG" kb-lint --full
 python3 "$DIAG" env-check
 
-# 3. (Optional, if Docker is available) Pre-build self-contained Faial + CUDA 12.4 legacy images
+# 3. Optional: pre-build Faial + CUDA 12.4 Docker images (if Docker is installed)
 python3 "$DIAG" docker ensure faial cuda-legacy
 
-# 4. Run self-test suite (hardware/optional-tool tests auto-detect local GPU arch and skip cleanly if absent)
+# 4. Run self-tests (auto-detects local GPU arch; skips missing optional tools)
 python3 .agents/skills/gpu-profile-triage/scripts/test_gpu_diag.py
 ```
 
-### Option B — Standalone / Global Agent Skill Install
+<details>
+<summary><b>Standalone install, live profiling permissions &amp; Docker cleanup</b></summary>
+
+**Standalone install (no git submodule):**
 
 ```bash
-# Clone directly into your agent's global skills folder (adjust path for your agent runtime)
 SKILL_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/agent-skills/gpu-profile-triage"
 git clone --depth 1 https://github.com/ChezRD/gpu-profile-triage.git "$SKILL_DIR"
-
 python3 "$SKILL_DIR/scripts/gpu_diag.py" kb-lint --full
-python3 "$SKILL_DIR/scripts/gpu_diag.py" env-check
 ```
 
-### Optional Host Setup for Live `ncu` & Clock Locking
+**Enabling `ncu` / clock-locking without interactive passwords:**
+- Kernel module option: add `options nvidia NVreg_RestrictProfilingToAdminUsers=0` to `/etc/modprobe.d/nvidia-profiling.conf`, reboot, and pass `--no-sudo` to `ncu-capture`.
+- Or allow passwordless `sudo -n` strictly for `ncu` and `nvidia-smi` in `/etc/sudoers.d/gpu-triage`.
 
-If `env-check` or `ncu-capture` reports `ERR_NVGPUCTRPERM` or `sudo -n` errors:
-- **Either** enable non-root GPU counters in the NVIDIA kernel module (`NVreg_RestrictProfilingToAdminUsers=0` in `/etc/modprobe.d/nvidia-profiling.conf` + reboot) and pass `--no-sudo` to `ncu-capture`,
-- **Or** grant passwordless `sudo -n` strictly for `ncu` and `nvidia-smi` via `/etc/sudoers.d/gpu-triage`.
-
-To remove idle pooled Docker containers created by `faial` or `ptxas-matrix`:
+**Stopping idle pooled containers:**
 
 ```bash
-python3 "$DIAG" docker down      # stop warm pool containers
-python3 "$DIAG" docker prune     # also remove managed images if reclaiming disk space
+python3 "$DIAG" docker down    # stop warm containers
+python3 "$DIAG" docker prune   # remove managed images too
 ```
 
-## Repository Layout
+</details>
+
+---
+
+## Dependencies
+
+`scripts/gpu_diag.py` uses **Python stdlib only** — zero `pip` packages.
+
+| Tool | Needed for | Notes |
+| --- | --- | --- |
+| **Python >= 3.10** | Everything | Core CLI, KB search, unit tests |
+| **CUDA Toolkit** (`nvcc`, `cuobjdump`, `nvdisasm`, `compute-sanitizer`) | Compile, SASS & sanitizer gates | `audit --binary`, `sass-verify`, `ptxas-matrix`, `sanitize` |
+| **NVIDIA Driver + `nvidia-smi`** | Live GPU runs | `env-check`, GPU arch detection, `--clocks` |
+| **Nsight Systems (`nsys`) & Nsight Compute (`ncu`)** | Profiling | `nsys*`, `ncu*`, `sass-stalls`, `sass-conflicts`, `triage` |
+| **Docker** | Formal & legacy checks | Auto-builds `faial:2024.08`, `cuda-legacy:12.4`, optional `cuda-modern:13.4` |
+| `c++filt`, `jscpd`, `ruff` | Optional | Demangling, `hygiene` clone check, Python lint test |
+
+---
+
+## CLI & Layout
+
+<details>
+<summary><b>Subcommands (29) &amp; Repository Layout</b></summary>
+
+| Stage | Subcommands |
+| --- | --- |
+| **Environment & Capture** | `env-check`, `nsys-capture`, `ncu-capture`, `docker`, `cost-fit` |
+| **Analysis & Triage** | `nsys`, `ncu`, `sass-stalls`, `sass-conflicts`, `triage`, `manifest`, `headroom`, `advise`, `scaffold-response`, `check-coverage`, `show` |
+| **Static & Formal Gates** | `audit`, `hygiene`, `sass-verify`, `faial`, `ptxas-matrix`, `sanitize` |
+| **KB & Proof** | `recipes`, `kb-lint`, `route-sim`, `diff`, `ablate`, `ledger`, `proof-packet` |
 
 ```text
 gpu-profile-triage/
-├── SKILL.md                  # Agent skill entry point & mandatory 4-step workflow
-├── README.md                 # Project overview, limitations, dependencies & install guide
-├── LICENSE                   # MIT License
-├── assets/
-│   └── banner.jpg            # Repository header banner
-├── docker/
-│   ├── Dockerfile.faial      # Faial 2024.08 + CUDA 12.x/13.x intrinsic shims
-│   ├── Dockerfile.cuda-legacy# Minimal CUDA 12.4 AOT compiler for sm_61 / sm_70
-│   ├── Dockerfile.cuda-modern# Optional minimal CUDA 13.4 AOT compiler
-│   └── faial_shims/          # Header shims baked into the Faial image
-├── references/
-│   ├── recipes-index.md      # 348-recipe structured index (WIN / CONDITIONAL / ANTI)
-│   ├── recipes/              # 348 portable markdown optimization & hardware-reality cards
-│   ├── diagnosis-matrix.md   # Signal-to-fix lookup & measurement traps
-│   └── gpu-autonomy-and-levers.md
-└── scripts/
-    ├── gpu_diag.py           # Unified 29-subcommand CLI
-    ├── gpu_diag_lib/         # Modular capture, docker pool, faial, ptxas, hygiene, KB search
-    └── test_gpu_diag.py      # 81-test end-to-end contract & live-silicon suite
+├── SKILL.md            # Agent workflow contract
+├── README.md           # Project overview & setup
+├── LICENSE             # MIT License
+├── assets/banner.jpg   # Header banner
+├── docker/             # Faial + CUDA 12.4 / 13.4 Dockerfiles & shims
+├── references/         # 348 recipes, index, diagnosis matrix & lever tables
+└── scripts/            # gpu_diag.py, gpu_diag_lib/, 81-test suite
 ```
+
+</details>
+
+---
 
 ## License
 
-Released under the [MIT License](LICENSE).
+[MIT](LICENSE)
