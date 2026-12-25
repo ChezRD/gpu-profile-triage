@@ -1362,6 +1362,25 @@ class TriageCoverageTests(GpuDiagTestCase):
         self.assertEqual(cov_ok["summary"]["verdict_counts"].get("PROVEN_FLOOR"), 1)
         self.assertFalse(cov_ok["summary"]["ncu_omitted"])
 
+        # (7) NCU-only headroom display/reason MUST NOT print `Ref=None`, `GPU-Busy=None%`, or `GPU-busy >= 97%`,
+        #     AND MoE grouped kernels must classify as `moe.grouped` (ranking MoE recipes above `flat-k16b`).
+        r_show_adv = run_diag("show", str(out_tr / "diag_advice.json"), "--full")
+        self.assertNotIn("Ref=None", r_show_adv.stdout)
+        self.assertNotIn("GPU-Busy=None%", r_show_adv.stdout)
+        self.assertNotIn("GPU-busy >= 97%", r_show_adv.stdout)
+        self.assertIn("ncu-only", r_show_adv.stdout.lower())
+        self.assertIn("Below-50% Ceiling", r_show_adv.stdout)
+
+        adv_data = json.loads((out_tr / "diag_advice.json").read_text(encoding="utf-8"))
+        self.assertNotIn("GPU-busy >= 97%", adv_data["decision_reason"])
+        self.assertIn("NCU-ONLY", adv_data["decision_reason"])
+        chk_ops = [c["op"] for c in adv_data.get("hot_op_checklists", [])]
+        self.assertIn("moe.grouped", chk_ops, f"MoE grouped kernel must bind moe.grouped op class: {chk_ops}")
+        plan_ids = [p["id"] for p in adv_data.get("top_action_plan", [])]
+        self.assertIn("moe-masked-grouped-gemm-block-m-by-expected-m", plan_ids[:5], plan_ids[:6])
+        self.assertIn("moe-warp-match-aggregated-routing-atomics", plan_ids[:5], plan_ids[:6])
+        self.assertNotIn("flat-k16b-zero-swizzle-weight-layout-orthogonal-gemv-and-imma", plan_ids[:5])
+
         # (3a) NCU coverage continuity via same-dir overwrite + explicit `--prev-manifest` CLI flag
         mf_prev_copy = self.td / "mf_prev_with_ncu.json"
         mf_prev_copy.write_text(mf_p.read_text(encoding="utf-8"), encoding="utf-8")

@@ -884,7 +884,7 @@ _AFFINITY_RULES: list[tuple[re.Pattern[str], tuple[str, ...], dict[str, int]]] =
         re.compile(r"mufu\.tanh|tanh\.approx|ex2\.approx\.f16x2|tanh\.approx\.f16x2|mufu\.lg2|mufu\.sin|mufu\.cos|silu.*ex2"),
         (),
         {
-            "mufu-tanh-silu-vs-f16x2-split-and-lg2-offload-anti": 14,
+            "mufu-tanh-silu-vs-f16x2-split-and-lg2-offload-anti": 16,
             "epilogue-transcendental-lowering": 5,
         },
     ),
@@ -948,6 +948,17 @@ OP_ARCHITECTURAL_RECIPES: dict[str, dict[str, list[str]]] = {
         ],
         "anti": [
             "attention-decode-kernel-swap",
+        ],
+    },
+    "moe.grouped": {
+        "win": [
+            "moe-warp-match-aggregated-routing-atomics",
+            "moe-masked-grouped-gemm-block-m-by-expected-m",
+            "moe-dynamic-evict-first-and-short-k-splitk-cutoff",
+        ],
+        "anti": [
+            "m1-decode-mma-streamk-spinlock-vs-dp4a-warp-gemv-anti",
+            "imad-wide-hi-vs-ffma-int-pipe-tradeoff",
         ],
     },
     "gemm.quant": {

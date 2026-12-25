@@ -315,7 +315,16 @@ def advise_report(
         reason = "0 open findings in manifest; verify 2-turn parity & multi-context matrix diff or re-profile from Step 0."
     elif hr_false_sat:
         decision = "CONTINUE"
-        reason = "FALSE SATURATION: GPU-busy >= 97% but NCU DRAM/TC utilization is < 40% -> large kernel_excess_ms remains."
+        if (headroom or {}).get("mode") == "ncu_only":
+            lo = (headroom or {}).get("local_optimum_kernels") or []
+            lo_s = ", ".join(str(x) for x in lo[:4])
+            reason = (
+                f"NCU-ONLY LOW ROOF-CEILING (FALSE SATURATION): {len(lo)} hot kernel(s) below 50% DRAM/TC/SM ceiling"
+                + (f" ({lo_s})" if lo_s else "")
+                + " — pass `--nsys` for timeline GPU-busy & 4-bucket ms attribution."
+            )
+        else:
+            reason = "FALSE SATURATION: GPU-busy >= 97% but NCU DRAM/TC utilization is < 40% -> large kernel_excess_ms remains."
     elif has_autonomy_fail or has_spills_or_bans:
         decision = "CONTINUE"
         reason = "High-leverage system autonomy, idle-gap, PCIe, spill, or materialization defects remain; attack Tier-1/Tier-2 items in descending loss_ms."

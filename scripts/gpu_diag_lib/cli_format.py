@@ -378,6 +378,20 @@ def _print_recipes(rows: list[dict[str, Any]], total: int) -> None:
 
 
 def _print_headroom(h: dict[str, Any]) -> None:
+    if h.get("mode") == "ncu_only":
+        lo = h.get("local_optimum_kernels") or []
+        print(f"Per-Kernel Roofline Headroom (ncu-only, no --nsys timeline) | Verdict: {h.get('verdict', 'n/a')}")
+        print(
+            f"  Attainable={h.get('attainable_pct')}% | NCU-Cov={h.get('ncu_coverage_pct')}% | "
+            f"LowCeilingAlert={h.get('false_saturation_alert')} | Kernels={len(h.get('per_kernel_roofline') or [])}"
+        )
+        if lo:
+            print(f"  Below-50% Ceiling: {', '.join(str(x) for x in lo[:6])}")
+        if h.get("note"):
+            print(f"  Note: {h['note']}")
+        for w in h.get("warnings", []):
+            print(f"  [WARN] {w}")
+        return
     print(f"4-Bucket Headroom Ledger ({h.get('unit', 'ms')}, rounds={h.get('rounds')}) | Verdict: {h.get('verdict', 'n/a')}")
     unattr_ms = float(h.get("unattributed_ms") or 0.0)
     print(

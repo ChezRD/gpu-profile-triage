@@ -262,7 +262,9 @@ def classify_kernel_op(kernel_name: str) -> str | None:
         return "attention.verify"
     if re.search(r"\bgdn\b|gdn_|ssm|mamba|conv1d|recur|state_?space|delta_?net|linear_?attn|wy_|kkt_solve", s):
         return "ssm.gdn"
-    if re.search(r"gemm|gemv|imma|hmma|dp4a|q4_k|q6_k|q8_0|w8a8|w4a8|mxfp4|nvfp4|moe|ffn|mlp|proj|linear|matmul|quant", s):
+    if re.search(r"(?:^|[\W_])(?:moe|expert|router|routed)(?:$|[\W_])", s):
+        return "moe.grouped"
+    if re.search(r"gemm|gemv|imma|hmma|dp4a|q4_k|q6_k|q8_0|w8a8|w4a8|mxfp4|nvfp4|ffn|mlp|proj|linear|matmul|quant", s):
         return "gemm.quant"
     return None
 
@@ -287,7 +289,7 @@ def build_hot_op_checklists(
     for f in kernel_findings[: max(1, top_k)]:
         ev = f.get("evidence") if isinstance(f.get("evidence"), dict) else {}
         kname = str(ev.get("short_name") or ev.get("kernel") or f.get("title") or "")
-        op = str(f.get("op_class") or "") or classify_kernel_op(kname)
+        op = classify_kernel_op(kname) or str(f.get("op_class") or "")
         if not op or op not in OP_ARCHITECTURAL_RECIPES:
             continue
         grp = op_groups.setdefault(op, {"op": op, "total_impact_ms": 0.0, "kernels": [], "findings": []})
@@ -371,8 +373,8 @@ def recommend_for_finding(
 
     cat_u = str(finding.get("category") or "").upper()
     ev_f = finding.get("evidence") if isinstance(finding.get("evidence"), dict) else {}
-    kname_f = str(ev_f.get("short_name") or ev_f.get("kernel") or "")
-    op_cls = str(finding.get("op_class") or "") or (classify_kernel_op(kname_f) or "")
+    kname_f = str(ev_f.get("short_name") or ev_f.get("kernel") or finding.get("title") or "")
+    op_cls = (classify_kernel_op(kname_f) or "") or str(finding.get("op_class") or "")
     find_blob_l = f"{finding.get('title') or ''} {kname_f}".lower()
     is_kernel_microarch = cat_u.startswith(("NCU_", "FAIAL_", "HYGIENE_", "PTXAS_")) or bool(op_cls)
     mentions_spec = bool(_SPECULATIVE_FINDING_RE.search(find_blob_l))
@@ -437,10 +439,6 @@ def recommend_for_finding(
     anti_out = [x[2] for x in scored_anti[:max_anti]]
 
     # Guarantee op-level architectural WIN + ANTI recipes surface when the finding belongs to a known hot op
-    op_cls = str(finding.get("op_class") or "")
-    if not op_cls:
-        ev_f = finding.get("evidence") if isinstance(finding.get("evidence"), dict) else {}
-        op_cls = classify_kernel_op(str(ev_f.get("short_name") or ev_f.get("kernel") or "")) or ""
     if op_cls in OP_ARCHITECTURAL_RECIPES:
         by_id = {r["id"]: r for r in recipes if _backend_matches(r["backend"], backend)}
         spec = OP_ARCHITECTURAL_RECIPES[op_cls]
