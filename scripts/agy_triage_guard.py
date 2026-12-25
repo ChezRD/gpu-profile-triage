@@ -407,6 +407,12 @@ def _handle_post_tool_use(payload: dict[str, Any], art_dir: Path, ledger: dict[s
                     ledger["audit_warnings"] = []
             elif subcmd == "faial":
                 warns = [m.group(0).strip() for m in FAIAL_WARN_RE.finditer(out_text)]
+                has_specific_cost = any(
+                    re.search(r"FAIAL_COST_(?:BC_NONZERO|UA_UNCOALESCED|(?:BC|UA)_WARNING)", w)
+                    for w in warns
+                )
+                if has_specific_cost:
+                    warns = [w for w in warns if not re.match(r"EXIT\s+2\s+\[FAIAL_COST_WARNINGS\]", w)]
                 if "--allow-cost-warnings" in cmd and not failed:
                     warns = [w for w in warns if not re.search(r"FAIAL_COST_(?:BC_NONZERO|UA_UNCOALESCED)|FAIAL_COST_WARNINGS", w)]
                 faial_bad = failed or bool(FAIAL_FAIL_RE.search(out_text)) or bool(warns)

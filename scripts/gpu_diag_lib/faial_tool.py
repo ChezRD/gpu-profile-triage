@@ -89,6 +89,20 @@ _TYPE_ELEM_BYTES_MAP: dict[str, int] = {
 }
 
 
+def _parse_block_dim_threads(bdim: str) -> int | None:
+    """Return total threads per CTA from a faial `-b` spec (`128`, `[32,4]`, `32,4,1`), or None if unparseable."""
+    nums = [int(x) for x in re.findall(r"\d+", str(bdim or ""))]
+    if not nums or any(n <= 0 for n in nums):
+        return None
+    prod = 1
+    for n in nums:
+        prod *= n
+    return prod
+
+
+_LAUNCH_BOUNDS_RE = re.compile(r"\b__launch_bounds__\s*\(\s*(\d+)\b")
+
+
 def _type_elem_bytes(t_obj: Any) -> int | None:
     """Return element byte width for a Clang AST type object/qualType, stripping qualifiers, pointers, and array extents."""
     raw = str(t_obj.get("qualType") or t_obj.get("name") or "") if isinstance(t_obj, dict) else str(t_obj or "")
@@ -542,12 +556,42 @@ def fold_cu_to_json_ast(
     kernel_params: set[str] = set()
     kernel_mem_widths: dict[str, dict[str, Any]] = {}
     kernel_mutable_loop_vars: dict[str, list[str]] = {}
+    kernel_launch_bounds: dict[str, int] = {}
+    kernel_names_present: set[str] = set()
+    _src_lines_cache: dict[str, list[str]] = {}
+
+    def _extract_launch_bounds(nd: dict[str, Any]) -> int | None:
+        loc = nd.get("loc") or {}
+        fpath = str(loc.get("file") or "")
+        line_no = loc.get("line")
+        if not fpath or not isinstance(line_no, int) or line_no <= 0:
+            return None
+        lines = _src_lines_cache.get(fpath)
+        if lines is None:
+            try:
+                lines = Path(fpath).read_text(encoding="utf-8", errors="ignore").splitlines()
+            except OSError:
+                lines = []
+            _src_lines_cache[fpath] = lines
+        if not lines:
+            return None
+        lo = max(0, line_no - 3)
+        hi = min(len(lines), line_no + 1)
+        snippet = "\n".join(lines[lo:hi])
+        m_lb = _LAUNCH_BOUNDS_RE.search(snippet)
+        return int(m_lb.group(1)) if m_lb else None
 
     def _collect_kernel_meta(node: Any) -> None:
         if not isinstance(node, dict):
             return
         if _is_global_fn(node):
             kn = str(node.get("name") or "").strip()
+            if kn:
+                kernel_names_present.add(kn)
+                lb_val = _extract_launch_bounds(node)
+                if lb_val is not None and lb_val > 0:
+                    prev_lb = kernel_launch_bounds.get(kn)
+                    kernel_launch_bounds[kn] = min(prev_lb, lb_val) if prev_lb is not None else lb_val
             smem_bytes: set[int] = set()
             smem_decl_count = 0
             has_narrow_ptr_cast = False
@@ -656,6 +700,8 @@ def fold_cu_to_json_ast(
         "kernel_params": sorted(kernel_params),
         "kernel_mem_widths": kernel_mem_widths,
         "kernel_mutable_loop_vars": kernel_mutable_loop_vars,
+        "kernel_launch_bounds": kernel_launch_bounds,
+        "kernel_names_present": sorted(kernel_names_present),
     }
     return ast, meta
 
@@ -840,7 +886,10 @@ def run_faial(
                 if kname in table:
                     return table[kname]
                 base = kname.split("<", 1)[0].strip()
-                return table.get(base)
+                if base in table:
+                    return table[base]
+                short = base.split("::")[-1].strip()
+                return table.get(short)
 
             def _run_cost_helper(metric_name: str, extra_flags: list[str], exec_env_in: dict[str, str]) -> dict[str, dict[str, Any]]:
                 """Run a fast auxiliary `faial-cost` pass (e.g. --warp-size 8/16 or --metric count) on the cached AST."""
@@ -883,6 +932,22 @@ def run_faial(
                         cost_results[m] = {"verdict": "PARSE_ERROR", "exit_code": 2, "max_numeric_cost": None, "kernels": [], "warnings": [], "elapsed_ms": elapsed_ms}
                     continue
 
+                lb_tbl = (ast_meta or {}).get("kernel_launch_bounds") or {}
+                k_present = (ast_meta or {}).get("kernel_names_present") or []
+                req_threads = _parse_block_dim_threads(str(block_dim))
+                eff_block_dim = str(block_dim)
+                if req_threads is not None and k_present:
+                    present_lbs = [lb_tbl.get(kn) for kn in k_present]
+                    if all(isinstance(v, int) and 0 < v < req_threads for v in present_lbs) and len(set(present_lbs)) == 1:
+                        eff_lb = int(present_lbs[0])
+                        eff_block_dim = str(eff_lb)
+                        note_lb = (
+                            f"Launch-bounds clamp: {', '.join(k_present[:3])} declares __launch_bounds__({eff_lb}) "
+                            f"< requested -b {block_dim}; analyzing at -b {eff_lb}."
+                        )
+                        if note_lb not in all_notes:
+                            all_notes.append(note_lb)
+
                 exec_env = {
                     "LD_LIBRARY_PATH": "/opt/faial/lib",
                     "PATH": f"{work_dir}:/opt/faial/bin:/usr/local/bin:/usr/bin:/bin",
@@ -893,7 +958,7 @@ def run_faial(
                     prog = "/opt/faial/bin/faial-drf"
                     tool_args = [
                         f"--cu-to-json={cat_shim}",
-                        "-b", str(block_dim),
+                        "-b", eff_block_dim,
                         "--ignore-warp-ops",
                         "--opaque-calls=skip-without-arrays",
                         "--assume-delin",
@@ -918,7 +983,7 @@ def run_faial(
                     prog = "/opt/faial/bin/faial-cost"
                     tool_args = [
                         "--metric", m,
-                        "-b", str(block_dim),
+                        "-b", eff_block_dim,
                         "--json",
                     ]
                     if m == "bc":
@@ -955,6 +1020,95 @@ def run_faial(
                         parsed_rejected.extend(r for r in obj["rejected"] if isinstance(r, dict))
 
                 if is_drf:
+                    # Mixed-launch-bounds DRF re-verification: if a multi-kernel file was run at `-b 128`
+                    # and a kernel declaring `__launch_bounds__(32)` reported a race/error (e.g. impossible
+                    # thread t1=(32,0,0)), re-verify that kernel at its real `-b 32` before reporting races.
+                    eff_threads = _parse_block_dim_threads(eff_block_dim)
+                    if eff_threads is not None and lb_tbl and parsed_kernels and not timed_out and rc == 0:
+                        reverify_by_lb: dict[int, set[str]] = {}
+                        for k_ent in parsed_kernels:
+                            kn_i = str(k_ent.get("kernel_name") or k_ent.get("name") or "")
+                            st_i = str(k_ent.get("status") or "").lower()
+                            has_issue = bool(k_ent.get("errors") or k_ent.get("races") or (st_i and st_i not in ("drf", "ok", "pass")))
+                            if not has_issue or not kn_i:
+                                continue
+                            k_lb = _lookup_kmeta(lb_tbl, kn_i)
+                            if isinstance(k_lb, int) and 0 < k_lb < eff_threads:
+                                reverify_by_lb.setdefault(k_lb, set()).add(kn_i.split("<", 1)[0].split("::")[-1].strip())
+                        if reverify_by_lb:
+                            try:
+                                base_ast = json.loads(json_path.read_text(encoding="utf-8"))
+                            except Exception:
+                                base_ast = None
+                            if isinstance(base_ast, dict):
+                                def _keep_only_bases(nd: Any, keep_set: set[str]) -> Any:
+                                    if not isinstance(nd, dict):
+                                        return nd
+                                    if "inner" in nd and isinstance(nd["inner"], list):
+                                        kept_in = []
+                                        for ch in nd["inner"]:
+                                            if (
+                                                isinstance(ch, dict)
+                                                and ch.get("kind") == "FunctionDecl"
+                                                and any(isinstance(a, dict) and a.get("kind") == "CUDAGlobalAttr" for a in (ch.get("inner") or []))
+                                            ):
+                                                nm = str(ch.get("name") or "")
+                                                if nm not in keep_set:
+                                                    continue
+                                            pr = _keep_only_bases(ch, keep_set)
+                                            if (
+                                                isinstance(pr, dict)
+                                                and pr.get("kind") == "FunctionTemplateDecl"
+                                                and not any(isinstance(s, dict) and s.get("kind") == "FunctionDecl" for s in (pr.get("inner") or []))
+                                            ):
+                                                continue
+                                            kept_in.append(pr)
+                                        nd = {**nd, "inner": kept_in}
+                                    return nd
+
+                                replacements: dict[str, dict[str, Any]] = {}
+                                for k_lb, base_names in reverify_by_lb.items():
+                                    sub_ast = _keep_only_bases(base_ast, base_names)
+                                    sub_json = work_dir / f"ast_drf_lb_{k_lb}.json"
+                                    sub_json.write_text(json.dumps(sub_ast), encoding="utf-8")
+                                    sub_env = {**exec_env, "GD_PRECOMPUTED_JSON": str(sub_json)}
+                                    sub_args = list(tool_args)
+                                    bi = sub_args.index("-b")
+                                    sub_args[bi + 1] = str(k_lb)
+                                    try:
+                                        sub_p = run_cmd(session.exec_argv(prog, sub_args, env=sub_env), timeout=timeout_secs)
+                                        if sub_p.returncode == 0:
+                                            sub_comb = (sub_p.stdout or "") + "\n" + (sub_p.stderr or "")
+                                            for sub_obj in parse_mixed_json_objects(sub_comb):
+                                                for sk in (sub_obj.get("kernels") or []):
+                                                    if isinstance(sk, dict):
+                                                        skn = str(sk.get("kernel_name") or sk.get("name") or "")
+                                                        if skn:
+                                                            replacements[skn] = sk
+                                    except Exception:
+                                        continue
+                                if replacements:
+                                    new_parsed: list[dict[str, Any]] = []
+                                    for k_ent in parsed_kernels:
+                                        kn_i = str(k_ent.get("kernel_name") or k_ent.get("name") or "")
+                                        if kn_i in replacements:
+                                            rep_k = replacements[kn_i]
+                                            k_lb = _lookup_kmeta(lb_tbl, kn_i)
+                                            rep_st = str(rep_k.get("status") or "").lower()
+                                            rep_ok = not (rep_k.get("errors") or rep_k.get("races")) and (not rep_st or rep_st in ("drf", "ok", "pass"))
+                                            if rep_ok:
+                                                note_rv = (
+                                                    f"Launch-bounds re-verify: {kn_i} declares __launch_bounds__({k_lb}) "
+                                                    f"< -b {eff_block_dim}; re-verified at -b {k_lb} -> DRF PASS "
+                                                    f"(eliminated impossible tid >= {k_lb} witness)."
+                                                )
+                                                if note_rv not in all_notes:
+                                                    all_notes.append(note_rv)
+                                            new_parsed.append(rep_k)
+                                        else:
+                                            new_parsed.append(k_ent)
+                                    parsed_kernels = new_parsed
+
                     races: list[str] = []
                     race_witnesses: list[dict[str, Any]] = []
                     unknowns_found: list[str] = []

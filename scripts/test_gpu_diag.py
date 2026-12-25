@@ -6814,6 +6814,62 @@ static inline void host_prof_wrap() {
         self.assertIn("loop-carried mutable state", r_mut.stdout)
         self.assertIn("step & 1", r_mut.stdout)
 
+    def test_86_faial_launch_bounds_auto_clamp_and_mixed_reverify(self) -> None:
+        """Faial reads __launch_bounds__(N) from source to avoid impossible tid>=N ghost races while still catching real races at -b N."""
+        from gpu_diag_lib.docker_tool import docker_daemon_ready  # noqa: PLC0415
+        if not docker_daemon_ready()[0]:
+            self.skipTest("Docker daemon unavailable")
+
+        # Mixed-launch-bounds file: k_warp32 has __launch_bounds__(32) and indexes by `tid & 31`
+        # (ghost race t1=32 vs t2=0 if run at -b 128, but 100% DRF at -b 32); k_cta128 runs at 128.
+        cu_mix = self.td / "k_mixed_lb.cu"
+        cu_mix.write_text(
+            "#include <cuda_runtime.h>\n"
+            "namespace ns_lb {\n"
+            "__global__ __launch_bounds__(32) void k_warp32_ok(const int* in, int* out) {\n"
+            "    int lane = threadIdx.x & 31;\n"
+            "    out[lane] = in[lane];\n"
+            "}\n"
+            "}\n"
+            "__global__ __launch_bounds__(128) void k_cta128_ok(const int* in, int* out) {\n"
+            "    __shared__ int sm[128];\n"
+            "    int tid = threadIdx.x;\n"
+            "    sm[tid] = in[tid];\n"
+            "    __syncthreads();\n"
+            "    out[tid] = sm[tid];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        # 1) Single-kernel isolation with -b 128 auto-clamps to -b 32
+        out_single = self.td / "lb_single.json"
+        r_single = run_diag(
+            "faial", str(cu_mix), "--mode", "all", "-b", "128", "--kernel", "k_warp32_ok", "--out", str(out_single), check=False,
+        )
+        self.assertEqual(r_single.returncode, 0, r_single.stdout + r_single.stderr)
+        d_single = json.loads(out_single.read_text(encoding="utf-8"))
+        self.assertTrue(any("Launch-bounds clamp" in n and "32" in n for n in d_single["notes"]), d_single["notes"])
+
+        # 2) Full mixed-launch-bounds file with -b 128 re-verifies k_warp32_ok at -b 32 and PASSES
+        out_mix = self.td / "lb_mix.json"
+        r_mix = run_diag("faial", str(cu_mix), "--mode", "drf", "-b", "128", "--out", str(out_mix), check=False)
+        self.assertEqual(r_mix.returncode, 0, r_mix.stdout + r_mix.stderr)
+        d_mix = json.loads(out_mix.read_text(encoding="utf-8"))
+        self.assertTrue(any("Launch-bounds re-verify" in n and "k_warp32_ok" in n for n in d_mix["notes"]), d_mix["notes"])
+
+        # 3) A REAL race inside a __launch_bounds__(32) kernel MUST STILL FAIL CLOSED at -b 128!
+        cu_real = self.td / "k_lb32_real_race.cu"
+        cu_real.write_text(
+            "#include <cuda_runtime.h>\n"
+            "__global__ __launch_bounds__(32) void k_warp32_racy(const int* in, int* out) {\n"
+            "    int lane = threadIdx.x & 15;\n"
+            "    out[lane] = in[threadIdx.x];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_real = run_diag("faial", str(cu_real), "--mode", "drf", "-b", "128", check=False)
+        self.assertEqual(r_real.returncode, 1, f"Real race inside __launch_bounds__(32) MUST fail closed!\n{r_real.stdout}")
+        self.assertIn("FAIAL_DRF_RACE", r_real.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
