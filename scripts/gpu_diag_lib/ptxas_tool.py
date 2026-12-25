@@ -561,14 +561,26 @@ _COMPILE_NOISE_LINE_RE = re.compile(
 )
 
 
+_INLINE_MANGLED_RE = re.compile(r"\b(_Z[A-Za-z0-9_]+)\b")
+
+
+def _demangle_inline_text(text: str) -> str:
+    """Replace embedded Itanium C++ mangled symbols (`_Z...`) with short demangled names."""
+    found = _INLINE_MANGLED_RE.findall(text)
+    if not found:
+        return text
+    dmap = _demangle_symbols(found)
+    return _INLINE_MANGLED_RE.sub(lambda m: dmap.get(m.group(1), m.group(1)), text)
+
+
 def _extract_compile_error_snippet(stderr: str, stdout: str, max_lines: int = 4) -> str:
     """Prioritize real compiler/ptxas error lines over trailing nvcc Remark/summary boilerplate."""
     raw_lines = [ln.strip() for ln in ((stderr or "") + "\n" + (stdout or "")).splitlines() if ln.strip()]
     err_lines = [ln for ln in raw_lines if _COMPILE_ERR_LINE_RE.search(ln) and not _COMPILE_NOISE_LINE_RE.search(ln)]
     if err_lines:
-        return " ; ".join(err_lines[:max_lines])
+        return _demangle_inline_text(" ; ".join(err_lines[:max_lines]))
     clean = [ln for ln in raw_lines if not _COMPILE_NOISE_LINE_RE.search(ln)]
-    return " ; ".join((clean or raw_lines)[-max_lines:])
+    return _demangle_inline_text(" ; ".join((clean or raw_lines)[-max_lines:]))
 
 
 def run_ptxas_matrix(
@@ -692,6 +704,7 @@ def run_ptxas_matrix(
 
                 if res.returncode != 0:
                     err_snip = _extract_compile_error_snippet(res.stderr or "", res.stdout or "")
+                    fail_dmap = _demangle_symbols([e["kernel"] for e in entries]) if entries else {}
                     extra_viols: list[str] = []
                     max_stk = max((e["stack_bytes"] for e in entries), default=0)
                     max_spl_st = max((e["spill_stores"] for e in entries), default=0)
@@ -702,14 +715,18 @@ def run_ptxas_matrix(
                         extra_viols.append(f"SPILL(st={max_spl_st}B,ld={max_spl_ld}B)")
                     extra_viols.append(f"COMPILE_FAILED(rc={res.returncode})")
                     failures.append(f"{arch} ({tc_label}): {', '.join(extra_viols)} | {err_snip}")
+                    single_mangled = entries[0]["kernel"] if len(entries) == 1 else ""
+                    single_display = fail_dmap.get(single_mangled, single_mangled) if single_mangled else "<compile_error>"
                     rows.append({
                         "arch": arch, "toolchain": tc_label,
-                        "kernel": entries[0]["kernel"] if len(entries) == 1 else "<compile_error>",
+                        "kernel": single_display,
+                        "kernel_mangled": single_mangled,
                         "regs": entries[0]["regs"] if len(entries) == 1 else 0,
                         "stack_bytes": max_stk, "spill_stores": max_spl_st, "spill_loads": max_spl_ld,
                         "static_smem_bytes": entries[0]["static_smem_bytes"] if len(entries) == 1 else 0,
                         "stl": 0, "ldl": 0, "calls": 0,
-                        "exit_trampolines": 0, "ptxas_warnings": warns,
+                        "exit_trampolines": 0,
+                        "ptxas_warnings": [_demangle_inline_text(w) for w in warns],
                         "violations": extra_viols,
                         "elapsed_ms": elapsed_ms,
                     })
@@ -739,7 +756,7 @@ def run_ptxas_matrix(
                 if not entries:
                     failures.append(f"{arch}: 0 entry kernels found in ptxas output")
                 if warns:
-                    failures.append(f"{arch}: PTXAS_WARNINGS({len(warns)}) | {warns[0][:160]}")
+                    failures.append(f"{arch}: PTXAS_WARNINGS({len(warns)}) | {_demangle_inline_text(warns[0])[:160]}")
                 demangled_map = _demangle_symbols([e["kernel"] for e in entries])
                 for ent in entries:
                     mangled_k = ent["kernel"]

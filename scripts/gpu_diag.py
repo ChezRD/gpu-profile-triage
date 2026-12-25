@@ -5062,16 +5062,18 @@ def _print_advice(rep: dict[str, Any], full: bool = False) -> None:
 
 
 def _print_ptxas_matrix(data: dict[str, Any], full: bool = False, kernel_regex: str | None = None) -> None:
+    from gpu_diag_lib.ptxas_tool import _demangle_inline_text
     kpat = re.compile(kernel_regex) if kernel_regex else None
     all_rows = data.get("rows") or []
     rows = [r for r in all_rows if (not kpat or kpat.search(str(r.get("kernel", ""))) or kpat.search(str(r.get("kernel_mangled", ""))))]
-    failures = data.get("failures") or []
+    failures = [_demangle_inline_text(str(f)) for f in (data.get("failures") or [])]
     if kpat:
-        failures = [f for f in failures if kpat.search(str(f))]
+        failures = [f for f in failures if kpat.search(f)]
     status = "PASS" if data.get("passed") else f"FAIL ({len(failures)} failure(s))"
 
     def _fmt_row(r: dict[str, Any]) -> str:
-        kn = r["kernel"] if full else _compact_kname(r["kernel"], 48)
+        raw_k = _demangle_inline_text(str(r["kernel"]))
+        kn = raw_k if full else _compact_kname(raw_k, 48)
         viol = f" [FAIL: {','.join(r['violations'])}]" if r.get("violations") else ""
         bar_s = f" bar={r['barriers']}" if r.get("barriers") is not None else ""
         ni_n = int(r.get("noinline_allowed_calls") or 0)

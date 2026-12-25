@@ -5843,6 +5843,33 @@ static inline void host_prof_wrap() {
         self.assertIn("torch/extension.h: No such file or directory", snip)
         self.assertNotIn("Remark: The warnings can be suppressed", snip)
 
+        # Embedded Itanium _Z... symbols inside ptxas error snippets MUST be demangled cleanly
+        ptxas_spill_err = (
+            "ptxas error   : Local memory used for function '_ZN8moe_demo25k_moe_grouped_dp4a_blk128EPKaPKfPfiii', size of stack frame: 24 bytes\n"
+            "ptxas error   : Registers are spilled to local memory in function '_ZN8moe_demo25k_moe_grouped_dp4a_blk128EPKaPKfPfiii', 20 bytes spill stores, 36 bytes spill loads\n"
+        )
+        snip_dm = _extract_compile_error_snippet(ptxas_spill_err, "")
+        self.assertNotIn("_ZN8moe_demo", snip_dm, snip_dm)
+        self.assertIn("moe_demo::k_moe_grouped_dp4a_blk128", snip_dm, snip_dm)
+        self.assertIn("24 bytes", snip_dm)
+        self.assertIn("20 bytes spill stores", snip_dm)
+
+        # `show` on ptxas_matrix JSON with legacy mangled failure strings also demangles inline
+        ptx_m_j = self.td / "ptxas_mangled_fail_75.json"
+        ptx_m_j.write_text(json.dumps({
+            "kind": "ptxas_matrix", "source": "demo.cu", "passed": False, "row_count": 1,
+            "rows": [{
+                "arch": "sm_80", "kernel": "_ZN8moe_demo25k_moe_grouped_dp4a_blk128EPKaPKfPfiii",
+                "regs": 64, "stack_bytes": 24, "spill_stores": 20, "spill_loads": 36,
+                "stl": 0, "ldl": 0, "static_smem_bytes": 0, "ctas_per_sm": 8, "occupancy_pct": 50.0,
+                "violations": ["STACK(24B)", "COMPILE_FAILED(rc=255)"],
+            }],
+            "failures": ["sm_80 (host_nvcc): STACK(24B) | " + ptxas_spill_err.splitlines()[0]],
+        }), encoding="utf-8")
+        r_ptx_sh = run_diag("show", str(ptx_m_j))
+        self.assertNotIn("_ZN8moe_demo", r_ptx_sh.stdout, r_ptx_sh.stdout)
+        self.assertIn("moe_demo::k_moe_grouped_dp4a_blk128", r_ptx_sh.stdout, r_ptx_sh.stdout)
+
     # 76. Unused SM/TMU/SIMD32 pipes + BMMA bit-plane crossover & Dual-CE DMA overlap KB routing
     def test_76_unused_pipes_simd32_bmma_crossover_and_dual_ce_kb(self) -> None:
         expected_ids = [
