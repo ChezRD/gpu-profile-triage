@@ -99,6 +99,13 @@ _DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "mmproj": ("vision", "vit", "lent-vram", "streaming", "multimodal"),
     "nvfp4": ("e2m1", "ue4m3", "two-limb", "limb", "fp16"),
     "v-skip": ("sparsity", "softmax", "decode", "attention", "anti"),
+    "qjl": ("turboquant", "polarquant", "fwht", "kv-cache", "residual"),
+    "turboquant": ("qjl", "polarquant", "fwht", "kv-cache", "rotated"),
+    "batch-invariant": ("determinism", "split_size", "split-kv", "reproducible", "ulp"),
+    "rescaling": ("softmax", "conditional", "flashattention", "exp2", "sfu"),
+    "piecewise": ("cudagraph", "graph_pool", "execupdate", "vram", "buckets"),
+    "page-first": ("layer-first", "hicache", "offload", "dma", "coalescing"),
+    "dbo": ("tbo", "alltoall", "shared-expert", "overlap", "ep"),
 }
 
 _VALID_VERDICTS = frozenset({"WIN", "CONDITIONAL", "ANTI"})

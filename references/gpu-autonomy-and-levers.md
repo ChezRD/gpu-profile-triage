@@ -109,7 +109,7 @@ Before editing or certifying any attention decode/verify/MTP kernel, verify all 
 
 ## 4. Automated Recipe Lookup & Advisory
 
-Query all **356 curated `WIN`/`CONDITIONAL`/`ANTI` recipes** directly by operator, bottleneck, or profile manifest:
+Query all **363 curated `WIN`/`CONDITIONAL`/`ANTI` recipes** directly by operator, bottleneck, or profile manifest:
 ```bash
 DIAG="<path-to-gpu-profile-triage>/scripts/gpu_diag.py"
 python3 "$DIAG" advise /tmp/diag_manifest.json --backend cuda

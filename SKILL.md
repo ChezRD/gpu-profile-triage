@@ -93,4 +93,4 @@ Fix top-down by descending `loss_ms` after `check-coverage == 0` (always edit `.
 ## Full Reference Docs (Read On Demand)
 - **[references/gpu-autonomy-and-levers.md](references/gpu-autonomy-and-levers.md)** — GPU autonomy patterns, Pure-INT/Ozaki-2/3/bit-trick catalog, SASS `IMAD` cycle table, Dense/MoE/Hybrid lever matrix.
 - **[references/diagnosis-matrix.md](references/diagnosis-matrix.md)** — Full `nsys`/`ncu` signal-to-fix lookup, bare-metal rules, measurement traps.
-- **[references/recipes-index.md](references/recipes-index.md)** — 356 `WIN`/`CONDITIONAL`/`ANTI` recipes (query via `gpu_diag.py recipes` / `advise` / `triage --read-recipes`).
+- **[references/recipes-index.md](references/recipes-index.md)** — 363 `WIN`/`CONDITIONAL`/`ANTI` recipes (query via `gpu_diag.py recipes` / `advise` / `triage --read-recipes`).
