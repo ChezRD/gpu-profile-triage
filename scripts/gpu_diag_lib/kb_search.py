@@ -91,6 +91,14 @@ _DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "belady": ("route-sim", "lru", "heat", "cache", "moe"),
     "pruning": ("tree", "draft", "budgeting", "cold", "moe"),
     "budgeting": ("moe-spec", "coprune", "pruning", "cold", "moe"),
+    "btrfs": ("zstd", "nodatacow", "chattr", "o_direct", "nvme"),
+    "zstd": ("btrfs", "nodatacow", "chattr", "o_direct", "compression"),
+    "nodatacow": ("btrfs", "chattr", "zstd", "o_direct", "cow"),
+    "tmpfs": ("o_direct", "einval", "mincore", "nvme", "cgroup"),
+    "p2p": ("posted-write", "iommu", "acs", "all-reduce", "pcie"),
+    "mmproj": ("vision", "vit", "lent-vram", "streaming", "multimodal"),
+    "nvfp4": ("e2m1", "ue4m3", "two-limb", "limb", "fp16"),
+    "v-skip": ("sparsity", "softmax", "decode", "attention", "anti"),
 }
 
 _VALID_VERDICTS = frozenset({"WIN", "CONDITIONAL", "ANTI"})
