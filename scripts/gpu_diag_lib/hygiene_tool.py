@@ -310,6 +310,380 @@ _SMEM_0BC_OK_RE = re.compile(r"SMEM_0BC_PROVEN\s*\(\s*proof\s*=\s*[^)]{15,}\)")
 _LANE_IDX_RE = re.compile(r"\b(?:tid|lane|threadIdx\.x|tx|lx|lt)\b")
 _SWIZZLE_HINT_RE = re.compile(r"\^|\bswz\b|swizzle|_xor\b", re.I)
 
+_SYNC_ASM_OK_RE = re.compile(r"SYNC_ASM_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
+_SYNC_MASK_OK_RE = re.compile(r"SYNC_MASK_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
+_SYNC_BAR_OK_RE = re.compile(r"SYNC_BAR_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
+_SYNC_MBAR_OK_RE = re.compile(r"SYNC_MBAR_LOOP_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
+_COOP_LAUNCH_OK_RE = re.compile(r"COOP_LAUNCH_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
+_ASM_KW_RE = re.compile(r"\b(?:__)?asm(?:__)?\b")
+_PTX_SYNC_INSN_RE = re.compile(
+    r"\b(?:bar(?:\.cta)?\.(?:sync|arrive|red)|barrier(?:\.(?:cta|cluster))?\.(?:sync|arrive)"
+    r"|bar\.warp\.sync|cp\.async\.(?:wait_group|wait_all)|mbarrier\.\w+"
+    r"|fence\.(?:proxy|mbarrier_init|sc|acq_rel)|membar\.\w+)\b"
+)
+_PTX_NAMED_BAR_LIT_RE = re.compile(
+    r"\b(?:bar|barrier(?:\.cta)?)\.(sync|arrive)(?:\.aligned)?\s+(\d+)(?:\s*,\s*(\d+))?\s*;"
+)
+_LEGACY_WARP_OP_RE = re.compile(
+    r"(?<![A-Za-z0-9_.>])__(?:shfl|shfl_up|shfl_down|shfl_xor|ballot|any|all)\s*\("
+)
+_ACTIVEMASK_COLLECTIVE_RE = re.compile(
+    r"\b(?:__shfl(?:_up|_down|_xor)?_sync|__ballot_sync|__any_sync|__all_sync"
+    r"|__match_(?:any|all)_sync|__reduce_(?:add|min|max|and|or|xor)_sync|__syncwarp)"
+    r"\s*\(\s*__activemask\s*\(\s*\)"
+)
+_MBAR_TRY_WAIT_RE = re.compile(r"\bmbarrier\.try_wait\b|\bptx::mbarrier_try_wait\b")
+_VOLATILE_VAR_DECL_RE = re.compile(
+    r"\bvolatile\s+(?:const\s+)?[A-Za-z_][A-Za-z0-9_:<>\s]*\*+\s*([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+_GRID_SYNC_CALL_RE = re.compile(
+    r"\b(?:this_grid\s*\(\s*\)\s*\.sync|grid\.sync|cooperative_groups::sync)\s*\("
+)
+
+
+def _mask_cpp_comments_only(src: str) -> str:
+    """Replace // and /* ... */ comments with spaces while preserving string literals, offsets, and newlines."""
+    n = len(src)
+    out = list(src)
+    i = 0
+    while i < n:
+        ch = src[i]
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            out[i] = " "
+            out[i + 1] = " "
+            i += 2
+            while i < n and src[i] != "\n":
+                out[i] = " "
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            out[i] = " "
+            out[i + 1] = " "
+            i += 2
+            while i < n:
+                if src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    out[i] = " "
+                    out[i + 1] = " "
+                    i += 2
+                    break
+                if src[i] != "\n":
+                    out[i] = " "
+                i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            while i < n:
+                if src[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if src[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        i += 1
+    return "".join(out)
+
+
+def _extract_balanced_paren(src: str, open_idx: int) -> int:
+    """Return index of matching `)` for `(` at `open_idx`, skipping strings; -1 if unbalanced."""
+    n = len(src)
+    depth = 0
+    i = open_idx
+    while i < n:
+        ch = src[i]
+        if ch in ('"', "'"):
+            q = ch
+            i += 1
+            while i < n:
+                if src[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if src[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _split_asm_sections(inner: str) -> list[str]:
+    """Split extended asm(...) body on top-level `:` separators (ignoring colons inside strings/parens)."""
+    sections: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch in ('"', "'"):
+            q = ch
+            cur.append(ch)
+            i += 1
+            while i < n:
+                cur.append(inner[i])
+                if inner[i] == "\\" and i + 1 < n:
+                    i += 1
+                    cur.append(inner[i])
+                    i += 1
+                    continue
+                if inner[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch in "([{":
+            depth += 1
+            cur.append(ch)
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == ":" and depth == 0:
+            sections.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    sections.append("".join(cur))
+    return sections
+
+
+def _scan_sync_hazards(
+    files: list[Path],
+    violations: list[dict[str, Any]],
+    counts: dict[str, int],
+) -> None:
+    """Tier 1 static CUDA synchronization guards (SYNC-01..07)."""
+    any_coop_launch = False
+    grid_sync_hits: list[tuple[Path, int, str]] = []
+
+    for f in files:
+        txt = f.read_bytes().decode("utf-8", errors="replace")
+        orig_lines = txt.splitlines()
+        no_comments = _mask_cpp_comments_only(txt)
+        masked = _mask_cpp_comments_and_strings(txt)
+
+        if "cudaLaunchCooperativeKernel" in masked:
+            any_coop_launch = True
+
+        # SYNC-01 & SYNC-04 & SYNC-05 (inside inline PTX asm blocks)
+        named_bar_ops_in_file: list[tuple[int, str, int, int]] = []  # (offset, kind, bar_id, line_no)
+        for m_asm in _ASM_KW_RE.finditer(no_comments):
+            # Look ahead past optional qualifiers (`volatile`, `__volatile__`, `inline`, `goto`) to `(`
+            j = m_asm.end()
+            n_nc = len(no_comments)
+            while j < n_nc and no_comments[j] in " \t\r\n":
+                j += 1
+            qual_start = j
+            while j < n_nc and (no_comments[j].isalnum() or no_comments[j] in "_ \t\r\n"):
+                j += 1
+            if j >= n_nc or no_comments[j] != "(":
+                continue
+            quals = no_comments[qual_start:j]
+            close_idx = _extract_balanced_paren(no_comments, j)
+            if close_idx < 0:
+                continue
+            inner = no_comments[j + 1 : close_idx]
+            sections = _split_asm_sections(inner)
+            tpl_str = " ".join(re.findall(r'"((?:\\.|[^"\\])*)"', sections[0])) if sections else ""
+            if not tpl_str:
+                continue
+            line_no = txt.count("\n", 0, m_asm.start()) + 1
+            ctx_lines = "\n".join(orig_lines[max(0, line_no - 3) : min(len(orig_lines), line_no + 2)])
+
+            # SYNC-01: inline PTX sync/barrier/fence/mbarrier MUST have both `volatile` AND `"memory"` clobber
+            m_sync = _PTX_SYNC_INSN_RE.search(tpl_str)
+            if m_sync and not _SYNC_ASM_OK_RE.search(ctx_lines):
+                has_volatile = bool(re.search(r"\b(?:__)?volatile(?:__)?\b", quals))
+                has_mem_clobber = len(sections) >= 4 and bool(re.search(r'"memory"', sections[3]))
+                if not has_volatile or not has_mem_clobber:
+                    missing = []
+                    if not has_volatile:
+                        missing.append("`volatile`")
+                    if not has_mem_clobber:
+                        missing.append('`"memory"` clobber (`::: "memory"`)')
+                    counts["sync_hazards"] += 1
+                    violations.append({
+                        "rule": "SYNC-01_INLINE_PTX_NO_VOLATILE_OR_MEM_CLOBBER",
+                        "severity": "HIGH",
+                        "file": str(f),
+                        "line": line_no,
+                        "snippet": (
+                            f"Inline PTX `{m_sync.group(0)}` missing {' and '.join(missing)} "
+                            "(compiler may reorder STS/LDS/LDG/STG across barrier)"
+                        ),
+                    })
+
+            # SYNC-04: named barrier ID (0..15) and participant count (% 32 == 0)
+            for mb in _PTX_NAMED_BAR_LIT_RE.finditer(tpl_str):
+                bkind = mb.group(1).lower()
+                bid = int(mb.group(2))
+                bcnt_s = mb.group(3)
+                named_bar_ops_in_file.append((m_asm.start(), bkind, bid, line_no))
+                if bid < 0 or bid > 15:
+                    counts["sync_hazards"] += 1
+                    violations.append({
+                        "rule": "SYNC-04_NAMED_BAR_ID_OUT_OF_RANGE",
+                        "severity": "HIGH",
+                        "file": str(f),
+                        "line": line_no,
+                        "snippet": f"Named barrier `bar.{bkind} {bid}` outside hardware range 0..15",
+                    })
+                if bcnt_s is not None:
+                    bcnt = int(bcnt_s)
+                    if bcnt == 0 or (bcnt % 32) != 0:
+                        counts["sync_hazards"] += 1
+                        violations.append({
+                            "rule": "SYNC-04_NAMED_BAR_COUNT_NOT_WARP_MULT",
+                            "severity": "HIGH",
+                            "file": str(f),
+                            "line": line_no,
+                            "snippet": f"Named barrier `bar.{bkind} {bid}, {bcnt}` participant count must be a non-zero multiple of 32",
+                        })
+
+            # SYNC-05: mbarrier.try_wait inside inline PTX without retry loop
+            if _MBAR_TRY_WAIT_RE.search(tpl_str) and not _SYNC_MBAR_OK_RE.search(ctx_lines):
+                has_ptx_loop = bool(re.search(r"\bbra\b", tpl_str) and re.search(r"[A-Za-z_$%][A-Za-z0-9_$]*\s*:", tpl_str))
+                # Only inspect enclosing/preceding lines (not an unrelated `while` statement on a later line!)
+                preceding = "\n".join(orig_lines[max(0, line_no - 6) : line_no])
+                has_c_loop = bool(re.search(r"\b(?:while|do|for|goto)\b", preceding))
+                if not has_ptx_loop and not has_c_loop:
+                    counts["sync_hazards"] += 1
+                    violations.append({
+                        "rule": "SYNC-05_MBARRIER_TRY_WAIT_NO_LOOP",
+                        "severity": "HIGH",
+                        "file": str(f),
+                        "line": line_no,
+                        "snippet": "`mbarrier.try_wait` without retry loop (PTX allows spurious timeout wakeups; wrap in `while` or `@!%p bra` loop)",
+                    })
+
+        # SYNC-04 advisory: same barrier ID used for both arrive and sync within ~30 lines without another arrive ID
+        if named_bar_ops_in_file:
+            by_id: dict[int, list[tuple[str, int]]] = {}
+            for _off, bk, bid, lno in named_bar_ops_in_file:
+                by_id.setdefault(bid, []).append((bk, lno))
+            arrive_ids = {bid for bid, ops_l in by_id.items() if any(k == "arrive" for k, _ in ops_l)}
+            for bid, ops_list in by_id.items():
+                arrive_lines = [l for k, l in ops_list if k == "arrive"]
+                sync_lines = [l for k, l in ops_list if k == "sync"]
+                if arrive_lines and sync_lines and len(arrive_ids) < 2:
+                    if any(abs(al - sl) <= 30 for al in arrive_lines for sl in sync_lines):
+                        first_lno = min(arrive_lines + sync_lines)
+                        ctx_b = "\n".join(orig_lines[max(0, first_lno - 3) : min(len(orig_lines), first_lno + 3)])
+                        if not _SYNC_BAR_OK_RE.search(ctx_b):
+                            counts["sync_hazards"] += 1
+                            violations.append({
+                                "rule": "SYNC-04_DOUBLE_ARRIVE_RISK",
+                                "severity": "MEDIUM",
+                                "file": str(f),
+                                "line": first_lno,
+                                "snippet": (
+                                    f"Both `bar.arrive` and `bar.sync` target single barrier ID `{bid}` without ping-pong ID "
+                                    "(double-arrive on same ID deadlocks; alternate IDs or annotate `// SYNC_BAR_OK(reason=...)`)"
+                                ),
+                            })
+
+        # SYNC-05 C++ API: `ptx::mbarrier_try_wait` outside inline asm
+        for mm in re.finditer(r"\bptx::mbarrier_try_wait\b", masked):
+            line_no = txt.count("\n", 0, mm.start()) + 1
+            surrounding = "\n".join(orig_lines[max(0, line_no - 6) : min(len(orig_lines), line_no + 6)])
+            if not _SYNC_MBAR_OK_RE.search(surrounding) and not re.search(r"\b(?:while|do|for|goto)\b", surrounding):
+                counts["sync_hazards"] += 1
+                violations.append({
+                    "rule": "SYNC-05_MBARRIER_TRY_WAIT_NO_LOOP",
+                    "severity": "HIGH",
+                    "file": str(f),
+                    "line": line_no,
+                    "snippet": "`ptx::mbarrier_try_wait` without retry loop (PTX allows spurious timeout wakeups)",
+                })
+
+        # SYNC-02: legacy unsynced Volta-deprecated warp ops
+        for ml in _LEGACY_WARP_OP_RE.finditer(masked):
+            line_no = txt.count("\n", 0, ml.start()) + 1
+            op_tok = ml.group(0).rstrip("( \t\n")
+            counts["sync_hazards"] += 1
+            violations.append({
+                "rule": "SYNC-02_LEGACY_UNSYNCED_WARP_OP",
+                "severity": "HIGH",
+                "file": str(f),
+                "line": line_no,
+                "snippet": f"Deprecated unsynced warp primitive `{op_tok}()` (UB under sm_70+ ITS -> use `{op_tok}_sync(mask, ...)`)",
+            })
+
+        # SYNC-03: `__activemask()` passed directly into warp collective / `__syncwarp`
+        for ma in _ACTIVEMASK_COLLECTIVE_RE.finditer(masked):
+            line_no = txt.count("\n", 0, ma.start()) + 1
+            ctx_a = "\n".join(orig_lines[max(0, line_no - 3) : min(len(orig_lines), line_no + 1)])
+            if _SYNC_MASK_OK_RE.search(ctx_a):
+                continue
+            counts["sync_hazards"] += 1
+            violations.append({
+                "rule": "SYNC-03_ACTIVEMASK_IN_COLLECTIVE",
+                "severity": "HIGH",
+                "file": str(f),
+                "line": line_no,
+                "snippet": (
+                    f"`__activemask()` used directly as collective mask (`{ma.group(0)[:60]}`) -> "
+                    "ITS mask divergence hazard; pass explicit mask (`0xFFFFFFFFu` or full-warp `__ballot_sync`)"
+                ),
+            })
+
+        # SYNC-06: volatile spin-wait loop without atomic/acquire-release fence (advisory MEDIUM)
+        vol_vars: list[tuple[str, int]] = []
+        for mv in _VOLATILE_VAR_DECL_RE.finditer(masked):
+            vol_vars.append((mv.group(1), txt.count("\n", 0, mv.start()) + 1))
+        for idx_ln, ln in enumerate(masked.splitlines(), 1):
+            if not re.search(r"\bwhile\s*\(", ln):
+                continue
+            has_inline_vol = bool(re.search(r"\bwhile\s*\([^)]*\bvolatile\b", ln))
+            matched_vvar = next(
+                (vn for vn, vl in vol_vars if vl <= idx_ln <= vl + 25 and re.search(rf"\b{re.escape(vn)}\b", ln)),
+                None,
+            )
+            if has_inline_vol or matched_vvar:
+                win = "\n".join(orig_lines[max(0, idx_ln - 5) : min(len(orig_lines), idx_ln + 7)])
+                if not re.search(r"atomic_ref|atomicAdd|atomicCAS|ld\.acquire|ld\.relaxed|__threadfence|cuda::atomic", win):
+                    counts["sync_hazards"] += 1
+                    violations.append({
+                        "rule": "SYNC-06_VOLATILE_FLAG_SPIN",
+                        "severity": "MEDIUM",
+                        "file": str(f),
+                        "line": idx_ln,
+                        "snippet": (
+                            "`volatile` spin-wait lacks hardware/compiler ordering -> "
+                            "use `cuda::atomic_ref` (`memory_order_relaxed` poll + post-loop `memory_order_acquire` fence)"
+                        ),
+                    })
+
+        # SYNC-07: collect grid.sync() call sites
+        for mg in _GRID_SYNC_CALL_RE.finditer(masked):
+            line_no = txt.count("\n", 0, mg.start()) + 1
+            ctx_g = "\n".join(orig_lines[max(0, line_no - 3) : min(len(orig_lines), line_no + 1)])
+            if not _COOP_LAUNCH_OK_RE.search(ctx_g):
+                grid_sync_hits.append((f, line_no, mg.group(0).strip()))
+
+    if grid_sync_hits and not any_coop_launch:
+        for gf, glno, gtok in grid_sync_hits:
+            counts["sync_hazards"] += 1
+            violations.append({
+                "rule": "SYNC-07_GRID_SYNC_WITHOUT_COOP_CHECK",
+                "severity": "MEDIUM",
+                "file": str(gf),
+                "line": glno,
+                "snippet": (
+                    f"`{gtok}` found without `cudaLaunchCooperativeKernel` in scanned TUs "
+                    "(deadlocks on oversubscribed grid; verify co-residency or annotate `// COOP_LAUNCH_OK(reason=...)`)"
+                ),
+            })
+
 
 def _scan_smem_bank_conflicts(
     files: list[Path],
@@ -883,6 +1257,7 @@ def run_hygiene(
         "duplicate_kernel_families": 0,
         "hardcoded_launch_magic": 0,
         "smem_bank_conflict_risks": 0,
+        "sync_hazards": 0,
         "dead_helper_count": 0,
         "duplicate_clones": 0,
         "duplicate_lines": 0,
@@ -962,6 +1337,7 @@ def run_hygiene(
 
     _scan_tu_zoo_and_contracts(files, violations, counts)
     _scan_smem_bank_conflicts(files, violations, counts)
+    _scan_sync_hazards(files, violations, counts)
 
     auto_dead_eligible = any(sp.is_dir() for sp in src_paths) or any(f.suffix in (".cu", ".cpp") for f in files)
     dead_enabled = auto_dead_eligible if check_dead_helpers is None else bool(check_dead_helpers)

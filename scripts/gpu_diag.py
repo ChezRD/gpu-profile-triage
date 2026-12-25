@@ -60,6 +60,7 @@ from gpu_diag_lib.ptxas_tool import DEFAULT_RUNGS, _demangle_symbols, run_ptxas_
 from gpu_diag_lib.route_sim import simulate_router_cache  # noqa: E402
 from gpu_diag_lib.sanitize_tool import run_sanitize  # noqa: E402
 from gpu_diag_lib.sass_verify import list_sass_methods, verify_sass_binary  # noqa: E402
+from gpu_diag_lib.sync_tool import run_sync_check  # noqa: E402
 from gpu_diag_lib.triage_pipeline import run_triage  # noqa: E402
 
 
@@ -5075,13 +5076,14 @@ def _print_ptxas_matrix(data: dict[str, Any], full: bool = False, kernel_regex: 
         raw_k = _demangle_inline_text(str(r["kernel"]))
         kn = raw_k if full else _compact_kname(raw_k, 48)
         viol = f" [FAIL: {','.join(r['violations'])}]" if r.get("violations") else ""
+        swarn = f" [WARN: {','.join(r['sync_warnings'])}]" if (r.get("sync_warnings") and not r.get("violations")) else ""
         bar_s = f" bar={r['barriers']}" if r.get("barriers") is not None else ""
         ni_n = int(r.get("noinline_allowed_calls") or 0)
         ni_s = f" noinline={ni_n}" if ni_n > 0 else ""
         return (
             f"  {r['arch']:7s} | reg={r['regs']:3d} stk={r['stack_bytes']:3d}B spl={r['spill_stores']}/{r['spill_loads']} "
             f"stl/ldl={r['stl']}/{r['ldl']} smem={r['static_smem_bytes']:6d}B{bar_s}{ni_s} "
-            f"cta={r.get('ctas_per_sm', 0):2d} ({r.get('occupancy_pct', 0):4.1f}%) | {kn}{viol}"
+            f"cta={r.get('ctas_per_sm', 0):2d} ({r.get('occupancy_pct', 0):4.1f}%) | {kn}{viol}{swarn}"
         )
 
     if full or len(rows) <= 8:
@@ -5227,6 +5229,30 @@ def _print_hygiene(data: dict[str, Any], full: bool = False) -> None:
             print(f"  {fs['file']:32s} LOC={fs['loc']:4d}/{fs['limit']:4d} non_ascii={fs['non_ascii_lines']} arch_if={fs['arch_ifdef_lines']} bans={fs['ban_hits']}")
     for v in (data.get("violations") or [])[: (100 if full else 12)]:
         print(f"  [{v['severity']:6s}] {v['rule']} {v['file']}:{v['line']} | {v['snippet'][:110]}")
+
+
+def _print_sync_check(data: dict[str, Any], full: bool = False) -> None:
+    status = "PASS" if data.get("passed") else f"FAIL ({data.get('cta_barrier_divergence_count', 0)} CTA div, {data.get('warp_collective_warning_count', 0)} warp warn)"
+    print(
+        f"Sync Check (LLVM UniformityAnalysis, {data.get('arch', '?')}): {data.get('source')} | {status} | "
+        f"funcs={data.get('functions_analyzed', 0)} ({data.get('elapsed_ms', 0)}ms)"
+    )
+    if data.get("error"):
+        print(f"  [ERR] {data['error']}")
+    if data.get("compile_error"):
+        print(f"  [ERR] COMPILE_FAILED: {data['compile_error']}")
+    for f in (data.get("findings") or [])[: (100 if full else 12)]:
+        loc = f" ({Path(f['file']).name}:{f['line']})" if f.get("file") and f.get("line") else ""
+        print(f"  [{f['severity']:6s}] {f['rule']} {f['function']}{loc} | {f['message']}")
+        if full and f.get("ir"):
+            print(f"           IR: {f['ir']}")
+    if full:
+        for fn in data.get("functions") or []:
+            print(
+                f"  fn {fn['function']}: cta_div={fn['cta_barrier_divergences']} "
+                f"warp_warn={fn['warp_collective_warnings']} named_bar_div={fn['named_barriers_in_divergent_cfg']} "
+                f"div_branches={fn.get('divergent_branch_count', 0)}"
+            )
 
 
 def _print_sass_verify(data: dict[str, Any], full: bool = False) -> None:
@@ -5400,6 +5426,8 @@ def _show_json_report(
         _print_sanitize(data, full=expand_all)
     elif kind == "hygiene":
         _print_hygiene(data, full=expand_all)
+    elif kind == "sync_check":
+        _print_sync_check(data, full=expand_all)
     elif kind == "triage":
         _print_triage(data, full=expand_all)
     elif kind == "sass_verify":
@@ -5554,7 +5582,7 @@ def main() -> int:
     p_cf.add_argument("--decode-pos", type=float, default=None, help="Context position (in same units as --nsys x values) for matching --short-prompt-long-decode.")
     p_cf.add_argument("--allow-flat-sweep", action="store_true", help="Do not exit 1 when --nsys traces have identical launches/grids and flat timing (for genuinely O(1) benchmarks).")
 
-    p_rc = sub.add_parser("recipes", help="Search (BM25 full-text or regex), filter, or read full markdown cards from the 363-recipe index.")
+    p_rc = sub.add_parser("recipes", help="Search (BM25 full-text or regex), filter, or read full markdown cards from the 366-recipe index.")
     p_rc.add_argument("--read", nargs="+", default=None, help="Print full markdown text of one or more recipe IDs")
     p_rc.add_argument("--search", type=str, default=None, help="BM25 full-text search across metadata + full markdown bodies of all recipes")
     p_rc.add_argument("--op", type=str, default=None, help="Filter by op substring (e.g. attention, gemm, rmsnorm, gdn, moe, e2e)")
@@ -5639,6 +5667,7 @@ def main() -> int:
     p_pm.add_argument("--no-fast-math", action="store_true")
     p_pm.add_argument("--allow-noinline", action="store_true", help="Allow ELF-verified user __device__ __noinline__ phase helpers strictly when STACK==0B and STL/LDL==0 (compiler slowpaths, SHFL_TRAMPOLINE_SPILL, and CALL.ABS still fail closed).")
     p_pm.add_argument("--allow-noinline-regex", type=str, default=None, help="Allow only ELF-verified user __noinline__ helper names matching this regex (implies --allow-noinline).")
+    p_pm.add_argument("--strict-sync", action="store_true", help="Fail closed on advisory SASS L1_WIPE_IN_SPIN_LOOP warnings in addition to hard CP_ASYNC_MISSING_WAIT errors.")
     p_pm.add_argument("--docker-modern", action="store_true")
     p_pm.add_argument("--legacy-image", type=str, default=None, help="Optional legacy CUDA 12.4 Docker image override.")
     p_pm.add_argument("--modern-image", type=str, default=None, help="Optional modern CUDA Docker image override.")
@@ -5707,6 +5736,18 @@ def main() -> int:
     p_hy.add_argument("--strict", action="store_true", help="Exit 1 on any HIGH violation (incl. clones & dead helpers) or non-ASCII line.")
     p_hy.add_argument("--out", "--json-out", dest="out", type=Path, default=None)
     p_hy.add_argument("--full", action="store_true")
+
+    p_sync = sub.add_parser("sync-check", help="Static CUDA barrier-divergence & ITS uniformity checker via Clang + LLVM UniformityAnalysis.")
+    p_sync.add_argument("source", type=Path, help="CUDA .cu or .cuh file to analyze.")
+    p_sync.add_argument("--arch", type=str, default="sm_89")
+    p_sync.add_argument("-I", "--include-dir", action="append", type=Path, default=[])
+    p_sync.add_argument("-D", "--define", action="append", default=[])
+    p_sync.add_argument("--instantiate", action="append", default=[], help="Explicit template instantiation for .cuh headers (repeatable).")
+    p_sync.add_argument("--kernel", type=str, default=None, help="Optional regex filter on kernel/function name.")
+    p_sync.add_argument("--strict-warp", action="store_true", help="Also fail closed (exit 1) on non-warp-uniform full-mask warp collectives.")
+    p_sync.add_argument("--timeout", type=int, default=60)
+    p_sync.add_argument("--out", "--json-out", dest="out", type=Path, default=None)
+    p_sync.add_argument("--full", action="store_true")
 
     p_tr = sub.add_parser("triage", help="One-shot pipeline: manifest + headroom + advise + scaffold-response (+ optional recipe cards).")
     p_tr.add_argument("--nsys", type=Path, default=None)
@@ -5978,6 +6019,7 @@ def main() -> int:
             use_fast_math=not args.no_fast_math,
             allow_noinline=bool(args.allow_noinline or args.allow_noinline_regex),
             allow_noinline_regex=args.allow_noinline_regex,
+            strict_sync=args.strict_sync,
             prefer_docker_modern=args.docker_modern,
             auto_build=(False if args.no_auto_build else None),
             reuse_mode=args.docker_reuse,
@@ -5990,6 +6032,22 @@ def main() -> int:
         if args.out:
             _write_json_with_hint(args.out, data)
         _print_ptxas_matrix(data, full=args.full)
+        return 0 if data["passed"] else 1
+
+    if args.cmd == "sync-check":
+        data = run_sync_check(
+            args.source,
+            arch=args.arch,
+            include_dirs=args.include_dir,
+            defines=args.define,
+            instantiations=args.instantiate,
+            kernel_regex=args.kernel,
+            strict_warp=args.strict_warp,
+            timeout_secs=args.timeout,
+        )
+        if args.out:
+            _write_json_with_hint(args.out, data)
+        _print_sync_check(data, full=args.full)
         return 0 if data["passed"] else 1
 
     if args.cmd == "docker":

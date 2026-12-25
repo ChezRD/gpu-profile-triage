@@ -6463,6 +6463,218 @@ static inline void host_prof_wrap() {
         s_stale = run_hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True})
         self.assertEqual(s_stale.get("decision"), "continue", s_stale)
 
+    def test_82_tier1_sync_hygiene_and_guard_rules(self) -> None:
+        """Tier 1 SYNC-01..07 guards in hygiene_tool.py and expanded async/grid sync trigger in agy_triage_guard.py."""
+        from gpu_diag_lib import hygiene_tool  # noqa: PLC0415
+
+        bad_cu = self.td / "sync_bad.cu"
+        bad_cu.write_text(
+            "__global__ void k_bad(volatile int* flag, uint64_t* mbar, int* out) {\n"
+            "    int v = __shfl_xor(threadIdx.x, 1);\n"
+            "    int w = __shfl_xor_sync(__activemask(), v, 2);\n"
+            "    asm(\"bar.sync 0;\");\n"
+            "    asm volatile(\"bar.sync 16, 48;\" ::: \"memory\");\n"
+            "    asm volatile(\"bar.arrive 1, 32;\" ::: \"memory\");\n"
+            "    asm volatile(\"bar.sync 1, 32;\" ::: \"memory\");\n"
+            "    int p = 0;\n"
+            "    asm volatile(\"mbarrier.try_wait.parity.shared::cta.b64 %0, [%1], 0;\" : \"=r\"(p) : \"r\"(0) : \"memory\");\n"
+            "    while (*flag == 0) {}\n"
+            "    this_grid().sync();\n"
+            "    out[threadIdx.x] = w + p;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rep_bad = hygiene_tool.run_hygiene([bad_cu], check_duplicates=False, check_dead_helpers=False)
+        self.assertFalse(rep_bad["passed"])
+        rules = {v["rule"] for v in rep_bad["violations"]}
+        for expected_rule in (
+            "SYNC-01_INLINE_PTX_NO_VOLATILE_OR_MEM_CLOBBER",
+            "SYNC-02_LEGACY_UNSYNCED_WARP_OP",
+            "SYNC-03_ACTIVEMASK_IN_COLLECTIVE",
+            "SYNC-04_NAMED_BAR_ID_OUT_OF_RANGE",
+            "SYNC-04_NAMED_BAR_COUNT_NOT_WARP_MULT",
+            "SYNC-04_DOUBLE_ARRIVE_RISK",
+            "SYNC-05_MBARRIER_TRY_WAIT_NO_LOOP",
+            "SYNC-06_VOLATILE_FLAG_SPIN",
+            "SYNC-07_GRID_SYNC_WITHOUT_COOP_CHECK",
+        ):
+            self.assertIn(expected_rule, rules, f"Missing expected sync rule {expected_rule}; got {sorted(rules)}")
+
+        good_cu = self.td / "sync_good.cu"
+        good_cu.write_text(
+            "__global__ void k_good(int* flag, int* out) {\n"
+            "    int v = __shfl_xor_sync(0xFFFFFFFFu, threadIdx.x, 1);\n"
+            "    asm volatile(\"bar.sync 1, 64;\" ::: \"memory\");\n"
+            "    asm volatile(\"bar.arrive 2, 64;\" ::: \"memory\");\n"
+            "    asm volatile(\n"
+            "        \"{\\n\"\n"
+            "        \"  .reg .pred p;\\n\"\n"
+            "        \"wait_loop:\\n\"\n"
+            "        \"  mbarrier.try_wait.parity.shared::cta.b64 p, [%0], 0;\\n\"\n"
+            "        \"  @!p bra wait_loop;\\n\"\n"
+            "        \"}\\n\" :: \"r\"(0) : \"memory\");\n"
+            "    cuda::atomic_ref<int, cuda::thread_scope_device> af(*flag);\n"
+            "    while (af.load(cuda::memory_order_relaxed) == 0) {}\n"
+            "    this_grid().sync();\n"
+            "    out[threadIdx.x] = v;\n"
+            "}\n"
+            "void launch() { cudaLaunchCooperativeKernel((void*)k_good, 1, 64, nullptr, 0, 0); }\n",
+            encoding="utf-8",
+        )
+        rep_good = hygiene_tool.run_hygiene([good_cu], check_duplicates=False, check_dead_helpers=False)
+        self.assertTrue(rep_good["passed"], f"Clean sync file failed hygiene: {rep_good['violations']}")
+        self.assertEqual(rep_good["summary"]["sync_hazards"], 0, rep_good["violations"])
+
+        # Expanded agy_triage_guard.py trigger: async/fence file WITHOUT __shared__ still triggers sync guard
+        import agy_triage_guard  # noqa: PLC0415
+
+        async_only = self.td / "fence_only.cu"
+        async_only.write_text("__global__ void k(int* a) { a[0] = 1; __threadfence(); }\n", encoding="utf-8")
+        self.assertTrue(agy_triage_guard._file_has_shared_and_sync(str(async_only)))
+        plain_only = self.td / "plain_only.cu"
+        plain_only.write_text("__global__ void k(int* a) { a[threadIdx.x] = 1; }\n", encoding="utf-8")
+        self.assertFalse(agy_triage_guard._file_has_shared_and_sync(str(plain_only)))
+
+    def test_83_tier2_llvm_uniformity_sync_check(self) -> None:
+        """Tier 2 `gpu_diag.py sync-check` (Clang LLVM SSA CFG) catches CTA divergence & early return with 0 FP on warp-uniform shfl and switch-unreachable loops."""
+        if not shutil.which("clang"):
+            self.skipTest("clang unavailable for LLVM SSA sync-check test")
+        cu = self.td / "sync_unif_cases.cu"
+        cu.write_text(
+            "__global__ void k_ok(int* out, int n) {\n"
+            "    __shared__ int sm[32];\n"
+            "    int tid = threadIdx.x;\n"
+            "    if (n > 0) {\n"
+            "        sm[tid] = tid;\n"
+            "        __syncthreads();\n"
+            "        out[tid] = sm[tid ^ 1];\n"
+            "    }\n"
+            "}\n"
+            "__global__ void k_div_branch(int* out, int n) {\n"
+            "    __shared__ int sm[32];\n"
+            "    int tid = threadIdx.x;\n"
+            "    if (tid < n) {\n"
+            "        sm[tid] = tid;\n"
+            "        __syncthreads();\n"
+            "        out[tid] = sm[tid ^ 1];\n"
+            "    }\n"
+            "}\n"
+            "__global__ void k_early_ret(int* out, int n) {\n"
+            "    __shared__ int sm[32];\n"
+            "    int tid = threadIdx.x;\n"
+            "    if (tid >= n) return;\n"
+            "    sm[tid] = tid;\n"
+            "    __syncthreads();\n"
+            "    out[tid] = sm[tid ^ 1];\n"
+            "}\n"
+            "__global__ void k_warp_uniform_shfl_ok(int* out) {\n"
+            "    int tid = threadIdx.x;\n"
+            "    int v = tid;\n"
+            "    if ((tid >> 5) == 0) {\n"
+            "        v = __shfl_xor_sync(0xFFFFFFFFu, v, 1);\n"
+            "    }\n"
+            "    out[tid] = v;\n"
+            "}\n"
+            "__global__ void k_shfl_nonuniform_warn(int* out, int n) {\n"
+            "    int tid = threadIdx.x;\n"
+            "    int v = tid;\n"
+            "    if (tid < n) {\n"
+            "        v = __shfl_xor_sync(0xFFFFFFFFu, v, 1);\n"
+            "    }\n"
+            "    out[tid] = v;\n"
+            "}\n"
+            "__global__ void k_uniform_loop_with_div_if_ok(int* out, int n, int m) {\n"
+            "    __shared__ int sm[32];\n"
+            "    int tid = threadIdx.x;\n"
+            "    for (int i = 0; i < n; ++i) {\n"
+            "        if (tid < m) sm[tid] = i;\n"
+            "        __syncthreads();\n"
+            "        switch (tid & 1) {\n"
+            "            case 0: sm[tid] += 1; break;\n"
+            "            case 1: sm[tid] += 2; break;\n"
+            "            default: __builtin_unreachable();\n"
+            "        }\n"
+            "        __syncthreads();\n"
+            "        if (tid < m) out[tid] += sm[tid ^ 1];\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        out_j = self.td / "diag_sync.json"
+        r = run_diag("sync-check", str(cu), "--out", str(out_j), check=False)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        d = json.loads(out_j.read_text(encoding="utf-8"))
+        self.assertFalse(d["passed"])
+        self.assertEqual(d["cta_barrier_divergence_count"], 2, d["findings"])
+        by_fn = {f["function"].split("(")[0]: f for f in d["functions"]}
+        self.assertEqual(by_fn["k_ok"]["cta_barrier_divergences"], 0)
+        self.assertEqual(by_fn["k_uniform_loop_with_div_if_ok"]["cta_barrier_divergences"], 0)
+        self.assertEqual(by_fn["k_div_branch"]["cta_barrier_divergences"], 1)
+        self.assertEqual(by_fn["k_early_ret"]["cta_barrier_divergences"], 1)
+        self.assertEqual(by_fn["k_warp_uniform_shfl_ok"]["cta_barrier_divergences"], 0)
+        self.assertEqual(by_fn["k_warp_uniform_shfl_ok"]["warp_collective_warnings"], 0)
+        self.assertEqual(by_fn["k_shfl_nonuniform_warn"]["warp_collective_warnings"], 1)
+
+        # Clean kernels pass with exit 0; `--strict-warp` fails on k_shfl_nonuniform_warn
+        r_ok = run_diag("sync-check", str(cu), "--kernel", "k_ok|k_warp_uniform_shfl_ok|k_uniform_loop_with_div_if_ok")
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        r_sw = run_diag("sync-check", str(cu), "--kernel", "k_shfl_nonuniform_warn", "--strict-warp", check=False)
+        self.assertEqual(r_sw.returncode, 1, r_sw.stdout + r_sw.stderr)
+        r_show = run_diag("show", str(out_j), "--full")
+        self.assertEqual(r_show.returncode, 0, r_show.stdout + r_show.stderr)
+        self.assertIn("BARRIER_DIVERGENCE_CTA", r_show.stdout)
+
+    def test_84_tier3_sass_sync_spin_loop_and_cp_async_wait(self) -> None:
+        """Tier 3 SASS checks in ptxas_tool catch L1_WIPE_IN_SPIN_LOOP and CP_ASYNC_MISSING_WAIT with 0 FP on valid pipelines."""
+        from gpu_diag_lib import ptxas_tool  # noqa: PLC0415
+
+        sass = (
+            "\tFunction : k_spin_l1_wipe\n"
+            "\t/*0100*/ LDG.E.STRONG.GPU R2, [R4.64] ;\n"
+            "\t/*0110*/ MEMBAR.ALL.GPU ;\n"
+            "\t/*0120*/ CCTL.IVALL ;\n"
+            "\t/*0130*/ ISETP.EQ.AND P0, PT, R2, RZ, PT ;\n"
+            "\t/*0140*/ @P0 BRA 0x0100 ;\n"
+            "\t/*0150*/ EXIT ;\n"
+            "\tFunction : k_spin_relaxed_ok\n"
+            "\t/*0100*/ LDG.E.CG R2, [R4.64] ;\n"
+            "\t/*0110*/ ISETP.EQ.AND P0, PT, R2, RZ, PT ;\n"
+            "\t/*0120*/ @P0 BRA 0x0100 ;\n"
+            "\t/*0130*/ MEMBAR.ALL.GPU ;\n"
+            "\t/*0140*/ CCTL.IVALL ;\n"
+            "\t/*0150*/ EXIT ;\n"
+            "\tFunction : k_cp_async_no_wait\n"
+            "\t/*0100*/ LDGSTS.E.BYPASS.128 [R6], [R4.64] ;\n"
+            "\t/*0110*/ BAR.SYNC 0x0 ;\n"
+            "\t/*0120*/ LDS.128 R8, [R6] ;\n"
+            "\t/*0130*/ EXIT ;\n"
+            "\tFunction : k_cp_async_missing_depbar_le\n"
+            "\t/*0100*/ LDGSTS.E.BYPASS.128 [R6], [R4.64] ;\n"
+            "\t/*0110*/ LDGDEPBAR ;\n"
+            "\t/*0120*/ BAR.SYNC 0x0 ;\n"
+            "\t/*0130*/ LDSM.16.M88.4 R8, [R6] ;\n"
+            "\t/*0140*/ EXIT ;\n"
+            "\tFunction : k_cp_async_valid_and_named_bars\n"
+            "\t/*0100*/ LDGSTS.E.BYPASS.128 [R6], [R4.64] ;\n"
+            "\t/*0110*/ LDGDEPBAR ;\n"
+            "\t/*0120*/ DEPBAR.LE SB0, 0x0 ;\n"
+            "\t/*0130*/ BAR.SYNC 0x0 ;\n"
+            "\t/*0140*/ LDSM.16.M88.4 R8, [R6] ;\n"
+            "\t/*0150*/ BAR.ARV 0x1, 0x40 ;\n"
+            "\t/*0160*/ BAR.SYNC 0x2, 0x40 ;\n"
+            "\t/*0170*/ EXIT ;\n"
+        )
+        sm = ptxas_tool.inspect_cubin_sass_metrics(sass)
+        self.assertEqual(sm["k_spin_l1_wipe"]["l1_wipe_spin_loop_count"], 1)
+        self.assertEqual(sm["k_spin_relaxed_ok"]["l1_wipe_spin_loop_count"], 0)
+        self.assertEqual(sm["k_cp_async_no_wait"]["ldgsts_unawaited_bar_count"], 1)
+        self.assertEqual(sm["k_cp_async_missing_depbar_le"]["ldgsts_unawaited_bar_count"], 1)
+        valid = sm["k_cp_async_valid_and_named_bars"]
+        self.assertEqual(valid["ldgsts_unawaited_bar_count"], 0)
+        self.assertEqual(valid["bar_sync_count"], 2)
+        self.assertEqual(valid["bar_arv_count"], 1)
+        self.assertEqual(valid["distinct_bar_ids"], [0, 1, 2])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

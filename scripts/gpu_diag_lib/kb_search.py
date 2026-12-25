@@ -106,6 +106,16 @@ _DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "piecewise": ("cudagraph", "graph_pool", "execupdate", "vram", "buckets"),
     "page-first": ("layer-first", "hicache", "offload", "dma", "coalescing"),
     "dbo": ("tbo", "alltoall", "shared-expert", "overlap", "ep"),
+    "syncthreads": ("barrier", "bar.sync", "its", "divergence", "uniformity"),
+    "syncwarp": ("bar.warp.sync", "its", "activemask", "shfl", "mask"),
+    "its": ("syncthreads", "syncwarp", "activemask", "divergence", "reconverge"),
+    "activemask": ("syncwarp", "its", "mask", "divergence", "collective"),
+    "mbarrier": ("try_wait", "parity", "expect_tx", "inval", "proxy"),
+    "uniformity": ("divergence", "syncthreads", "barrier", "clang", "llvm"),
+    "synccheck": ("racecheck", "sanitize", "mbarrier", "divergence", "syncwarp"),
+    "racecheck": ("synccheck", "sanitize", "hazard", "cp.async", "proxy"),
+    "decoupled-lookback": ("forward-progress", "coop", "grid.sync", "deadlock", "stream-k"),
+    "gpuverify": ("faial", "weft", "scord", "iguard", "verifier"),
 }
 
 _VALID_VERDICTS = frozenset({"WIN", "CONDITIONAL", "ANTI"})

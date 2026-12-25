@@ -37,7 +37,15 @@ INSPECT_CMD_RE = re.compile(
     r"\b(?:gpu_diag\.py|cuobjdump|nvdisasm|ncu|nsys|compute-sanitizer|faial-drf|faial-cost)\b"
 )
 SHARED_MEM_RE = re.compile(r"\b__shared__\b")
-SYNC_BAR_RE = re.compile(r"\b(?:__syncthreads|__syncwarp|bar\.sync)\b")
+SYNC_BAR_RE = re.compile(
+    r"\b(?:__syncthreads(?:_count|_and|_or)?|__syncwarp|bar(?:\.cta)?\.(?:sync|arrive|red)"
+    r"|barrier(?:\.(?:cta|cluster))?\.(?:sync|arrive)|bar\.warp\.sync|mbarrier\.|cp\.async"
+    r"|cluster\.sync|cuda::barrier|__threadfence(?:_block|_system)?|this_grid\s*\(\s*\)\.sync|grid\.sync)\b"
+)
+ASYNC_OR_GRID_SYNC_RE = re.compile(
+    r"\b(?:mbarrier\.|cp\.async|cluster\.sync|cuda::barrier|__threadfence(?:_block|_system)?"
+    r"|this_grid\s*\(\s*\)\.sync|grid\.sync)\b"
+)
 FAIAL_FAIL_RE = re.compile(r"\bFAIAL_[A-Z_]+|\bDRF:\s*RACE\b|\bFAIL\s*\(\d+\s+failure")
 FAIAL_REAL_RACE_RE = re.compile(r"\bFAIAL_DRF_RACE\b|\bDRF:\s*RACE\b")
 FAIAL_SANITIZER_EXEMPT_RE = re.compile(
@@ -155,7 +163,7 @@ def _file_has_shared_and_sync(path_str: str) -> bool:
         txt = Path(path_str).read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return False
-    return bool(SHARED_MEM_RE.search(txt) and SYNC_BAR_RE.search(txt))
+    return bool((SHARED_MEM_RE.search(txt) and SYNC_BAR_RE.search(txt)) or ASYNC_OR_GRID_SYNC_RE.search(txt))
 
 
 def _is_valid_manifest(path_str: str) -> bool:

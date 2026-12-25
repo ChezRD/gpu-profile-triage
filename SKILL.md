@@ -45,7 +45,8 @@ python3 "$DIAG" sass-verify    <exe_or_cubin> --expect aligned_vec_copy imma_s8 
 # 1d. Binary spills (STACK==0), Pure-INT global+SMEM FP gate, SASS IMAD.WIDE/HI + MUFU offload audit, & source hygiene + jscpd clone gate:
 python3 "$DIAG" audit --binary <exe> --src-dir <src...> --strict-int [--ban-regex "fp16out|EP_HALF"] --out /tmp/diag_audit.json
 # Exit codes: 0=clean, 1=hard Pure-INT/spill/ban fail, 2=SASS IMAD/MUFU warnings (do NOT ignore; `--allow-warnings` only after NCU/manifest proof).
-python3 "$DIAG" hygiene <src...> --strict   # LOC, ASCII, __CUDA_ARCH__, static bans, Pure-INT FP, dup #includes, kernel zoo, launch magic, dead __device__/inline helpers (`dead_helper_count==0`), & jscpd clones (`--min-lines 6 --min-tokens 50`)
+python3 "$DIAG" hygiene <src...> --strict   # LOC, ASCII, __CUDA_ARCH__, static bans, SYNC-01..07 guards, Pure-INT FP, dup #includes, kernel zoo, launch magic, dead __device__/inline helpers (`dead_helper_count==0`), & jscpd clones (`--min-lines 6 --min-tokens 50`)
+python3 "$DIAG" sync-check <target.cu|.cuh> [-I "$SRC"] [--instantiate 'ns::k_foo<...>(...)'] [--strict-warp]   # Clang + LLVM UniformityAnalysis static CTA barrier-divergence & early-return gate
 
 # 1e. One-shot triage bundle (generates diag_manifest.json + diag_headroom.json + diag_advice.json + diag_response.json, auto-binds op-level 1 WIN + 1 ANTI KB checklists for top-8 hot ops, surfaces top 2 KB recipes & flags prior LOSE hypotheses; never bypass KB recipes with `--read-recipes 0`):
 python3 "$DIAG" triage --nsys /tmp/diag_nsys.json --ncu /tmp/diag_ncu.json --audit /tmp/diag_audit.json \
@@ -93,4 +94,4 @@ Fix top-down by descending `loss_ms` after `check-coverage == 0` (always edit `.
 ## Full Reference Docs (Read On Demand)
 - **[references/gpu-autonomy-and-levers.md](references/gpu-autonomy-and-levers.md)** — GPU autonomy patterns, Pure-INT/Ozaki-2/3/bit-trick catalog, SASS `IMAD` cycle table, Dense/MoE/Hybrid lever matrix.
 - **[references/diagnosis-matrix.md](references/diagnosis-matrix.md)** — Full `nsys`/`ncu` signal-to-fix lookup, bare-metal rules, measurement traps.
-- **[references/recipes-index.md](references/recipes-index.md)** — 363 `WIN`/`CONDITIONAL`/`ANTI` recipes (query via `gpu_diag.py recipes` / `advise` / `triage --read-recipes`).
+- **[references/recipes-index.md](references/recipes-index.md)** — 366 `WIN`/`CONDITIONAL`/`ANTI` recipes (query via `gpu_diag.py recipes` / `advise` / `triage --read-recipes`).

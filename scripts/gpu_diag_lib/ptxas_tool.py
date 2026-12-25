@@ -349,12 +349,86 @@ def inspect_cubin_sass_metrics(
         noinline_calls = noinline_allowed_calls = slowpath_calls = 0
         noinline_callees: list[str] = []
         call_details: list[str] = []
+        bar_sync_count = 0
+        bar_arv_count = 0
+        distinct_bar_ids: set[int] = set()
+        l1_wipe_spin_loops: list[str] = []
+        ldgsts_unawaited_bars: list[str] = []
+        bssy_around_bar = 0
         fn_local_spans = lf_map.get(sym, [])
         has_ret = any(op_i == "RET" or op_i.startswith("RET.") for _, op_i, _ in insts)
+        has_ldgsts_any = any(op_i.startswith("LDGSTS") for _, op_i, _ in insts)
+        has_depbar_any = any(op_i.startswith(("DEPBAR", "LDGDEPBAR")) for _, op_i, _ in insts)
+        saw_ldgsts = False
+        saw_ldgdepbar_since_ldgsts = False
+        saw_depbar_le_since_ldgsts = False
+        active_bssy_targets: set[int] = set()
         reg_const: dict[str, int] = {}
         reg_is_gc: set[str] = set()
-        for _addr, op, ops in insts:
+        for idx_i, (_addr, op, ops) in enumerate(insts):
             base = op.split(".", 1)[0]
+            # Tier 3 SASS sync & coherence tracking
+            if base == "BSSY":
+                m_bt = re.search(r"0x([0-9a-fA-F]+)", ops)
+                if m_bt:
+                    active_bssy_targets.add(int(m_bt.group(1), 16))
+            elif base == "BSYNC" or _addr in active_bssy_targets:
+                active_bssy_targets.discard(_addr)
+            if op.startswith("LDGSTS"):
+                saw_ldgsts = True
+                saw_ldgdepbar_since_ldgsts = False
+                saw_depbar_le_since_ldgsts = False
+            elif op.startswith("LDGDEPBAR"):
+                if saw_ldgsts:
+                    saw_ldgdepbar_since_ldgsts = True
+            elif op.startswith("DEPBAR"):
+                if saw_ldgsts:
+                    saw_depbar_le_since_ldgsts = True
+            elif op.startswith("BAR.SYNC"):
+                bar_sync_count += 1
+                m_bid = re.match(r"^\s*(0x[0-9a-fA-F]+|\d+)", ops.strip())
+                if m_bid:
+                    distinct_bar_ids.add(int(m_bid.group(1), 0))
+                if active_bssy_targets:
+                    bssy_around_bar += 1
+                if has_ldgsts_any and saw_ldgsts:
+                    if not has_depbar_any:
+                        if len(ldgsts_unawaited_bars) < 4:
+                            ldgsts_unawaited_bars.append(f"0x{_addr:x}:BAR.SYNC after LDGSTS with 0 DEPBAR/LDGDEPBAR")
+                    elif saw_ldgdepbar_since_ldgsts and not saw_depbar_le_since_ldgsts:
+                        # Check whether a subsequent LDS/LDSM occurs before any DEPBAR.LE (real unawaited SMEM read)
+                        for _na, nop, _nops in insts[idx_i + 1 : idx_i + 32]:
+                            if nop.startswith(("DEPBAR", "EXIT", "BAR.SYNC")):
+                                break
+                            if nop.startswith(("LDS", "LDSM")):
+                                if len(ldgsts_unawaited_bars) < 4:
+                                    ldgsts_unawaited_bars.append(f"0x{_addr:x}:LDGSTS+LDGDEPBAR->BAR.SYNC->LDS without DEPBAR.LE")
+                                break
+                saw_ldgsts = False
+                saw_ldgdepbar_since_ldgsts = False
+                saw_depbar_le_since_ldgsts = False
+            elif op.startswith("BAR.ARV"):
+                bar_arv_count += 1
+                m_bid = re.match(r"^\s*(0x[0-9a-fA-F]+|\d+)", ops.strip())
+                if m_bid:
+                    distinct_bar_ids.add(int(m_bid.group(1), 0))
+            elif op.startswith("BRA") and not op.startswith("BRA.CONV"):
+                m_btgt = re.search(r"0x([0-9a-fA-F]+)", ops)
+                if m_btgt:
+                    btgt = int(m_btgt.group(1), 16)
+                    if btgt < _addr and (_addr - btgt) <= 256:
+                        body_ops = [op_b for a_b, op_b, _ in insts if btgt <= a_b <= _addr]
+                        wipe_ops = [
+                            o for o in body_ops
+                            if o.startswith(("CCTL.IVALL", "MEMBAR.ALL.GPU", "MEMBAR.ALL.SYS"))
+                        ]
+                        has_compute_or_store = any(
+                            o.startswith(("IMMA", "HMMA", "BMMA", "QMMA", "OMMA", "STS", "LDGSTS", "STG"))
+                            for o in body_ops
+                        )
+                        if wipe_ops and not has_compute_or_store and len(l1_wipe_spin_loops) < 4:
+                            uniq_w = ",".join(dict.fromkeys(wipe_ops))
+                            l1_wipe_spin_loops.append(f"0x{btgt:x}..0x{_addr:x}({uniq_w})")
             if gc_offsets:
                 if op.startswith("LDC.64"):
                     m_ldc = _LDC64_C4_RE.search(ops)
@@ -544,6 +618,14 @@ def inspect_cubin_sass_metrics(
             "noinline_allowed_calls": noinline_allowed_calls,
             "noinline_callees": noinline_callees,
             "slowpath_calls": slowpath_calls,
+            "bar_sync_count": bar_sync_count,
+            "bar_arv_count": bar_arv_count,
+            "distinct_bar_ids": sorted(distinct_bar_ids),
+            "bssy_around_bar": bssy_around_bar,
+            "l1_wipe_spin_loop_count": len(l1_wipe_spin_loops),
+            "l1_wipe_spin_loops": l1_wipe_spin_loops,
+            "ldgsts_unawaited_bar_count": len(ldgsts_unawaited_bars),
+            "ldgsts_unawaited_bars": ldgsts_unawaited_bars,
         }
     return per_fn
 
@@ -609,6 +691,7 @@ def run_ptxas_matrix(
     use_fast_math: bool = True,
     allow_noinline: bool = False,
     allow_noinline_regex: str | None = None,
+    strict_sync: bool = False,
     legacy_image: str = CUDA_LEGACY_IMAGE_DEFAULT,
     modern_image: str = CUDA_MODERN_IMAGE_DEFAULT,
     prefer_docker_modern: bool = False,
@@ -788,8 +871,18 @@ def run_ptxas_matrix(
                     noinline_allowed = int(sm.get("noinline_allowed_calls", 0))
                     noinline_callees = list(sm.get("noinline_callees") or [])
                     slowpath_calls = int(sm.get("slowpath_calls", 0))
+                    l1_wipe_loops = list(sm.get("l1_wipe_spin_loops") or [])
+                    ldgsts_unawaited = list(sm.get("ldgsts_unawaited_bars") or [])
                     ctas, warps, occ = _estimate_occupancy(arch, ent["regs"], ent["static_smem_bytes"], block_threads)
                     viols: list[str] = []
+                    sync_warns: list[str] = []
+                    if ldgsts_unawaited:
+                        viols.append(f"CP_ASYNC_MISSING_WAIT({';'.join(ldgsts_unawaited[:2])})")
+                    if l1_wipe_loops:
+                        msg_l1 = f"L1_WIPE_IN_SPIN_LOOP({';'.join(l1_wipe_loops[:2])})"
+                        sync_warns.append(msg_l1)
+                        if strict_sync:
+                            viols.append(msg_l1)
                     if ent["stack_bytes"] > 0 or ent["cum_stack_bytes"] > 0:
                         viols.append(f"STACK({ent['stack_bytes']}B/cum={ent['cum_stack_bytes']}B)")
                     if ent["spill_stores"] > 0 or ent["spill_loads"] > 0:
@@ -846,6 +939,10 @@ def run_ptxas_matrix(
                         "warps_per_sm": warps,
                         "occupancy_pct": occ,
                         "ptxas_warnings": warns,
+                        "sync_warnings": sync_warns,
+                        "l1_wipe_spin_loop_count": len(l1_wipe_loops),
+                        "ldgsts_unawaited_bar_count": len(ldgsts_unawaited),
+                        "distinct_bar_ids": list(sm.get("distinct_bar_ids") or []),
                         "violations": viols,
                         "elapsed_ms": elapsed_ms,
                     })
