@@ -924,6 +924,39 @@ _AFFINITY_RULES: list[tuple[re.Pattern[str], tuple[str, ...], dict[str, int]]] =
             "mufu-tanh-silu-vs-f16x2-split-and-lg2-offload-anti": 5,
         },
     ),
+    (
+        re.compile(r"1\s*cta/sm|2\s*ctas?/sm|barrier.?stagger|occupancy.?staircase|dead.?zone.*reg|theoreticaloccupancy|warps/smsp|1\s*w/smsp|2\s*w/smsp"),
+        (),
+        {
+            "smsp-occupancy-staircase-1cta-vs-2cta-barrier-staggering": 12,
+            "ncu-multipipe-stall-to-lever-balance-matrix": 5,
+        },
+    ),
+    (
+        re.compile(r"warp.?specializ|setmaxnreg|named.?bar.*ping.?pong|ping.?pong.*(?:bar\.sync|wgmma|cta)|producer.?consumer.*warp|frag0|frag1|register.?double.?buffer"),
+        (),
+        {
+            "warp-specialization-pingpong-ada-named-bar-vs-hopper-setmaxnreg": 12,
+            "smsp-occupancy-staircase-1cta-vs-2cta-barrier-staggering": 5,
+        },
+    ),
+    (
+        re.compile(r"wave.?quant|tail.?wave|eta_sm|lpt.*(?:sched|causal|reverse)|reverse.*(?:causal|tile).*sched|hi\+lo|folded.*pair|two.?tile.*stream.?k"),
+        (),
+        {
+            "wave-quantization-sm-quantum-lpt-and-hybrid-streamk": 12,
+            "l2-bounded-raster-group-m-and-streamk-wave-merge-divisor": 5,
+        },
+    ),
+    (
+        re.compile(r"stall_not_selected|stall_math_pipe_throttle|stall_short_scoreboard|stall_lg_throttle|multi.?pipe.*balanc|issueslotutilization"),
+        (),
+        {
+            "ncu-multipipe-stall-to-lever-balance-matrix": 9,
+            "smsp-occupancy-staircase-1cta-vs-2cta-barrier-staggering": 5,
+            "consumer-gpu-mma-coissue-pipe-budgets-imma-bmma-hmma": 5,
+        },
+    ),
 ]
 
 

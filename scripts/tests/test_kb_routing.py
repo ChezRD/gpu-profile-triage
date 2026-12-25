@@ -647,6 +647,10 @@ class KbRoutingTests(GpuDiagTestCase):
             ("IMMA BMMA co-issue SHFL LSU cliff pipe budget", "consumer-gpu-mma-coissue-pipe-budgets-imma-bmma-hmma"),
             ("2:4 sparse IMMA.SP QMMA.SP FP8 F2FP HMNMX2", "sparse-2to4-tc-fp8-kv-convert-and-bf16x2-simd-sm89-sm120"),
             ("CCTL.E.RML2 discard.global.L2 RED.E.ADD prefetch", "l2-discard-cctl-rml2-fire-and-forget-red-prefetch-and-evict-hints"),
+            ("2 CTAs/SM 128t barrier staggering occupancy staircase warps/SMSP", "smsp-occupancy-staircase-1cta-vs-2cta-barrier-staggering"),
+            ("named-barrier ping-pong bar.sync 1 2 setmaxnreg warp specialization", "warp-specialization-pingpong-ada-named-bar-vs-hopper-setmaxnreg"),
+            ("wave quantization N_SM quantum LPT reverse causal tail Stream-K", "wave-quantization-sm-quantum-lpt-and-hybrid-streamk"),
+            ("stall_not_selected stall_math_pipe_throttle stall_short_scoreboard multi-pipe balance", "ncu-multipipe-stall-to-lever-balance-matrix"),
         ]
         for q, want_id in bm25_cases:
             r_q = run_diag("recipes", "--search", q, "--top", "3", "--json")
@@ -667,6 +671,14 @@ class KbRoutingTests(GpuDiagTestCase):
                  "title": "[NCU] k_red: REDUX.SUM BAR.RED.POPC BAR.ARV MATCH.ALL"},
                 {"id": "F005", "severity": "HIGH", "category": "NCU_KERNEL_TRIAGE", "impact_ms": 1.7,
                  "title": "[NCU] k_kv: CCTL.E.RML2 discard.global.L2 RED.E.ADD"},
+                {"id": "F006", "severity": "HIGH", "category": "NCU_KERNEL_TRIAGE", "impact_ms": 2.4,
+                 "title": "[NCU] k_gemm: 1 CTA/SM 256t TheoreticalOccupancy barrier staggering warps/SMSP"},
+                {"id": "F007", "severity": "HIGH", "category": "NCU_KERNEL_TRIAGE", "impact_ms": 2.1,
+                 "title": "[NCU] k_gemm: warp specialization setmaxnreg named-barrier ping-pong"},
+                {"id": "F008", "severity": "HIGH", "category": "NCU_KERNEL_TRIAGE", "impact_ms": 1.9,
+                 "title": "[NCU] k_gemm: wave quantization tail wave eta_SM LPT reverse causal schedule"},
+                {"id": "F009", "severity": "HIGH", "category": "NCU_KERNEL_TRIAGE", "impact_ms": 1.6,
+                 "title": "[NCU] k_gemm: stall_not_selected stall_math_pipe_throttle multi-pipe balance IssueSlotUtilization"},
             ],
         }
         mf = self.td / "domain_advise_manifest.json"
@@ -681,6 +693,10 @@ class KbRoutingTests(GpuDiagTestCase):
             "F003": "ftz-subnormal-div-sqrt-speedup-vs-underflow-trap",
             "F004": "redux-sum-bar-red-split-bar-arv-and-vote-match-collectives",
             "F005": "l2-discard-cctl-rml2-fire-and-forget-red-prefetch-and-evict-hints",
+            "F006": "smsp-occupancy-staircase-1cta-vs-2cta-barrier-staggering",
+            "F007": "warp-specialization-pingpong-ada-named-bar-vs-hopper-setmaxnreg",
+            "F008": "wave-quantization-sm-quantum-lpt-and-hybrid-streamk",
+            "F009": "ncu-multipipe-stall-to-lever-balance-matrix",
         }
         for fid, want_id in expected.items():
             self.assertIn(want_id, by_fid[fid], f"{fid} missed {want_id}: {by_fid[fid]}")
