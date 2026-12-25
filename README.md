@@ -30,14 +30,9 @@ AI agents guess when optimizing CUDA kernels. They misread partial profiler tabl
 
 ## How It Works
 
-```mermaid
-flowchart LR
-    A["1. Capture<br/>nsys / ncu / audit"] --> B["2. Triage<br/>F001..F0NN + KB"]
-    B --> C{"3. Coverage<br/>100%?"}
-    C -- No --> B
-    C -- Yes --> D["4. Edit Kernel"]
-    D --> E["5. Prove<br/>faial · ptxas · sanitize · diff"]
-```
+<p align="center">
+  <img src="assets/workflow.svg" alt="Evidence-gated 5-step workflow: Capture, Triage, 100% Coverage Gate, Edit, Prove" width="100%">
+</p>
 
 Example compact output on a live kernel:
 
@@ -144,7 +139,7 @@ gpu-profile-triage/
 ├── SKILL.md            # Agent workflow contract
 ├── README.md           # Project overview & setup
 ├── LICENSE             # MIT License
-├── assets/banner.jpg   # Header banner
+├── assets/             # Header banner & workflow diagram (SVG)
 ├── docker/             # Faial + CUDA 12.4 / 13.4 Dockerfiles & shims
 ├── references/         # 348 recipes, index, diagnosis matrix & lever tables
 └── scripts/            # gpu_diag.py, gpu_diag_lib/, 81-test suite
