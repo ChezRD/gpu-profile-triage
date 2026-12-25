@@ -46,6 +46,9 @@ python3 "$DIAG" sass-verify    <exe_or_cubin> --expect aligned_vec_copy imma_s8 
 python3 "$DIAG" audit --binary <exe> --src-dir <src...> --strict-int [--ban-regex "fp16out|EP_HALF"] --out /tmp/diag_audit.json
 # Exit codes: 0=clean, 1=hard Pure-INT/spill/ban fail, 2=SASS IMAD/MUFU warnings (do NOT ignore; `--allow-warnings` only after NCU/manifest proof).
 python3 "$DIAG" hygiene <src...> --strict   # LOC, ASCII, __CUDA_ARCH__, static bans, SYNC-01..07 guards, Pure-INT FP, dup #includes, kernel zoo, launch magic, dead __device__/inline helpers (`dead_helper_count==0`), & jscpd clones (`--min-lines 6 --min-tokens 50`)
+# Naming Convention (ADVISORY ONLY — never blocks `--strict`; ask the user before renaming existing files/kernels!):
+#   Dirs:    `arch/` (`arch_common.cuh`, `arch_ops.cuh`, `r<N>[a-z]?_<arch>_ops.cuh`), `rungs/` (`r<N>[a-z]?_<arch>.cu`), `<op_domain>/` (`attn/`, `gemm/`, `ssm/`, `epilogue/`, `gather/`, `core/`)
+#   Kernels: `k_[<rung>_]<op_domain>_<stage>[_<variant>]` (lowercase snake_case; keeps `nsys`/`ncu`/`advise` op matchers & KB checklists 100% deterministic; opt-out per file/kernel via `// NAMING_SCHEME_OK(reason=...)`).
 python3 "$DIAG" sync-check <target.cu|.cuh> [-I "$SRC"] [--instantiate 'ns::k_foo<...>(...)'] [--strict-warp]   # Clang + LLVM UniformityAnalysis static CTA barrier-divergence & early-return gate
 
 # 1e. One-shot triage bundle (generates diag_manifest.json + diag_headroom.json + diag_advice.json + diag_response.json, auto-binds op-level 1 WIN + 1 ANTI KB checklists for top-8 hot ops, surfaces top 2 KB recipes & flags prior LOSE hypotheses; never bypass KB recipes with `--read-recipes 0`):

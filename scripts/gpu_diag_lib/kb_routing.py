@@ -258,13 +258,13 @@ def classify_kernel_op(kernel_name: str) -> str | None:
         return "attention.reduce"
     if re.search(r"lm_head|unembed|argmax|vocab|logits?", s):
         return "lm_head"
-    if re.search(r"attn|attention|split_?kv|sdpa|flash_?attn|kv_(?:decode|verify|cache|score|select|gqa)", s):
+    if re.search(r"attn|attention|split_?kv|sdpa|flash_?attn|kv_?[a-z0-9_]*(?:decode|prefill|verify|cache|score|select|gqa|sparse|paged)", s):
         return "attention.verify"
     if re.search(r"\bgdn\b|gdn_|ssm|mamba|conv1d|recur|state_?space|delta_?net|linear_?attn|wy_|kkt_solve", s):
         return "ssm.gdn"
     if re.search(r"(?:^|[\W_])(?:moe|expert|router|routed)(?:$|[\W_])", s):
         return "moe.grouped"
-    if re.search(r"gemm|gemv|imma|hmma|dp4a|q4_k|q6_k|q8_0|w8a8|w4a8|mxfp4|nvfp4|ffn|mlp|proj|linear|matmul|quant", s):
+    if re.search(r"gemm|gemv|imma|hmma|qmma|bmma|wgmma|tcgen05|omma|ozaki|dp4a|q4_k|q6_k|q8_0|w8a8|w4a8|mxfp4|nvfp4|ffn|mlp|proj|linear|matmul|quant", s):
         return "gemm.quant"
     return None
 

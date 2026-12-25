@@ -665,6 +665,20 @@ def _print_hygiene(data: dict[str, Any], full: bool = False) -> None:
             print(f"  {fs['file']:32s} LOC={fs['loc']:4d}/{fs['limit']:4d} non_ascii={fs['non_ascii_lines']} arch_if={fs['arch_ifdef_lines']} bans={fs['ban_hits']}")
     for v in (data.get("violations") or [])[: (100 if full else 12)]:
         print(f"  [{v['severity']:6s}] {v['rule']} {v['file']}:{v['line']} | {v['snippet'][:110]}")
+    nrec = data.get("naming_recommendations") or {}
+    n_items = nrec.get("items") or []
+    if n_items:
+        lim_n = 50 if full else 6
+        print(
+            f"Naming Recommendations (ADVISORY ONLY, non-blocking; ask user before renaming; {len(n_items)} item(s)):"
+        )
+        scheme = nrec.get("recommended_scheme") or {}
+        if scheme.get("kernels"):
+            print(f"  Scheme: {scheme['kernels']} | dirs: arch/, rungs/r<N>_<arch>.cu, attn/, gemm/, ssm/, epilogue/, gather/, core/")
+        for it in n_items[:lim_n]:
+            print(f"  [ADV   ] {it['rule']} {it['file']}:{it['line']} | {it['snippet'][:130]}")
+        if not full and len(n_items) > lim_n:
+            print(f"  ... (+{len(n_items) - lim_n} more advisory naming item(s); pass --full)")
 
 
 def _print_sync_check(data: dict[str, Any], full: bool = False) -> None:

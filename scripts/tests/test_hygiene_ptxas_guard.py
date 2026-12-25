@@ -1418,3 +1418,73 @@ template __global__ void k_tmpl_demo<32, true>(int*);
             self.assertTrue(by_arch["sm_61"].startswith("docker:"), by_arch)
             self.assertIn("cuda-legacy", d.get("docker_sessions", {}))
 
+    def test_93_hygiene_advisory_rung_op_naming_scheme(self) -> None:
+        """Advisory rung/op naming recommendations MUST NEVER fail `--strict` (`exit 0`, `passed=True`),
+        must mark `ask_user_before_renaming=True`, catch non-conforming files/kernels (`NAMING-01/02/03`),
+        accept clean rung/op names (including `void __launch_bounds__(...) k_...`), and honor `NAMING_SCHEME_OK`."""
+        # 1) Clean rung + op-domain tree -> 0 advisory items
+        clean_root = self.td / "clean_csrc"
+        (clean_root / "arch").mkdir(parents=True)
+        (clean_root / "rungs").mkdir(parents=True)
+        (clean_root / "attn").mkdir(parents=True)
+        (clean_root / "gemm").mkdir(parents=True)
+        (clean_root / "arch" / "r2b_ada_ops.cuh").write_text("#pragma once\n// rung ops\n", encoding="utf-8")
+        (clean_root / "rungs" / "r3_hopper.cu").write_text(
+            "__global__ void __launch_bounds__(128, 2) k_r3_wgmma_plain8(const int* a, int* b) { int i = threadIdx.x; b[i] = a[i]; }\n",
+            encoding="utf-8",
+        )
+        (clean_root / "attn" / "kv_planar.cuh").write_text(
+            "__global__ __launch_bounds__(128, 2) void k_kv_planar_gqa_decode_d128(const int* a, int* b) { int i = threadIdx.x; b[i] = a[i]; }\n",
+            encoding="utf-8",
+        )
+        (clean_root / "gemm" / "gemm_ozaki2.cuh").write_text(
+            "__global__ void k_ozaki2_split_f32_to_s8u8(const int* a, int* b) { int i = threadIdx.x; b[i] = a[i]; }\n",
+            encoding="utf-8",
+        )
+        out_c = self.td / "hyg_clean_93.json"
+        r_c = run_diag("hygiene", str(clean_root), "--strict", "--no-dup-check", "--no-dead-helpers", "--out", str(out_c))
+        self.assertEqual(r_c.returncode, 0, r_c.stdout + r_c.stderr)
+        dc = json.loads(out_c.read_text(encoding="utf-8"))
+        self.assertTrue(dc["passed"])
+        self.assertEqual(dc["naming_recommendations"]["count"], 0, dc["naming_recommendations"])
+        self.assertTrue(dc["naming_recommendations"]["advisory_only"])
+        self.assertTrue(dc["naming_recommendations"]["ask_user_before_renaming"])
+
+        # 2) Non-conforming tree -> emits advisory items, YET `--strict` STILL exits 0 (`passed=True`)!
+        bad_root = self.td / "bad_csrc"
+        (bad_root / "rungs").mkdir(parents=True)
+        (bad_root / "MyKernels.cu").write_text(
+            "__global__ void runStuff(const int* a, int* b) { int i = threadIdx.x; b[i] = a[i]; }\n"
+            "// NAMING_SCHEME_OK(reason=external C ABI symbol)\n"
+            "__global__ void legacyAbiKernel(const int* a, int* b) { int i = threadIdx.x; b[i] = a[i]; }\n",
+            encoding="utf-8",
+        )
+        (bad_root / "rungs" / "r1_turing.cu").write_text(
+            "__global__ void k_gemm_plain(const int* a, int* b) { int i = threadIdx.x; b[i] = a[i]; }\n",
+            encoding="utf-8",
+        )
+        out_b = self.td / "hyg_bad_93.json"
+        r_b = run_diag("hygiene", str(bad_root), "--strict", "--no-dup-check", "--no-dead-helpers", "--out", str(out_b))
+        self.assertEqual(r_b.returncode, 0, "Advisory naming recommendations must NEVER fail --strict!")
+        db = json.loads(out_b.read_text(encoding="utf-8"))
+        self.assertTrue(db["passed"])
+        self.assertEqual(db["violations"], [])
+        rules_hit = {(it["rule"], it["symbol"]) for it in db["naming_recommendations"]["items"]}
+        self.assertIn(("NAMING-01_FILE_SCHEME", "MyKernels.cu"), rules_hit)
+        self.assertIn(("NAMING-02_KERNEL_PREFIX", "runStuff"), rules_hit)
+        self.assertIn(("NAMING-03_OP_MATCHER_TOKEN", "runStuff"), rules_hit)
+        self.assertIn(("NAMING-02_RUNG_KERNEL_PREFIX", "k_gemm_plain"), rules_hit)
+        self.assertFalse(any(it["symbol"] == "legacyAbiKernel" for it in db["naming_recommendations"]["items"]))
+        self.assertIn("ADVISORY ONLY", r_b.stdout)
+        self.assertIn("ask user before renaming", r_b.stdout)
+
+        # 3) Verify canonical rung/op kernel names classify cleanly in kb_routing.classify_kernel_op
+        sys.path.insert(0, str(DIAG.parent))
+        from gpu_diag_lib.kb_routing import classify_kernel_op
+        self.assertEqual(classify_kernel_op("k_kv_planar_gqa_decode_d128"), "attention.verify")
+        self.assertEqual(classify_kernel_op("k_kv_planar_gqa_decode_merge"), "attention.reduce")
+        self.assertEqual(classify_kernel_op("k_r3_wgmma_plain8"), "gemm.quant")
+        self.assertEqual(classify_kernel_op("k_r4_tcgen05_plain8"), "gemm.quant")
+        self.assertEqual(classify_kernel_op("k_moe_grouped_imma_b128"), "moe.grouped")
+
+

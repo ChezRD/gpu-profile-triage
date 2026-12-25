@@ -12,6 +12,7 @@ from typing import Any, Callable
 from .common import get_work_tmp_root
 from .hygiene_scanners import (
     _scan_dead_helpers,
+    _scan_naming_recommendations,
     _scan_smem_bank_conflicts,
     _scan_sync_hazards,
     _scan_tu_zoo_and_contracts,
@@ -161,6 +162,7 @@ def run_hygiene(
         "dead_helper_count": 0,
         "duplicate_clones": 0,
         "duplicate_lines": 0,
+        "naming_recommendations": 0,
     }
     file_stats: list[dict[str, Any]] = []
 
@@ -239,6 +241,8 @@ def run_hygiene(
     _scan_smem_bank_conflicts(files, violations, counts)
     _scan_sync_hazards(files, violations, counts)
     _scan_unroll_hazards(files, violations, counts)
+    naming_recs = _scan_naming_recommendations(files)
+    counts["naming_recommendations"] = len(naming_recs)
 
     auto_dead_eligible = any(sp.is_dir() for sp in src_paths) or any(f.suffix in (".cu", ".cpp") for f in files)
     dead_enabled = auto_dead_eligible if check_dead_helpers is None else bool(check_dead_helpers)
@@ -319,5 +323,16 @@ def run_hygiene(
         "dead_helpers_report": dead_report,
         "dead_helpers": dead_report["dead_helpers"],
         "violations": violations,
+        "naming_recommendations": {
+            "advisory_only": True,
+            "ask_user_before_renaming": True,
+            "recommended_scheme": {
+                "dirs": "arch/ (arch_common.cuh, arch_ops.cuh, r<N>[a-z]?_<arch>_ops.cuh), rungs/ (r<N>[a-z]?_<arch>.cu), <op_domain>/ (attn/, gemm/, ssm/, epilogue/, gather/, core/)",
+                "kernels": "k_[<rung>_]<op_domain>_<mechanism_or_stage>[_<variant>]",
+                "agent_policy": "RECOMMENDATION ONLY (never blocks --strict): ask the user whether to rename existing files/kernels to match this scheme.",
+            },
+            "count": len(naming_recs),
+            "items": naming_recs,
+        },
         "summary": counts,
     }
