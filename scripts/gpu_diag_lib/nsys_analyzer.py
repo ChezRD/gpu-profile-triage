@@ -71,6 +71,22 @@ def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return merged
 
 
+def _interval_overlap_ns(a: list[tuple[int, int]], b: list[tuple[int, int]]) -> int:
+    """Exact total overlap duration (ns) between two sorted, non-overlapping interval lists."""
+    i = j = 0
+    total = 0
+    while i < len(a) and j < len(b):
+        s = max(a[i][0], b[j][0])
+        e = min(a[i][1], b[j][1])
+        if e > s:
+            total += e - s
+        if a[i][1] < b[j][1]:
+            i += 1
+        else:
+            j += 1
+    return total
+
+
 def analyze_nsys(
     input_path: Path,
     min_pct: float = 0.5,
@@ -304,14 +320,42 @@ def analyze_nsys(
             else:
                 ent["host_calls"] += 1
 
-        # 6. Merge all GPU active intervals to compute exact GPU busy & idle gaps
-        all_intervals = [(r["start"], r["end"]) for r in kernels]
+        # 6. Merge all GPU active intervals to compute exact GPU busy, overlap, and idle gaps
+        raw_kernel_intervals = [(r["start"], r["end"]) for r in kernels]
+        kernel_merged = _merge_intervals(list(raw_kernel_intervals))
+        kernel_union_ns = sum(e - s for s, e in kernel_merged)
+        sum_kernel_ns = sum(max(0, e - s) for s, e in raw_kernel_intervals)
+        kernel_concurrency_ratio = round(sum_kernel_ns / max(1, kernel_union_ns), 3) if kernel_union_ns > 0 else 1.0
+
+        pcie_memcpy = [m for m in memcpy_ops if m["kind"] in ("H2D", "D2H")]
+        pcie_merged = _merge_intervals([(m["start"], m["end"]) for m in pcie_memcpy])
+        pcie_union_ns = sum(e - s for s, e in pcie_merged)
+        pcie_overlapped_ns = _interval_overlap_ns(pcie_merged, kernel_merged) if pcie_merged else 0
+        exposed_dma_ns = max(0, pcie_union_ns - pcie_overlapped_ns)
+        dma_overlap_pct = round(100.0 * pcie_overlapped_ns / pcie_union_ns, 1) if pcie_union_ns > 0 else None
+
+        all_intervals = list(raw_kernel_intervals)
         all_intervals.extend((m["start"], m["end"]) for m in memcpy_ops)
         all_intervals.extend(memset_intervals)
         merged = _merge_intervals(all_intervals)
         window_ns = max(1, win_end - win_start)
         busy_ns = sum(e - s for s, e in merged)
         idle_ns = max(0, window_ns - busy_ns)
+
+        # Distinguish a single early startup warmup gap from steady-state idle.
+        startup_gap_ns = 0
+        for idx in range(len(merged) - 1):
+            gs = merged[idx][1]
+            ge = merged[idx + 1][0]
+            gdur = ge - gs
+            if (
+                gdur >= 500_000
+                and (gs - win_start) <= int(0.15 * window_ns)
+                and idle_ns > 0
+                and gdur >= int(0.5 * idle_ns)
+            ):
+                startup_gap_ns = max(startup_gap_ns, gdur)
+        steady_idle_ns = max(0, idle_ns - startup_gap_ns)
 
         # Build event lookup for gap endpoints
         gpu_events.sort(key=lambda x: x[0])
@@ -420,7 +464,7 @@ def analyze_nsys(
                 kernels_out.append(k_row)
             cum += pct
 
-        # Summarize Memcpy by kind + pageable
+        # Summarize Memcpy by kind + pageable (including effective GB/s & avg transfer size)
         mc_agg: dict[str, dict[str, Any]] = {}
         for m in memcpy_ops:
             k = f"{m['kind']}:{m['src_kind']}->{m['dst_kind']}"
@@ -428,6 +472,19 @@ def analyze_nsys(
             ent["calls"] += 1
             ent["total_bytes"] += m["bytes"]
             ent["total_ms"] += (m["end"] - m["start"]) / 1e6
+        memcpy_summary_rows = sorted(
+            [
+                {
+                    **v,
+                    "total_ms": round(v["total_ms"], 3),
+                    "total_mb": round(v["total_bytes"] / 1e6, 3),
+                    "gb_s": round(v["total_bytes"] / (v["total_ms"] * 1e6), 2) if v["total_ms"] > 0.0 else 0.0,
+                    "avg_bytes_per_call": int(v["total_bytes"] // max(1, v["calls"])),
+                }
+                for v in mc_agg.values()
+            ],
+            key=lambda x: -x["calls"],
+        )
 
         sorted_gaps = sorted(gap_chains.values(), key=lambda x: -x["total_ms"])
         for g in sorted_gaps:
@@ -470,6 +527,20 @@ def analyze_nsys(
             trace_warnings.append(
                 f"STAGING_PAGEABLE_MEMCPY: {pageable_cnt} memcpy ops use Pageable host memory (forces CPU staging copy instead of pinned DMA)."
             )
+        frag_rows = [
+            mr for mr in memcpy_summary_rows
+            if mr["kind"] in ("H2D", "D2H")
+            and mr["calls"] >= 32
+            and 0 < mr["avg_bytes_per_call"] <= 16_384
+            and mr["gb_s"] < 5.0
+        ]
+        if frag_rows:
+            sample_fr = ", ".join(f"{r['kind']}({r['calls']}x,avg={r['avg_bytes_per_call']}B,{r['gb_s']}GB/s)" for r in frag_rows[:3])
+            trace_warnings.append(
+                f"PCIE_SMALL_SLICE_FRAGMENTATION: small PCIe transfers collapse link bandwidth ({sample_fr}). "
+                "Coalesce layer/plane slices on GPU into contiguous page-first staging buffers before DMA. "
+                "See KB recipe `hierarchical-kv-offload-layer-first-vs-page-first-pcie-dma-coalescing` and `kv-page-4kib-alignment-and-tiered-dramless-nvme-l3-prefetch`."
+            )
         fp_mat_kernels = [k["short_name"] for k in kernels_out if any(f in ("MUTABLE_HALF_OUT_PTR", "MUTABLE_FLOAT_OUT_PTR") for f in k["flags"])]
         if fp_mat_kernels:
             trace_warnings.append(
@@ -510,7 +581,10 @@ def analyze_nsys(
 
         autonomy_violations: list[str] = []
         if s_h2d := sum(1 for m in memcpy_ops if m["kind"] == "H2D"):
-            autonomy_violations.append(f"H2D_IN_WINDOW({s_h2d})")
+            if dma_overlap_pct is not None and dma_overlap_pct >= 80.0 and pageable_cnt == 0:
+                autonomy_violations.append(f"OVERLAPPED_ASYNC_H2D_IN_WINDOW({s_h2d},hidden={dma_overlap_pct}%)")
+            else:
+                autonomy_violations.append(f"H2D_IN_WINDOW({s_h2d})")
         if (s_d2h := sum(1 for m in memcpy_ops if m["kind"] == "D2H")) > 1:
             autonomy_violations.append(f"MULTI_D2H_IN_WINDOW({s_d2h})")
         if alloc_free_api_calls > 0:
@@ -529,6 +603,13 @@ def analyze_nsys(
             "gpu_busy_ms": round(busy_ns / 1e6, 3),
             "gpu_idle_ms": round(idle_ns / 1e6, 3),
             "gpu_idle_pct": round(100.0 * idle_ns / window_ns, 2),
+            "startup_gap_ms": round(startup_gap_ns / 1e6, 3),
+            "steady_state_idle_pct": round(100.0 * steady_idle_ns / window_ns, 2),
+            "sum_kernel_ms": round(sum_kernel_ns / 1e6, 3),
+            "kernel_concurrency_ratio": kernel_concurrency_ratio,
+            "pcie_dma_ms": round(pcie_union_ns / 1e6, 3),
+            "exposed_dma_ms": round(exposed_dma_ns / 1e6, 3),
+            "dma_overlap_pct": dma_overlap_pct,
             "total_kernel_launches": len(kernels),
             "distinct_kernels": len(k_agg),
             "graph_launch_api_calls": graph_launch_api_calls,
@@ -560,10 +641,7 @@ def analyze_nsys(
             "summary": summary_obj,
             "kernels": kernels_out,
             "idle_gap_chains": sorted_gaps[:40],
-            "memcpy_summary": sorted(
-                [{**v, "total_ms": round(v["total_ms"], 3), "total_mb": round(v["total_bytes"] / 1e6, 3)} for v in mc_agg.values()],
-                key=lambda x: -x["calls"],
-            ),
+            "memcpy_summary": memcpy_summary_rows,
             "runtime_sync_apis": sorted(
                 [{"api": k, "calls": v["calls"], "total_ms": round(v["total_ms"], 3)} for k, v in sync_summary.items()],
                 key=lambda x: -x["total_ms"],

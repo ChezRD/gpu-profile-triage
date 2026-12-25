@@ -651,6 +651,9 @@ class KbRoutingTests(GpuDiagTestCase):
             ("named-barrier ping-pong bar.sync 1 2 setmaxnreg warp specialization", "warp-specialization-pingpong-ada-named-bar-vs-hopper-setmaxnreg"),
             ("wave quantization N_SM quantum LPT reverse causal tail Stream-K", "wave-quantization-sm-quantum-lpt-and-hybrid-streamk"),
             ("stall_not_selected stall_math_pipe_throttle stall_short_scoreboard multi-pipe balance", "ncu-multipipe-stall-to-lever-balance-matrix"),
+            ("4 KiB NVMe page padding K5V4 L-3 prefetch DRAM-less fsync p99", "kv-page-4kib-alignment-and-tiered-dramless-nvme-l3-prefetch"),
+            ("adaptive cache price bonus update_price directory payload split LRU SMEM dedup", "sparse-kv-adaptive-cache-price-bonus-and-directory-payload-split"),
+            ("direct quantized Q zero SMEM stage GQA R_CAP read amplification cvt.pack.sat.s8", "direct-quantized-q-zero-smem-stage-and-gqa-rcap-read-amplification"),
         ]
         for q, want_id in bm25_cases:
             r_q = run_diag("recipes", "--search", q, "--top", "3", "--json")
@@ -679,6 +682,12 @@ class KbRoutingTests(GpuDiagTestCase):
                  "title": "[NCU] k_gemm: wave quantization tail wave eta_SM LPT reverse causal schedule"},
                 {"id": "F009", "severity": "HIGH", "category": "NCU_KERNEL_TRIAGE", "impact_ms": 1.6,
                  "title": "[NCU] k_gemm: stall_not_selected stall_math_pipe_throttle multi-pipe balance IssueSlotUtilization"},
+                {"id": "F010", "severity": "HIGH", "category": "NSYS_PCIE_SMALL_SLICE_FRAGMENTATION", "impact_ms": 2.9,
+                 "title": "PCIE_SMALL_SLICE_FRAGMENTATION: small PCIe transfers collapse link bandwidth (4 KiB page_pad_waste DRAM-less NVMe L-3 prefetch)"},
+                {"id": "F011", "severity": "HIGH", "category": "KV_CACHE_OFFLOAD", "impact_ms": 2.2,
+                 "title": "sparse KV adaptive cache price bonus update_price directory payload split score_resident"},
+                {"id": "F012", "severity": "MEDIUM", "category": "NCU_KERNEL_TRIAGE", "impact_ms": 0.8,
+                 "title": "[NCU] k_kv_sparse_i8_d256: PARTIAL_SECTOR_GLOBAL_LD bytes/sector=24.9/32 R_CAP rep"},
             ],
         }
         mf = self.td / "domain_advise_manifest.json"
@@ -697,6 +706,9 @@ class KbRoutingTests(GpuDiagTestCase):
             "F007": "warp-specialization-pingpong-ada-named-bar-vs-hopper-setmaxnreg",
             "F008": "wave-quantization-sm-quantum-lpt-and-hybrid-streamk",
             "F009": "ncu-multipipe-stall-to-lever-balance-matrix",
+            "F010": "kv-page-4kib-alignment-and-tiered-dramless-nvme-l3-prefetch",
+            "F011": "sparse-kv-adaptive-cache-price-bonus-and-directory-payload-split",
+            "F012": "direct-quantized-q-zero-smem-stage-and-gqa-rcap-read-amplification",
         }
         for fid, want_id in expected.items():
             self.assertIn(want_id, by_fid[fid], f"{fid} missed {want_id}: {by_fid[fid]}")

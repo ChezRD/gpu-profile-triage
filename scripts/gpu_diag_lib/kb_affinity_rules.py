@@ -136,6 +136,7 @@ _AFFINITY_RULES: list[tuple[re.Pattern[str], tuple[str, ...], dict[str, int]]] =
         (),
         {
             "multiquery-imma-single-kv-read": 12,
+            "direct-quantized-q-zero-smem-stage-and-gqa-rcap-read-amplification": 10,
             "bmma-1bit-coarse-kv-prefilter": 5,
             "split-kv-makespan-heuristic-and-warp-parallel-merge": 4,
         },
@@ -949,12 +950,37 @@ _AFFINITY_RULES: list[tuple[re.Pattern[str], tuple[str, ...], dict[str, int]]] =
         },
     ),
     (
-        re.compile(r"stall_not_selected|stall_math_pipe_throttle|stall_short_scoreboard|stall_lg_throttle|multi.?pipe.*balanc|issueslotutilization"),
+        re.compile(r"stall_not_selected|stall_math_pipe_throttle|stall_short_scoreboard|stall_lg_throttle|multi.?pipe.*balanc|issueslotutilization|reg_limited_issue_stall"),
         (),
         {
             "ncu-multipipe-stall-to-lever-balance-matrix": 9,
-            "smsp-occupancy-staircase-1cta-vs-2cta-barrier-staggering": 5,
+            "smsp-occupancy-staircase-1cta-vs-2cta-barrier-staggering": 8,
             "consumer-gpu-mma-coissue-pipe-budgets-imma-bmma-hmma": 5,
+        },
+    ),
+    (
+        re.compile(r"pcie_small_slice_fragmentation|4\s*kib.*(?:pad|align)|page_pad_waste|dram.?less.*(?:nvme|ssd|fsync)|l-?3.*prefetch|nvme_tail_ratio|prefetch_headroom"),
+        (),
+        {
+            "kv-page-4kib-alignment-and-tiered-dramless-nvme-l3-prefetch": 12,
+            "hierarchical-kv-offload-layer-first-vs-page-first-pcie-dma-coalescing": 8,
+            "nvme-moe-streaming-buffered-vs-odirect-btrfs-zstd-and-tmpfs-traps": 5,
+        },
+    ),
+    (
+        re.compile(r"adaptive.*(?:cache.*price|residency.*bonus)|update_price|directory.?payload.?split|score_resident|lru.*(?:dedup|smem.*hash)"),
+        (),
+        {
+            "sparse-kv-adaptive-cache-price-bonus-and-directory-payload-split": 12,
+            "kv-page-4kib-alignment-and-tiered-dramless-nvme-l3-prefetch": 6,
+        },
+    ),
+    (
+        re.compile(r"partial_sector_global_ld|r_cap.*rep|direct.*quantized.*q|sm_q.*eliminat|zero.?smem.*q|bytes/sector=2[0-5]"),
+        (),
+        {
+            "direct-quantized-q-zero-smem-stage-and-gqa-rcap-read-amplification": 12,
+            "vectorized-16b-stride-alignment-and-subwarp-shfl-mask-trap": 6,
         },
     ),
 ]

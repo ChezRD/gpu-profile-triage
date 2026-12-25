@@ -204,7 +204,21 @@ def _classify_ncu_kernel(k: dict[str, Any], *, theoretical_kv_bytes: float | Non
     bc_st = _pick_metric(m, "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum") or 0.0
     ld_sec = _pick_metric(m, "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum")
     ld_req = _pick_metric(m, "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum")
+    ld_bps = _pick_metric(m, "smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.ratio")
     st_bps = _pick_metric(m, "smsp__sass_average_data_bytes_per_sector_mem_global_op_st.ratio")
+    gl_sec_tot = _pick_metric(m, "memory_l2_theoretical_sectors_global")
+    gl_sec_ideal = _pick_metric(m, "memory_l2_theoretical_sectors_global_ideal")
+    gl_sec_exc = (
+        max(0.0, gl_sec_tot - gl_sec_ideal)
+        if (gl_sec_tot is not None and gl_sec_ideal is not None)
+        else _pick_metric(m, "derived__memory_l2_theoretical_sectors_global_excessive")
+    )
+    excessive_gl_sec_pct = (
+        round(100.0 * gl_sec_exc / gl_sec_tot, 2)
+        if (gl_sec_exc is not None and gl_sec_tot is not None and gl_sec_tot > 0.0)
+        else None
+    )
+    l1_ld_bytes = round(float(ld_sec) * 32.0, 1) if ld_sec is not None else None
 
     derived_stall_pct, mio_pcsamp_pct, stall_top = _derive_ncu_warp_stalls(m)
     mio_pct = _pick_metric(m, "smsp__warp_issue_stalled_mio_throttle_per_warp_active.pct")
@@ -227,6 +241,15 @@ def _classify_ncu_kernel(k: dict[str, Any], *, theoretical_kv_bytes: float | Non
     if no_inst_pct is None:
         no_inst_pct = derived_stall_pct.get("no_instruction")
     no_inst_rat = _pick_metric(m, "smsp__average_warps_issue_stalled_no_instruction_per_issue_active.ratio")
+    wait_pct = _pick_metric(m, "smsp__warp_issue_stalled_wait_per_warp_active.pct")
+    if wait_pct is None:
+        wait_pct = derived_stall_pct.get("wait")
+    wait_rat = _pick_metric(m, "smsp__average_warps_issue_stalled_wait_per_issue_active.ratio")
+    issue_active_pct = _pick_metric(
+        m,
+        "smsp__issue_active.avg.pct_of_peak_sustained_active",
+        "sm__issue_active.avg.pct_of_peak_sustained_elapsed",
+    )
     xu_pct = _pick_metric(
         m,
         "smsp__inst_executed_pipe_xu.avg.pct_of_peak_sustained_active",
@@ -261,6 +284,18 @@ def _classify_ncu_kernel(k: dict[str, Any], *, theoretical_kv_bytes: float | Non
         diags.append({"pattern": "L2_REUSE_DOMINANT", "severity": "INFO", "evidence": f"dram_pct={dram_pct}%, mem_pct={mem_pct}%, l2_hit={l2_hit}%", "fix": "L2/cache reuse dominant (do not cap >100% BW as hardware error); preserve L2 residency (forbid LDG.E.EF on reused tiles). See KB recipe `ldg-ef-streaming-only-forbid-batched-imma`."})
     if ld_sec and ld_req and (ld_sec / ld_req) > 18.0:
         diags.append({"pattern": "UNCOALESCED_GLOBAL_LD", "severity": "HIGH", "evidence": f"sectors/req={ld_sec/ld_req:.1f} (ideal 4/8/16)", "fix": "Flip thread-to-data mapping for contiguous lane access (SoA / SMEM transpose / explicit aligned LDG.128 or LDG.256 union loads); verify statically with faial-cost --metric ua. See KB recipe `planar-transposed-q8-act-and-sm61-cg-bypass`."})
+    elif (ld_bps is not None and ld_bps < 26.0) or (excessive_gl_sec_pct is not None and excessive_gl_sec_pct >= 8.0):
+        ev_parts = []
+        if ld_bps is not None:
+            ev_parts.append(f"bytes/sector={ld_bps:.1f}/32")
+        if excessive_gl_sec_pct is not None:
+            ev_parts.append(f"excessive_sectors={excessive_gl_sec_pct:.1f}%")
+        diags.append({
+            "pattern": "PARTIAL_SECTOR_GLOBAL_LD",
+            "severity": "MEDIUM",
+            "evidence": ", ".join(ev_parts),
+            "fix": "Non-128B-aligned per-token/row stride wastes global L1TEX/L2 sectors; align or pack sub-byte/planar tiles to 128B boundaries inside each page. See KB recipe `direct-quantized-q-zero-smem-stage-and-gqa-rcap-read-amplification` and `vectorized-16b-stride-alignment-and-subwarp-shfl-mask-trap`.",
+        })
     if st_bps is not None and st_bps < 16.0:
         diags.append({"pattern": "SPARSE_GLOBAL_ST", "severity": "MEDIUM", "evidence": f"bytes/sector={st_bps:.1f}/32", "fix": "Stage stores in SMEM or warp-shuffle pack so contiguous lanes issue coalesced writes; verify with faial-cost --metric ua --only-writes. See KB recipe `dynamic-slice-alignment-elision-and-store-scalarization-anti`."})
     if (bar_pct is not None and bar_pct > 15.0) or (bar_pct is None and bar_rat is not None and bar_rat > 2.0):
@@ -272,13 +307,24 @@ def _classify_ncu_kernel(k: dict[str, Any], *, theoretical_kv_bytes: float | Non
             "evidence": f"no_instruction_pct={no_inst_pct}, no_instruction_ratio={no_inst_rat}",
             "fix": "Instruction cache miss / fetch starvation (commonly from aggressive `#pragma unroll` pushing `.text` > 64 KB / 4096 SASS insts): cap unroll to 4-8 or `#pragma unroll 1` on outer loops and inspect `ptxas-matrix` `text_kb`. See KB recipe `pragma-unroll-sra-mlp-icache-rf-and-smem-rules`.",
         })
-    if (xu_pct is not None and xu_pct > 25.0) or (
-        ((ssb_pct is not None and ssb_pct > 25.0) or (ssb_pct is None and ssb_rat is not None and ssb_rat > 2.5))
+    ssb_high = (ssb_pct is not None and ssb_pct > 25.0) or (ssb_pct is None and ssb_rat is not None and ssb_rat > 2.5)
+    if (xu_pct is not None and xu_pct >= 12.0) or (
+        xu_pct is None
+        and ssb_high
         and (dram_pct is None or dram_pct < 40.0)
         and (tc_pct is None or tc_pct < 20.0)
     ):
         diags.append({"pattern": "SFU_OR_EPILOGUE_BOUND", "severity": "MEDIUM", "evidence": f"xu_pipe={xu_pct}%, short_sb={ssb_pct}, short_sb_ratio={ssb_rat}, dram={dram_pct}%", "fix": "Check transcendental epilogues: replace IEEE SiLU x/(1+exp(-x)) (~60 SASS ops) with tanh.approx identity (~3 ops) and use __fdividef; keep recurrent state in registers. See KB recipe `magic-rcp-and-rsqrt-fma-nr-sfu-offload`."})
-    elif (ssb_pct is not None and ssb_pct > 25.0) or (ssb_pct is None and ssb_rat is not None and ssb_rat > 2.5):
+    elif ssb_high and (theo_occ is not None and theo_occ <= 35.0) and (
+        (wait_pct is not None and wait_pct >= 15.0) or (regs_per_thr is not None and regs_per_thr >= 96)
+    ):
+        diags.append({
+            "pattern": "REG_LIMITED_ISSUE_STALL",
+            "severity": "MEDIUM",
+            "evidence": f"short_sb={ssb_pct}%, wait={wait_pct}%, regs={int(regs_per_thr) if regs_per_thr is not None else 'n/a'}, theo_occ={theo_occ}%, xu_pipe={xu_pct}%",
+            "fix": "Register-limited occupancy leaves too few warps/SMSP to hide fixed-latency ALU/SMEM chains (not SFU-bound). Cut register footprint to cross the next occupancy step, split into 2 CTAs/SM, or interleave independent chains. See KB recipe `smsp-occupancy-staircase-1cta-vs-2cta-barrier-staggering` and `ncu-multipipe-stall-to-lever-balance-matrix`.",
+        })
+    elif ssb_high:
         diags.append({"pattern": "SHORT_SCOREBOARD_DEP", "severity": "MEDIUM", "evidence": f"short_scoreboard_pct={ssb_pct}, short_sb_ratio={ssb_rat}", "fix": "Interleave independent accumulators/chains, keep recurrent state in registers, reduce SMEM round-trips. See KB recipe `sass-lsu-shfl-vs-lds-and-rf-parity-rules`."})
     if fp64_pct is not None and fp64_pct > 0.1:
         diags.append({"pattern": "FP_PIPELINE_VIOLATION", "severity": "HIGH", "evidence": f"fp64_pipe={fp64_pct}% (accidental double)", "fix": "ERROR [PURE-INT GATE]: Remove double literals/math; use integer arithmetic, bit-shifts, or explicit `f` register-only constants. See KB recipe `zero-fp16-int32-smem-epilogue-fusion`."})
@@ -295,24 +341,30 @@ def _classify_ncu_kernel(k: dict[str, Any], *, theoretical_kv_bytes: float | Non
         dram_bytes_read = _pick_metric(m, "dram__bytes_read.sum")
     eff_kv_bytes = theoretical_kv_bytes if (theoretical_kv_bytes is not None and theoretical_kv_bytes > 0) else k.get("theoretical_kv_bytes")
     is_attn_stage1 = bool(
-        re.search(r"attn|attention|split_?kv|sdpa|flash_?attn|kv_decode", kname_l)
-        and not re.search(r"reduce|merge|store|pack|prep|quant|score|select|topk|unpack", kname_l)
+        re.search(r"attn|attention|split_?kv|sdpa|flash_?attn|kv_?[a-z0-9_]*(?:decode|sparse|paged)|k[45]v[45][a-z0-9_]*(?:decode|sparse)", kname_l)
+        and not re.search(r"reduce|merge|store|pack|prep|quant|score|select|topk|unpack|scatter", kname_l)
     )
-    if is_attn_stage1 and gx > 1 and dram_bytes_read is not None:
-        if eff_kv_bytes and float(eff_kv_bytes) > 0 and float(dram_bytes_read) > 1.5 * float(eff_kv_bytes):
-            ratio = float(dram_bytes_read) / float(eff_kv_bytes)
+    if is_attn_stage1 and gx > 1 and (dram_bytes_read is not None or l1_ld_bytes is not None):
+        measured_rd = max(float(dram_bytes_read or 0.0), float(l1_ld_bytes or 0.0))
+        if eff_kv_bytes and float(eff_kv_bytes) > 0 and measured_rd > 1.5 * float(eff_kv_bytes):
+            ratio = measured_rd / float(eff_kv_bytes)
+            src_tag_rd = "l1_global_ld_bytes" if (l1_ld_bytes is not None and float(l1_ld_bytes) >= float(dram_bytes_read or 0.0)) else "dram_bytes_read"
             diags.append({
                 "pattern": "KV_GQA_MULTI_READ",
                 "severity": "HIGH",
-                "evidence": f"grid_x={gx} (>1 GQA head split), dram_bytes_read={dram_bytes_read/1e6:.2f}MB = {ratio:.2f}x theoretical_kv_bytes ({float(eff_kv_bytes)/1e6:.2f}MB > 1.5x)",
-                "fix": "Share 1 KV DRAM read across all GQA Q-heads in one CTA (never split GQA groups along blockIdx.x when L_ctx > L2). See KB recipe `multiquery-imma-single-kv-read`.",
+                "evidence": f"grid_x={gx} (>1 GQA head split), {src_tag_rd}={measured_rd/1e6:.2f}MB = {ratio:.2f}x theoretical_kv_bytes ({float(eff_kv_bytes)/1e6:.2f}MB > 1.5x)",
+                "fix": "Share 1 KV read across all GQA Q-heads in one CTA (never split GQA groups along blockIdx.x when L_ctx > L2; check R_CAP vs rep). See KB recipe `multiquery-imma-single-kv-read` and `direct-quantized-q-zero-smem-stage-and-gqa-rcap-read-amplification`.",
             })
-        elif not eff_kv_bytes and float(dram_bytes_read) >= 8_000_000.0 and (l2_hit is not None and l2_hit < 40.0) and (dram_pct is not None and dram_pct >= 45.0):
+        elif not eff_kv_bytes and (
+            (dram_bytes_read is not None and float(dram_bytes_read) >= 8_000_000.0 and (l2_hit is not None and l2_hit < 40.0) and (dram_pct is not None and dram_pct >= 45.0))
+            or (l1_ld_bytes is not None and float(l1_ld_bytes) >= 32_000_000.0 and dram_bytes_read is not None and float(dram_bytes_read) >= 16_000_000.0)
+        ):
+            l1_s = f", l1_ld={float(l1_ld_bytes)/1e6:.2f}MB" if l1_ld_bytes is not None else ""
             diags.append({
                 "pattern": "KV_GQA_MULTI_READ",
                 "severity": "HIGH",
-                "evidence": f"grid_x={gx} (>1 GQA head split), dram_bytes_read={dram_bytes_read/1e6:.2f}MB, dram_pct={dram_pct}%, l2_hit={l2_hit}% (cold-DRAM multi-CTA KV re-read; pass --kv-bytes for exact ratio)",
-                "fix": "Share 1 KV DRAM read across all GQA Q-heads in one CTA (never split GQA groups along blockIdx.x when L_ctx > L2). See KB recipe `multiquery-imma-single-kv-read`.",
+                "evidence": f"grid_x={gx} (>1 GQA head split), dram_bytes_read={float(dram_bytes_read)/1e6:.2f}MB{l1_s}, dram_pct={dram_pct}%, l2_hit={l2_hit}% (multi-CTA KV re-read; pass --kv-bytes for exact ratio)",
+                "fix": "Share 1 KV read across all GQA Q-heads in one CTA (never split GQA groups along blockIdx.x when L_ctx > L2; check R_CAP vs rep). See KB recipe `multiquery-imma-single-kv-read` and `direct-quantized-q-zero-smem-stage-and-gqa-rcap-read-amplification`.",
             })
 
     if re.search(r"reduce|merge", kname_l) and (
@@ -346,9 +398,14 @@ def _classify_ncu_kernel(k: dict[str, Any], *, theoretical_kv_bytes: float | Non
         "sm_pct": sm_pct,
         "dram_pct": dram_pct,
         "dram_bytes_read": round(float(dram_bytes_read), 1) if dram_bytes_read is not None else None,
+        "l1_global_ld_bytes": l1_ld_bytes,
+        "global_ld_bytes_per_sector": round(float(ld_bps), 2) if ld_bps is not None else None,
+        "excessive_global_sectors_pct": excessive_gl_sec_pct,
         "grid_xyz": [gx, gy, gz] if gx > 0 else None,
         "mem_pct": mem_pct,
         "tensor_pct": tc_pct,
+        "xu_pipe_pct": round(float(xu_pct), 2) if xu_pct is not None else None,
+        "issue_active_pct": round(float(issue_active_pct), 2) if issue_active_pct is not None else None,
         "l1_hit_pct": l1_hit,
         "l2_hit_pct": l2_hit,
         "mio_stall_pct": mio_pct,
@@ -358,6 +415,8 @@ def _classify_ncu_kernel(k: dict[str, Any], *, theoretical_kv_bytes: float | Non
         "long_sb_ratio": lsb_rat,
         "short_sb_pct": ssb_pct,
         "short_sb_ratio": ssb_rat,
+        "wait_stall_pct": wait_pct,
+        "wait_stall_ratio": wait_rat,
         "barrier_pct": bar_pct,
         "barrier_ratio": bar_rat,
         "stall_top": stall_top,

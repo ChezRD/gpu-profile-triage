@@ -30,7 +30,23 @@ def _print_nsys_summary(data: dict[str, Any], top: int = 12, full: bool = False)
     rnd_info = f" | Rounds={s['rounds']} ({s['ms_per_round']} ms/rnd, busy={s['busy_ms_per_round']} ms/rnd)" if s.get("rounds") else ""
     slice_info = f" | SlicedAfter={s['window_sliced_after']}" if s.get("window_sliced_after") else ""
     print(f"Window: {s['window_ms']} ms | Busy: {s['gpu_busy_ms']} ms | Idle: {s['gpu_idle_ms']} ms ({s['gpu_idle_pct']}%){rnd_info}{slice_info}")
+    ov_parts: list[str] = []
+    if s.get("kernel_concurrency_ratio") is not None and float(s["kernel_concurrency_ratio"]) > 1.005:
+        ov_parts.append(f"kernel_conc={s['kernel_concurrency_ratio']}x (sum={s.get('sum_kernel_ms')}ms)")
+    if s.get("dma_overlap_pct") is not None:
+        ov_parts.append(f"DMA={s['dma_overlap_pct']}% hidden (exposed={s.get('exposed_dma_ms')}ms)")
+    if s.get("startup_gap_ms") and float(s["startup_gap_ms"]) > 0.0:
+        ov_parts.append(f"steady_idle={s.get('steady_state_idle_pct')}% (startup_gap={s['startup_gap_ms']}ms)")
+    if ov_parts:
+        print(f"Overlap: {' | '.join(ov_parts)}")
     print(f"Launches: {s['total_kernel_launches']} ({s['distinct_kernels']} distinct) | H2D={s['h2d_calls']} D2H={s['d2h_calls']} D2D={s['d2d_calls']} Pageable={s['pageable_memcpy_calls']}")
+    mc_rows = [m for m in (data.get("memcpy_summary") or []) if m.get("kind") in ("H2D", "D2H")]
+    if mc_rows:
+        mc_s = ", ".join(
+            f"{m['kind']}({m['src']}->{m['dst']} {m['calls']}x {m['total_mb']}MB avg={m.get('avg_bytes_per_call', '?')}B {m.get('gb_s', '?')}GB/s)"
+            for m in mc_rows[:4]
+        )
+        print(f"PCIe Memcpy: {mc_s}")
     aut = data.get("gpu_autonomy") or {}
     if aut:
         status = "PASS" if aut.get("autonomous_pass") else f"FAIL ({', '.join(aut.get('violations', []))})"
@@ -134,7 +150,17 @@ def _print_ncu_summary(data: dict[str, Any], top: int = 25, show_all: bool = Fal
         if show_all and h.get("stall_top"):
             st_items = " ".join(f"{s['reason']}={float(s['pct']):.1f}%" for s in h["stall_top"])
             pcs_s = f" | mio_pcsamp={float(h['mio_pcsamp_pct']):.2f}%" if h.get("mio_pcsamp_pct") is not None else ""
-            print(f"      Stalls: {st_items}{pcs_s}")
+            extra_m: list[str] = []
+            if h.get("issue_active_pct") is not None:
+                extra_m.append(f"issue={float(h['issue_active_pct']):.1f}%")
+            if h.get("xu_pipe_pct") is not None:
+                extra_m.append(f"xu={float(h['xu_pipe_pct']):.1f}%")
+            if h.get("global_ld_bytes_per_sector") is not None:
+                extra_m.append(f"ld_B/sec={float(h['global_ld_bytes_per_sector']):.1f}/32")
+            if h.get("excessive_global_sectors_pct") is not None:
+                extra_m.append(f"gl_exc={float(h['excessive_global_sectors_pct']):.1f}%")
+            ex_s = f" | {' '.join(extra_m)}" if extra_m else ""
+            print(f"      Stalls: {st_items}{pcs_s}{ex_s}")
         rules_sorted = sorted(k.get("ncu_rules") or [], key=lambda r: -(r.get("est_speedup_pct") or 0.0))
         if show_all:
             for d in k["diagnoses"]:

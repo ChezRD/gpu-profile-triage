@@ -1219,4 +1219,150 @@ class NsysNcuDiffTests(GpuDiagTestCase):
         self.assertEqual(by_k["k_smem_clean"]["total_shared_wf_excessive"], 0, by_k["k_smem_clean"])
         self.assertEqual(by_k["k_smem_clean"]["hot_instructions"], [], by_k["k_smem_clean"])
 
+    def test_92_nsys_overlap_pcie_frag_and_ncu_reg_stall_sector_kv_gqa(self) -> None:
+        """Verify new NSYS overlap/PCIe fragmentation metrics and NCU REG_LIMITED_ISSUE_STALL,
+        PARTIAL_SECTOR_GLOBAL_LD, and L2-assisted KV_GQA_MULTI_READ detectors."""
+        import sqlite3
+
+        # 1) NSYS sqlite fixture with concurrent multi-stream kernels + overlapped pinned H2D + startup gap
+        sql_ov = self.td / "overlap_trace.sqlite"
+        conn = sqlite3.connect(str(sql_ov))
+        conn.executescript(
+            """
+            CREATE TABLE TARGET_INFO_GPU (name TEXT, smCount INT, maxWarpsPerSm INT, totalMemory INT, memoryBandwidth REAL);
+            CREATE TABLE StringIds (id INT, value TEXT);
+            CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (
+                start INT, end INT, shortName INT, demangledName INT, correlationId INT,
+                gridX INT, gridY INT, gridZ INT, blockX INT, blockY INT, blockZ INT,
+                registersPerThread INT, staticSharedMemory INT, dynamicSharedMemory INT,
+                localMemoryPerThread INT, graphId INT, graphNodeId INT
+            );
+            CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY (
+                start INT, end INT, copyKind INT, bytes INT, correlationId INT, srcKind INT, dstKind INT
+            );
+            CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME (start INT, end INT, nameId INT, correlationId INT);
+            INSERT INTO TARGET_INFO_GPU VALUES ('Test GPU', 34, 48, 16000000000, 288000000000.0);
+            INSERT INTO StringIds VALUES (1, 'k_attn_sparse'), (2, 'k_scatter_pages'), (3, 'cudaMemcpyAsync');
+            -- Warmup kernel [0, 1ms], startup gap [1ms, 4ms] (3ms), then steady concurrent window [4ms, 54ms]
+            INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES
+                (0, 1000000, 1, 1, 1, 112, 1, 1, 128, 1, 1, 122, 544, 0, 0, 0, 0),
+                (4000000, 54000000, 1, 1, 2, 112, 1, 1, 128, 1, 1, 122, 544, 0, 0, 0, 0),
+                (10000000, 20000000, 2, 2, 3, 64, 1, 1, 128, 1, 1, 18, 0, 0, 0, 0, 0);
+            -- 40 overlapped pinned H2D copies (100% hidden inside [4ms, 54ms], 400KB each -> ~10 GB/s)
+            INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (990000, 4000000, 3, 10);
+            """
+        )
+        for i in range(40):
+            s = 5_000_000 + i * 1_000_000
+            conn.execute("INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (?, ?, 1, 409600, ?, 2, 3)", (s, s + 40_000, 100 + i))
+        conn.commit()
+        conn.close()
+
+        out_ov = self.td / "diag_nsys_ov.json"
+        r_ov = run_diag("nsys", str(sql_ov), "--out", str(out_ov))
+        d_ov = json.loads(out_ov.read_text(encoding="utf-8"))
+        s_ov = d_ov["summary"]
+        self.assertGreater(s_ov["kernel_concurrency_ratio"], 1.15)
+        self.assertAlmostEqual(s_ov["dma_overlap_pct"], 100.0, places=1)
+        self.assertAlmostEqual(s_ov["exposed_dma_ms"], 0.0, places=2)
+        self.assertAlmostEqual(s_ov["startup_gap_ms"], 3.0, places=1)
+        self.assertLess(s_ov["steady_state_idle_pct"], 0.5)
+        self.assertIn("OVERLAPPED_ASYNC_H2D_IN_WINDOW", " ".join(d_ov["gpu_autonomy"]["violations"]))
+        self.assertGreater(d_ov["memcpy_summary"][0]["gb_s"], 9.0)
+        self.assertEqual(d_ov["memcpy_summary"][0]["avg_bytes_per_call"], 409600)
+        self.assertIn("Overlap: kernel_conc=", r_ov.stdout)
+        self.assertFalse(any("PCIE_SMALL_SLICE_FRAGMENTATION" in w for w in d_ov["warnings"]))
+
+        # 2) NSYS sqlite fixture with fragmented 480B H2D slices (0.31 GB/s) must trigger PCIE_SMALL_SLICE_FRAGMENTATION
+        sql_frag = self.td / "frag_trace.sqlite"
+        conn2 = sqlite3.connect(str(sql_frag))
+        conn2.executescript(
+            """
+            CREATE TABLE TARGET_INFO_GPU (name TEXT, smCount INT, maxWarpsPerSm INT, totalMemory INT, memoryBandwidth REAL);
+            CREATE TABLE StringIds (id INT, value TEXT);
+            CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (
+                start INT, end INT, shortName INT, demangledName INT, correlationId INT,
+                gridX INT, gridY INT, gridZ INT, blockX INT, blockY INT, blockZ INT,
+                registersPerThread INT, staticSharedMemory INT, dynamicSharedMemory INT,
+                localMemoryPerThread INT, graphId INT, graphNodeId INT
+            );
+            CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY (
+                start INT, end INT, copyKind INT, bytes INT, correlationId INT, srcKind INT, dstKind INT
+            );
+            INSERT INTO TARGET_INFO_GPU VALUES ('Test GPU', 34, 48, 16000000000, 288000000000.0);
+            INSERT INTO StringIds VALUES (1, 'k_dummy');
+            INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES
+                (0, 5000000, 1, 1, 1, 64, 1, 1, 128, 1, 1, 32, 0, 0, 0, 0, 0),
+                (6000000, 7000000, 1, 1, 2, 64, 1, 1, 128, 1, 1, 32, 0, 0, 0, 0, 0);
+            """
+        )
+        for i in range(64):
+            s = 5_000_000 + i * 2_000
+            conn2.execute("INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (?, ?, 1, 480, ?, 2, 3)", (s, s + 1_500, 200 + i))
+        conn2.commit()
+        conn2.close()
+        out_frag = self.td / "diag_nsys_frag.json"
+        run_diag("nsys", str(sql_frag), "--out", str(out_frag))
+        d_frag = json.loads(out_frag.read_text(encoding="utf-8"))
+        self.assertTrue(any("PCIE_SMALL_SLICE_FRAGMENTATION" in w for w in d_frag["warnings"]), d_frag["warnings"])
+
+        # 3) NCU CSV fixture matching sparse KV decode (xu=4.1%, short_sb=28.4%, wait=25.4%, regs=122, gx=2, L2=55.9%, excessive=8.7%)
+        ncu_csv = self.td / "ncu_sparse_92.csv"
+        cols = [
+            "ID", "Kernel Name", "Grid Size", "Block Size", "CC",
+            "gpu__time_duration.sum",
+            "sm__throughput.avg.pct_of_peak_sustained_elapsed",
+            "gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed",
+            "dram__bytes_read.sum",
+            "lts__t_sector_hit_rate.pct",
+            "launch__waves_per_multiprocessor",
+            "sm__maximum_warps_per_active_cycle_pct",
+            "sm__warps_active.avg.pct_of_peak_sustained_active",
+            "launch__registers_per_thread",
+            "smsp__inst_executed_pipe_xu.avg.pct_of_peak_sustained_active",
+            "smsp__issue_active.avg.pct_of_peak_sustained_active",
+            "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum",
+            "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum",
+            "smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.ratio",
+            "memory_l2_theoretical_sectors_global",
+            "memory_l2_theoretical_sectors_global_ideal",
+            "smsp__average_warps_issue_stalled_selected_per_issue_active.ratio",
+            "smsp__average_warps_issue_stalled_short_scoreboard_per_issue_active.ratio",
+            "smsp__average_warps_issue_stalled_wait_per_issue_active.ratio",
+            "smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio",
+            "smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio",
+        ]
+        units = [
+            "", "", "", "", "", "us", "%", "%", "byte", "%", "", "%", "%", "register/thread",
+            "%", "%", "sector", "", "byte/sector", "sector", "sector", "inst", "inst", "inst", "inst", "inst",
+        ]
+        row = [
+            "0", "void k_kv_sparse_i8_d256<6, 1>(const signed char *)", "(2, 2, 48)", "(128, 1, 1)", "8.9",
+            "758.05", "33.7", "27.8", "56566784", "55.9", "1.41", "33.3", "26.0", "122",
+            "4.1", "36.1", "4783125", "1000000", "26.5", "4790016", "4372224",
+            "1.0", "2.368", "2.122", "1.846", "0.133",
+        ]
+        ncu_csv.write_text(
+            ",".join(f'"{c}"' for c in cols) + "\n"
+            + ",".join(f'"{u}"' for u in units) + "\n"
+            + ",".join(f'"{v}"' for v in row) + "\n",
+            encoding="utf-8",
+        )
+        out_ncu = self.td / "diag_ncu_92.json"
+        r_ncu = run_diag("ncu", str(ncu_csv), "--full", "--out", str(out_ncu))
+        k0 = json.loads(out_ncu.read_text(encoding="utf-8"))["kernels"][0]
+        pats = {d["pattern"] for d in k0["diagnoses"]}
+        self.assertNotIn("SFU_OR_EPILOGUE_BOUND", pats, "xu_pipe=4.1% must NOT misclassify as SFU_OR_EPILOGUE_BOUND")
+        self.assertIn("REG_LIMITED_ISSUE_STALL", pats, pats)
+        self.assertIn("PARTIAL_SECTOR_GLOBAL_LD", pats, pats)
+        self.assertIn("KV_GQA_MULTI_READ", pats, pats)
+        h0 = k0["headline"]
+        self.assertAlmostEqual(h0["xu_pipe_pct"], 4.1, places=1)
+        self.assertAlmostEqual(h0["issue_active_pct"], 36.1, places=1)
+        self.assertAlmostEqual(h0["global_ld_bytes_per_sector"], 26.5, places=1)
+        self.assertAlmostEqual(h0["excessive_global_sectors_pct"], 8.72, places=1)
+        self.assertGreater(h0["l1_global_ld_bytes"], 150_000_000.0)
+        self.assertIn("gl_exc=8.7%", r_ncu.stdout)
+
+
 
