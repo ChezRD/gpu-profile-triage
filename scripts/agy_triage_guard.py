@@ -39,7 +39,15 @@ INSPECT_CMD_RE = re.compile(
 SHARED_MEM_RE = re.compile(r"\b__shared__\b")
 SYNC_BAR_RE = re.compile(r"\b(?:__syncthreads|__syncwarp|bar\.sync)\b")
 FAIAL_FAIL_RE = re.compile(r"\bFAIAL_[A-Z_]+|\bDRF:\s*RACE\b|\bFAIL\s*\(\d+\s+failure")
-FAIAL_WARN_RE = re.compile(r"(?:^|\n)\s*(?:\[FAIL\]\s*FAIAL_\w+:\s*)?WARNING:[^\n]+")
+FAIAL_REAL_RACE_RE = re.compile(r"\bFAIAL_DRF_RACE\b|\bDRF:\s*RACE\b")
+FAIAL_SANITIZER_EXEMPT_RE = re.compile(
+    r"Unsupported loop range|Not_implemented\(|FAIAL_DRF_PARSE_ERROR|FAIAL_DRF_REJECTED"
+    r"|FAIAL_DRF_DROPPED_KERNEL|FAIAL_COST_[A-Z]+_DROPPED_KERNEL|PARSE_ERROR",
+    re.I,
+)
+FAIAL_WARN_RE = re.compile(
+    r"(?:^|\n)\s*(?:\[FAIL\]\s*FAIAL_[A-Z_]+[^\n]*|WARNING:[^\n]+)"
+)
 AUDIT_WARN_RE = re.compile(r"EXIT\s+2\s+\[AUDIT_WARNINGS\][^\n]*")
 PURE_INT_BAN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bcudaMalloc\s*\([^;\n]*sizeof\s*\(\s*(?:__)?half\b"), "cudaMalloc(..., sizeof(half)) intermediate"),
@@ -78,6 +86,7 @@ def _load_ledger(art_dir: Path) -> dict[str, Any]:
         "unverified_faial_cuda": [],
         "faial_parse_failed": False,
         "faial_warnings": [],
+        "sanitize_ok": False,
         "audit_warnings": [],
         "stop_blocks_this_turn": 0,
         "last_notified_cp": -1,
@@ -158,6 +167,24 @@ def _is_valid_manifest(path_str: str) -> bool:
         return isinstance(doc, dict) and doc.get("kind") == "manifest"
     except (OSError, json.JSONDecodeError):
         return False
+
+
+def _apply_sanitize_exemptions(ledger: dict[str, Any]) -> None:
+    """Clear analyzer-limitation faial failures once 4-tool sanitize passed since last CUDA edit.
+
+    NEVER clears real `FAIAL_DRF_RACE` or standalone solver warnings.
+    """
+    if not ledger.get("sanitize_ok"):
+        return
+    warns = [str(w) for w in (ledger.get("faial_warnings") or [])]
+    if any(FAIAL_REAL_RACE_RE.search(w) for w in warns):
+        return
+    if warns and not all(FAIAL_SANITIZER_EXEMPT_RE.search(w) for w in warns):
+        return
+    if ledger.get("faial_parse_failed") or warns:
+        ledger["unverified_faial_cuda"] = []
+        ledger["faial_parse_failed"] = False
+        ledger["faial_warnings"] = []
 
 
 def _prune_deleted(ledger: dict[str, Any]) -> None:
@@ -326,6 +353,7 @@ def _handle_post_tool_use(payload: dict[str, Any], art_dir: Path, ledger: dict[s
             norm = str(Path(path_str).resolve())
             ledger["dirty_after_edit"] = True
             ledger["last_edit_path"] = norm
+            ledger["sanitize_ok"] = False
             streaks = dict(ledger.get("cuda_edit_streak") or {})
             streaks[norm] = int(streaks.get(norm, 0)) + 1
             ledger["cuda_edit_streak"] = streaks
@@ -376,6 +404,7 @@ def _handle_post_tool_use(payload: dict[str, Any], art_dir: Path, ledger: dict[s
                     ledger["faial_parse_failed"] = True
                     if warns:
                         ledger["faial_warnings"] = warns[:5]
+                    _apply_sanitize_exemptions(ledger)
                 else:
                     unv = list(ledger.get("unverified_faial_cuda") or [])
                     remaining = [p for p in unv if Path(p).name not in cmd and p not in cmd]
@@ -384,11 +413,10 @@ def _handle_post_tool_use(payload: dict[str, Any], art_dir: Path, ledger: dict[s
                     if not remaining:
                         ledger["faial_parse_failed"] = False
             elif subcmd == "sanitize" and not failed:
-                # 4/4 compute-sanitizer pass serves as runtime DRF fallback if faial could not parse
-                if ledger.get("faial_parse_failed") or ledger.get("faial_warnings"):
-                    ledger["unverified_faial_cuda"] = []
-                    ledger["faial_parse_failed"] = False
-                    ledger["faial_warnings"] = []
+                # 4/4 compute-sanitizer pass serves as runtime DRF fallback for faial parser/pointer limitations
+                # (works regardless of whether sanitize ran before or after faial, and NEVER waives real FAIAL_DRF_RACE).
+                ledger["sanitize_ok"] = True
+                _apply_sanitize_exemptions(ledger)
 
         _save_ledger(art_dir, ledger)
     return {}

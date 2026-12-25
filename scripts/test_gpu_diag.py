@@ -6395,6 +6395,60 @@ static inline void host_prof_wrap() {
         })
         self.assertEqual(run_hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True}), {})
 
+        # 6) Order-invariant runtime DRF fallback: edit -> sanitize PASS -> faial FAIAL_DRF_REJECTED -> Stop allows ({})
+        run_hook({"hookEventName": "PostToolUse", "toolCall": {"name": "edit_file", "args": {"Path": str(cu)}}})
+        append_transcript(13, "Compute-Sanitizer (4-tool): PASS")
+        run_hook({
+            "hookEventName": "PostToolUse",
+            "stepIdx": 13,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} sanitize -- ./a.out"}},
+        })
+        append_transcript(
+            14,
+            "Faial (all): kernel_demo.cu | FAIL (2 failure(s)) | kernels=0\n"
+            "  [FAIL] FAIAL_DRF_REJECTED: k_moe (pointer-from-memory, at kernel_demo.cu:10)\n"
+            "  [FAIL] FAIAL_COST_BC_DROPPED_KERNEL: faial-cost returned kernels: []",
+        )
+        run_hook({
+            "hookEventName": "PostToolUse",
+            "stepIdx": 14,
+            "error": "exit status 1",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} faial {cu} --mode all -b 128"}},
+        })
+        self.assertEqual(run_hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True}), {})
+
+        # 7) Anti-bypass: real FAIAL_DRF_RACE must NEVER be waived by sanitize PASS
+        append_transcript(
+            15,
+            "Faial (all): kernel_demo.cu | FAIL (1 failure(s)) | kernels=1\n"
+            "  [FAIL] FAIAL_DRF_RACE(rc=0): k_moe [CIDI] kernel_demo.cu:10",
+        )
+        run_hook({
+            "hookEventName": "PostToolUse",
+            "stepIdx": 15,
+            "error": "exit status 1",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} faial {cu} --mode all -b 128"}},
+        })
+        s_race = run_hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True})
+        self.assertEqual(s_race.get("decision"), "continue", s_race)
+        self.assertIn("FAIAL_DRF_RACE", str(s_race.get("reason")))
+
+        # 8) Editing CUDA again resets sanitize_ok so stale sanitize cannot exempt future FAIAL_DRF_REJECTED
+        run_hook({"hookEventName": "PostToolUse", "toolCall": {"name": "edit_file", "args": {"Path": str(cu)}}})
+        append_transcript(
+            16,
+            "Faial (all): kernel_demo.cu | FAIL (1 failure(s)) | kernels=0\n"
+            "  [FAIL] FAIAL_DRF_REJECTED: k_moe (pointer-from-memory, at kernel_demo.cu:10)",
+        )
+        run_hook({
+            "hookEventName": "PostToolUse",
+            "stepIdx": 16,
+            "error": "exit status 1",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} faial {cu} --mode all -b 128"}},
+        })
+        s_stale = run_hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True})
+        self.assertEqual(s_stale.get("decision"), "continue", s_stale)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
