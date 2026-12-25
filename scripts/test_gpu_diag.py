@@ -2826,6 +2826,7 @@ class GpuDiagAllScenariosTests(unittest.TestCase):
             "\t/*1000*/ CALL.REL.NOINC 0x2000 ;\n"
             "\t/*1010*/ CALL.REL.NOINC 0x2100 ;\n"
             "\t/*1020*/ CALL.REL.NOINC 0x2200 ;\n"
+            "\t/*1030*/ CALL.REL.NOINC 0x2300 ;\n"
             "\t/*2000*/ IMAD.MOV.U32 R9, RZ, RZ, 0x0 ;\n"
             "\t/*2010*/ WARPSYNC R15 ;\n"
             "\t/*2020*/ SHFL.BFLY PT, R11, R10, R11, R12 ;\n"
@@ -2839,6 +2840,14 @@ class GpuDiagAllScenariosTests(unittest.TestCase):
             "\t/*2210*/ WARPSYNC R66 ;\n"
             "\t/*2220*/ SHFL.IDX PT, R61, R65, R0, R61 ;\n"
             "\t/*2230*/ RET.REL.NODEC R16 0x0 ;\n"
+            "\t/*2300*/ IMAD.MOV.U32 R44, RZ, RZ, -0x1 ;\n"
+            "\t/*2310*/ IMAD.MOV.U32 R7, RZ, RZ, 0x1f ;\n"
+            "\t/*2320*/ WARPSYNC R44 ;\n"
+            "\t/*2330*/ SHFL.BFLY PT, R24, R41, R24, R7 ;\n"
+            "\t/*2340*/ S2R R44, SR_TID.X ;\n"
+            "\t/*2350*/ IMAD.MOV.U32 R7, RZ, RZ, 0x0 ;\n"
+            "\t/*2360*/ LOP3.LUT R44, R44, 0x8, RZ, 0xc0, !PT ;\n"
+            "\t/*2370*/ RET.REL.NODEC R6 0x0 ;\n"
             "\tFunction : k_non_returning_epilogue_jump\n"
             "\t/*1000*/ @P0 CALL.REL.NOINC 0x1080 ;\n"
             "\t/*1010*/ BRA 0x0800 ;\n"
@@ -2853,6 +2862,7 @@ class GpuDiagAllScenariosTests(unittest.TestCase):
             "\t/*0140*/ CALL.ABS.NOINC __nv_sinf ;\n"
             "\t/*0150*/ CALL.REL.NOINC 0x0500 ;\n"
             "\t/*0160*/ CALL.REL.NOINC 0x0600 ;\n"
+            "\t/*0170*/ CALL.REL.NOINC 0x0700 ;\n"
             "\t/*0500*/ IMAD.SHL.U32 R25, R24, 0x2, RZ ;\n"
             "\t/*0510*/ BSSY B0, 0x0600 ;\n"
             "\t/*0520*/ FFMA R10, R24, 1.84467440737095516160e+19, RZ ;\n"
@@ -2861,14 +2871,18 @@ class GpuDiagAllScenariosTests(unittest.TestCase):
             "\t/*0610*/ WARPSYNC R66 ;\n"
             "\t/*0620*/ SHFL.IDX PT, R61, R65, R0, R61 ;\n"
             "\t/*0630*/ RET.REL.NODEC R16 0x0 ;\n"
+            "\t/*0700*/ WARPSYNC R44 ;\n"
+            "\t/*0710*/ SHFL.BFLY PT, R24, R41, R24, R7 ;\n"
+            "\t/*0720*/ S2R R44, SR_CLOCKLO ;\n"
+            "\t/*0730*/ RET.REL.NODEC R6 0x0 ;\n"
         )
         sm = ptxas_tool.inspect_cubin_sass_metrics(sass_cases)
         self.assertEqual(sm["k_warpsync_thunks"]["calls"], 0, "WARPSYNC+{SHFL,VOTE} micro-thunks must not fail OUTLINED_CALL")
-        self.assertEqual(sm["k_warpsync_thunks"]["exit_trampolines"], 3)
+        self.assertEqual(sm["k_warpsync_thunks"]["exit_trampolines"], 4)
         self.assertEqual(sm["k_non_returning_epilogue_jump"]["calls"], 0, "Intra-function CALL.REL.NOINC with 0 RET is a non-returning jump")
         self.assertEqual(sm["k_non_returning_epilogue_jump"]["exit_trampolines"], 1)
         bad = sm["k_fdiv_and_abs_call_and_spills"]
-        self.assertEqual(bad["calls"], 3, "CALL.ABS, fdiv slowpath, and non-zero HFMA2.MMA thunk must ALL be caught")
+        self.assertEqual(bad["calls"], 4, "CALL.ABS, fdiv slowpath, non-zero HFMA2.MMA, and non-TID S2R thunk must ALL be caught")
         self.assertEqual(bad["stl"], 1)
         self.assertEqual(bad["ldl"], 1)
         self.assertEqual(bad["ldg_u8"], 1)

@@ -439,10 +439,13 @@ def inspect_cubin_sass_metrics(
                                 break
 
                         def _is_collective_thunk_ok(x_op: str, x_ops: str) -> bool:
-                            if x_op.split(".", 1)[0] in (
+                            base_op = x_op.split(".", 1)[0]
+                            if base_op in (
                                 "IMAD", "MOV", "ISETP", "LOP3", "SEL", "WARPSYNC",
                                 "SHFL", "VOTE", "MATCH", "REDUX", "RET", "NOP",
                             ):
+                                return True
+                            if base_op == "S2R" and re.search(r"\bSR_(?:TID|LANEID)\b", x_ops):
                                 return True
                             return x_op == "HFMA2.MMA" and bool(re.fullmatch(r"R\d+,\s*-RZ,\s*RZ,\s*0,\s*0", x_ops.strip()))
 
