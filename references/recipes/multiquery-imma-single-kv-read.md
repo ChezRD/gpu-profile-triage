@@ -33,4 +33,4 @@ Arithmetic intensity increases by $M\times$, turning $M$ memory-bound vector-mat
 ## Pitfalls
 - Skipping XOR swizzling on SMEM K/V tiles triggers 4-way to 8-way shared-memory bank conflicts on `ldmatrix` / fragment loads, throttling Tensor Core issue rate.
 - Tree verification requires arbitrary ancestor masks, not a simple triangular causal mask; forgetting to mask non-ancestor draft tokens silently invalidates speculative verification.
-- When $M$ is smaller than the MMA tile height (e.g., $M=4$ vs `m16`), pad or pack GQA heads into the $M$-dimension to avoid wasting Tensor Core lanes.
+- When $M$ is smaller than the MMA tile height (e.g., $M=4$ vs `m16`), pad or pack GQA heads into the $M$-dimension to avoid wasting Tensor Core lanes. Conversely, in high-GQA hybrid decoders (`rep = H_q / H_kv = 16`, `D = 128`), a single decode token ($M = 1$) already fills all `16` rows of `IMMA.16832.S8` with `0` wasted lanes, escaping the `5.75×` SIMT compute wall (`DRAM = 19.7%, fp32_fma = 25.1%` on `sm_89` `256K K5V4`) where widening SIMT `R_CAP` past `4` or adding SMEM `BAR.SYNC` regresses `-32%..-41%`.
