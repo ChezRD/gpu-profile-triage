@@ -1,119 +1,237 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 260" width="1120" height="260" role="img" aria-label="gpu-profile-triage 5-step evidence-gated workflow">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" role="img" aria-label="gpu-profile-triage architecture and 5-stage evidence-gated workflow with host-to-docker fallback and Antigravity lifecycle guard">
   <defs>
     <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
-      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1b241d" stroke-width="1"/>
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#18221b" stroke-width="1"/>
     </pattern>
     <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0b100d"/>
-      <stop offset="100%" stop-color="#0f1512"/>
+      <stop offset="0%" stop-color="#0a0f0c"/>
+      <stop offset="100%" stop-color="#0f1713"/>
     </linearGradient>
-    <filter id="glowGreen" x="-20%" y="-20%" width="140%" height="140%">
-      <feGaussianBlur stdDeviation="2.5" result="blur"/>
-      <feMerge>
-        <feMergeNode in="blur"/>
-        <feMergeNode in="SourceGraphic"/>
-      </feMerge>
-    </filter>
     <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#73e649"/>
     </marker>
     <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#f59e0b"/>
     </marker>
+    <marker id="arrowRose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#fb7185"/>
+    </marker>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#38bdf8"/>
+    </marker>
   </defs>
 
-  <!-- Outer rounded dark canvas matching banner.jpg -->
-  <rect x="0" y="0" width="1120" height="260" rx="14" fill="url(#bgGrad)"/>
-  <rect x="0" y="0" width="1120" height="260" rx="14" fill="url(#grid)" opacity="0.65"/>
-  <rect x="1" y="1" width="1118" height="258" rx="13" fill="none" stroke="#243327" stroke-width="1.5"/>
+  <!-- Outer dark canvas matching banner.jpg -->
+  <rect x="0" y="0" width="1200" height="540" rx="14" fill="url(#bgGrad)"/>
+  <rect x="0" y="0" width="1200" height="540" rx="14" fill="url(#grid)" opacity="0.65"/>
+  <rect x="1" y="1" width="1198" height="538" rx="13" fill="none" stroke="#243528" stroke-width="1.5"/>
 
-  <!-- Subtle header label -->
-  <text x="28" y="30" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" letter-spacing="2" fill="#73e649" opacity="0.9">&gt;_ EVIDENCE-GATED WORKFLOW</text>
-  <line x1="255" y1="26" x2="1092" y2="26" stroke="#233326" stroke-width="1"/>
+  <!-- Top header bar -->
+  <text x="28" y="36" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" letter-spacing="1.6" fill="#73e649">&gt;_ GPU-PROFILE-TRIAGE · EVIDENCE-GATED LOOP</text>
+  <line x1="418" y1="32" x2="742" y2="32" stroke="#223326" stroke-width="1"/>
 
-  <!-- Step 1: CAPTURE -->
-  <g transform="translate(28, 56)">
-    <rect width="176" height="114" rx="10" fill="#141b17" stroke="#2a3a2e" stroke-width="1.5"/>
-    <!-- Corner brackets -->
-    <path d="M 0 14 L 0 4 Q 0 0 4 0 L 14 0" fill="none" stroke="#73e649" stroke-width="2"/>
-    <path d="M 162 114 L 172 114 Q 176 114 176 110 L 176 100" fill="none" stroke="#73e649" stroke-width="2"/>
-    <rect x="14" y="14" width="24" height="20" rx="4" fill="#1b2e1d" stroke="#459a2e" stroke-width="1"/>
-    <text x="26" y="28" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#73e649">01</text>
-    <text x="46" y="29" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="14" font-weight="700" fill="#f3f7f4">CAPTURE</text>
-    <text x="14" y="57" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#9bd88b">nsys-capture</text>
-    <text x="14" y="76" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#9bd88b">ncu-capture</text>
-    <text x="14" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#93a598">audit · hygiene</text>
+  <!-- Top-right telemetry pills -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700">
+    <rect x="754" y="20" width="126" height="22" rx="11" fill="#132117" stroke="#2f5a38" stroke-width="1"/>
+    <text x="817" y="35" text-anchor="middle" fill="#9bd88b">374 KB RECIPES</text>
+
+    <rect x="888" y="20" width="136" height="22" rx="11" fill="#132117" stroke="#2f5a38" stroke-width="1"/>
+    <text x="956" y="35" text-anchor="middle" fill="#9bd88b">30 SUBCOMMANDS</text>
+
+    <rect x="1032" y="20" width="140" height="22" rx="11" fill="#101f27" stroke="#225770" stroke-width="1"/>
+    <text x="1102" y="35" text-anchor="middle" fill="#7dd3fc">HOST → DOCKER</text>
   </g>
 
-  <!-- Arrow 1 -> 2 -->
-  <line x1="204" y1="113" x2="236" y2="113" stroke="#73e649" stroke-width="2.2" marker-end="url(#arrowGreen)"/>
+  <!-- ==================== BAND 1: 5-STAGE EVIDENCE-GATED PIPELINE ==================== -->
 
-  <!-- Step 2: TRIAGE -->
-  <g transform="translate(246, 56)">
-    <rect width="176" height="114" rx="10" fill="#141b17" stroke="#2a3a2e" stroke-width="1.5"/>
+  <!-- Stage 00: BASELINE -->
+  <g transform="translate(28, 62)">
+    <rect width="204" height="176" rx="10" fill="#131b16" stroke="#293a2d" stroke-width="1.5"/>
     <path d="M 0 14 L 0 4 Q 0 0 4 0 L 14 0" fill="none" stroke="#73e649" stroke-width="2"/>
-    <path d="M 162 114 L 172 114 Q 176 114 176 110 L 176 100" fill="none" stroke="#73e649" stroke-width="2"/>
-    <rect x="14" y="14" width="24" height="20" rx="4" fill="#1b2e1d" stroke="#459a2e" stroke-width="1"/>
-    <text x="26" y="28" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#73e649">02</text>
-    <text x="46" y="29" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="14" font-weight="700" fill="#f3f7f4">TRIAGE</text>
-    <text x="14" y="57" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#9bd88b">F001..F0NN</text>
-    <text x="14" y="76" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#93a598">4-bucket headroom</text>
-    <text x="14" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#93a598">363 KB recipes</text>
+    <path d="M 190 176 L 200 176 Q 204 176 204 172 L 204 162" fill="none" stroke="#73e649" stroke-width="2"/>
+    <rect x="12" y="12" width="24" height="20" rx="4" fill="#1b2e1d" stroke="#459a2e" stroke-width="1"/>
+    <text x="24" y="26" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#73e649">00</text>
+    <text x="44" y="27" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="13.5" font-weight="700" fill="#f3f7f4">BASELINE</text>
+    <line x1="12" y1="42" x2="192" y2="42" stroke="#212f25" stroke-width="1"/>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">
+      <text x="14" y="63" fill="#9bd88b">env-check</text>
+      <text x="14" y="79" font-size="10" fill="#8ca193">quiet box · clocks · GPU</text>
+      <text x="14" y="102" fill="#9bd88b">cost-fit</text>
+      <text x="14" y="118" font-size="10" fill="#8ca193">ctx scaling · decode pos</text>
+      <text x="14" y="141" fill="#9bd88b">hygiene --strict</text>
+      <text x="14" y="157" font-size="10" fill="#8ca193">SYNC · UNROLL · jscpd</text>
+    </g>
   </g>
 
-  <!-- Arrow 2 -> 3 -->
-  <line x1="422" y1="113" x2="454" y2="113" stroke="#73e649" stroke-width="2.2" marker-end="url(#arrowGreen)"/>
+  <!-- Arrow 00 -> 01 -->
+  <line x1="232" y1="150" x2="256" y2="150" stroke="#73e649" stroke-width="2" marker-end="url(#arrowGreen)"/>
 
-  <!-- Step 3: COVERAGE GATE (amber border) -->
-  <g transform="translate(464, 56)">
-    <rect width="188" height="114" rx="10" fill="#1c1913" stroke="#b47112" stroke-width="1.5"/>
+  <!-- Stage 01: CAPTURE -->
+  <g transform="translate(262, 62)">
+    <rect width="204" height="176" rx="10" fill="#131b16" stroke="#293a2d" stroke-width="1.5"/>
+    <path d="M 0 14 L 0 4 Q 0 0 4 0 L 14 0" fill="none" stroke="#73e649" stroke-width="2"/>
+    <path d="M 190 176 L 200 176 Q 204 176 204 172 L 204 162" fill="none" stroke="#73e649" stroke-width="2"/>
+    <rect x="12" y="12" width="24" height="20" rx="4" fill="#1b2e1d" stroke="#459a2e" stroke-width="1"/>
+    <text x="24" y="26" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#73e649">01</text>
+    <text x="44" y="27" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="13.5" font-weight="700" fill="#f3f7f4">CAPTURE</text>
+    <line x1="12" y1="42" x2="192" y2="42" stroke="#212f25" stroke-width="1"/>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">
+      <text x="14" y="63" fill="#9bd88b">nsys-capture</text>
+      <text x="14" y="79" font-size="10" fill="#8ca193">best-of-N · DMA overlap</text>
+      <text x="14" y="102" fill="#9bd88b">ncu-capture</text>
+      <text x="14" y="118" font-size="10" fill="#8ca193">stalls % · L1/L2 · sectors</text>
+      <text x="14" y="141" fill="#9bd88b">audit · sass-conflicts</text>
+      <text x="14" y="157" font-size="10" fill="#8ca193">0B spill · Pure-INT · MUFU</text>
+    </g>
+  </g>
+
+  <!-- Arrow 01 -> 02 -->
+  <line x1="466" y1="150" x2="490" y2="150" stroke="#73e649" stroke-width="2" marker-end="url(#arrowGreen)"/>
+
+  <!-- Stage 02: TRIAGE + KB -->
+  <g transform="translate(496, 62)">
+    <rect width="204" height="176" rx="10" fill="#131b16" stroke="#293a2d" stroke-width="1.5"/>
+    <path d="M 0 14 L 0 4 Q 0 0 4 0 L 14 0" fill="none" stroke="#73e649" stroke-width="2"/>
+    <path d="M 190 176 L 200 176 Q 204 176 204 172 L 204 162" fill="none" stroke="#73e649" stroke-width="2"/>
+    <rect x="12" y="12" width="24" height="20" rx="4" fill="#1b2e1d" stroke="#459a2e" stroke-width="1"/>
+    <text x="24" y="26" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#73e649">02</text>
+    <text x="44" y="27" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="13.5" font-weight="700" fill="#f3f7f4">TRIAGE + KB</text>
+    <line x1="12" y1="42" x2="192" y2="42" stroke="#212f25" stroke-width="1"/>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">
+      <text x="14" y="63" fill="#9bd88b">triage → F001..F0NN</text>
+      <text x="14" y="79" font-size="10" fill="#8ca193">100% defect manifest</text>
+      <text x="14" y="102" fill="#9bd88b">headroom</text>
+      <text x="14" y="118" font-size="10" fill="#8ca193">4-bucket physical floor</text>
+      <text x="14" y="141" fill="#9bd88b">advise + ledger</text>
+      <text x="14" y="157" font-size="10" fill="#8ca193">BM25 · 374 WIN/ANTI cards</text>
+    </g>
+  </g>
+
+  <!-- Arrow 02 -> 03 -->
+  <line x1="700" y1="150" x2="724" y2="150" stroke="#73e649" stroke-width="2" marker-end="url(#arrowGreen)"/>
+
+  <!-- Stage 03: COVERAGE GATE (amber fail-closed) -->
+  <g transform="translate(730, 62)">
+    <rect width="204" height="176" rx="10" fill="#1c1811" stroke="#b47112" stroke-width="1.5"/>
     <path d="M 0 14 L 0 4 Q 0 0 4 0 L 14 0" fill="none" stroke="#f59e0b" stroke-width="2"/>
-    <path d="M 174 114 L 184 114 Q 188 114 188 110 L 188 100" fill="none" stroke="#f59e0b" stroke-width="2"/>
-    <rect x="14" y="14" width="24" height="20" rx="4" fill="#2e2311" stroke="#c97d10" stroke-width="1"/>
-    <text x="26" y="28" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#fbbf24">03</text>
-    <text x="46" y="29" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="14" font-weight="700" fill="#fef3c7">100% GATE</text>
-    <text x="14" y="57" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#fbbf24">check-coverage</text>
-    <text x="14" y="76" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#d1bfa0">fail-closed audit</text>
-    <text x="14" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#d1bfa0">blocks blind edits</text>
+    <path d="M 190 176 L 200 176 Q 204 176 204 172 L 204 162" fill="none" stroke="#f59e0b" stroke-width="2"/>
+    <rect x="12" y="12" width="24" height="20" rx="4" fill="#2e2210" stroke="#c97d10" stroke-width="1"/>
+    <text x="24" y="26" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#fbbf24">03</text>
+    <text x="44" y="27" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="13.5" font-weight="700" fill="#fef3c7">100% GATE</text>
+    <line x1="12" y1="42" x2="192" y2="42" stroke="#3b2d17" stroke-width="1"/>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">
+      <text x="14" y="63" fill="#fbbf24">check-coverage</text>
+      <text x="14" y="79" font-size="10" fill="#d4be9b">every F001..F0NN signed</text>
+      <text x="14" y="102" fill="#fbbf24">anti-rubber-stamp</text>
+      <text x="14" y="118" font-size="10" fill="#d4be9b">rejects bogus tradeoffs</text>
+      <text x="14" y="141" fill="#fbbf24">stale-profile check</text>
+      <text x="14" y="157" font-size="10" fill="#d4be9b">blocks blind .cu edits</text>
+    </g>
   </g>
 
-  <!-- Loop-back arrow: 3 (FAIL / No) -> 2 (TRIAGE) -->
-  <path d="M 558 170 L 558 214 Q 558 224 548 224 L 344 224 Q 334 224 334 214 L 334 178"
+  <!-- Arrow 03 -> 04 (PASS) -->
+  <line x1="934" y1="150" x2="958" y2="150" stroke="#73e649" stroke-width="2" marker-end="url(#arrowGreen)"/>
+  <rect x="935" y="122" width="28" height="15" rx="3.5" fill="#162b19" stroke="#459a2e" stroke-width="1"/>
+  <text x="949" y="132.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.2" font-weight="700" fill="#73e649">PASS</text>
+
+  <!-- Stage 04: EDIT & PROVE -->
+  <g transform="translate(964, 62)">
+    <rect width="208" height="176" rx="10" fill="#121f16" stroke="#459a2e" stroke-width="1.5"/>
+    <path d="M 0 14 L 0 4 Q 0 0 4 0 L 14 0" fill="none" stroke="#73e649" stroke-width="2"/>
+    <path d="M 194 176 L 204 176 Q 208 176 208 172 L 208 162" fill="none" stroke="#73e649" stroke-width="2"/>
+    <rect x="12" y="12" width="24" height="20" rx="4" fill="#1a381f" stroke="#73e649" stroke-width="1"/>
+    <text x="24" y="26" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#73e649">04</text>
+    <text x="44" y="27" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="13.5" font-weight="700" fill="#f3f7f4">EDIT &amp; PROVE</text>
+    <line x1="12" y1="42" x2="196" y2="42" stroke="#223b27" stroke-width="1"/>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">
+      <text x="14" y="63" fill="#9bd88b">edit .cu</text>
+      <text x="76" y="63" font-size="10" fill="#8ca193">(top-down ms)</text>
+      <text x="14" y="84" fill="#9bd88b">sync-check · faial</text>
+      <text x="14" y="100" font-size="10" fill="#8ca193">LLVM uniformity · DRF/BC/UA</text>
+      <text x="14" y="121" fill="#9bd88b">ptxas-matrix · sanitize</text>
+      <text x="14" y="137" font-size="10" fill="#8ca193">sm_61..121a · 4/4 tools</text>
+      <text x="14" y="158" font-size="10.2" fill="#73e649">diff · ablate · proof-packet</text>
+    </g>
+  </g>
+
+  <!-- ==================== FEEDBACK LOOPS ==================== -->
+
+  <!-- Inner loop: 03 GATE (FAIL / STALE) -> 02 TRIAGE -->
+  <path d="M 832 238 L 832 270 Q 832 278 824 278 L 606 278 Q 598 278 598 270 L 598 245"
         fill="none" stroke="#f59e0b" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#arrowAmber)"/>
-  <rect x="392" y="211" width="110" height="24" rx="12" fill="#1f1a12" stroke="#b47112" stroke-width="1"/>
-  <text x="447" y="227" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#fbbf24">FAIL / MISSING</text>
+  <rect x="641" y="266" width="148" height="22" rx="11" fill="#1e1810" stroke="#b47112" stroke-width="1"/>
+  <text x="715" y="280.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#fbbf24">FAIL / STALE / MISSING</text>
 
-  <!-- Arrow 3 -> 4 (PASS) -->
-  <line x1="652" y1="113" x2="696" y2="113" stroke="#73e649" stroke-width="2.2" marker-end="url(#arrowGreen)"/>
-  <rect x="656" y="86" width="38" height="17" rx="4" fill="#162918" stroke="#459a2e" stroke-width="1"/>
-  <text x="675" y="98" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700" fill="#73e649">PASS</text>
+  <!-- Outer loop: 04 PROVE (REGRESS / EXIT 1 or 2) -> 01 CAPTURE -->
+  <path d="M 1068 238 L 1068 310 Q 1068 318 1060 318 L 372 318 Q 364 318 364 310 L 364 245"
+        fill="none" stroke="#fb7185" stroke-width="1.8" stroke-dasharray="6 4" marker-end="url(#arrowRose)"/>
+  <rect x="536" y="306" width="360" height="22" rx="11" fill="#211217" stroke="#be123c" stroke-width="1"/>
+  <text x="716" y="320.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#fda4af">REGRESS &gt;3% / EXIT 1·2  ▸  RE-CAPTURE &amp; LOG LEDGER</text>
 
-  <!-- Step 4: EDIT -->
-  <g transform="translate(706, 56)">
-    <rect width="166" height="114" rx="10" fill="#141b17" stroke="#2a3a2e" stroke-width="1.5"/>
-    <path d="M 0 14 L 0 4 Q 0 0 4 0 L 14 0" fill="none" stroke="#73e649" stroke-width="2"/>
-    <path d="M 152 114 L 162 114 Q 166 114 166 110 L 166 100" fill="none" stroke="#73e649" stroke-width="2"/>
-    <rect x="14" y="14" width="24" height="20" rx="4" fill="#1b2e1d" stroke="#459a2e" stroke-width="1"/>
-    <text x="26" y="28" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#73e649">04</text>
-    <text x="46" y="29" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="14" font-weight="700" fill="#f3f7f4">EDIT</text>
-    <text x="14" y="57" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#9bd88b">top-down by ms</text>
-    <text x="14" y="76" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#93a598">IMMA / Pure-INT</text>
-    <text x="14" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#93a598">0B stack · 0 BC</text>
+  <!-- ==================== BAND 2: INFRASTRUCTURE & ENFORCEMENT ==================== -->
+
+  <!-- Left Pillar: HOST -> DOCKER AUTOMATIC FALLBACK CHAIN -->
+  <g transform="translate(28, 352)">
+    <rect width="558" height="162" rx="10" fill="#10181d" stroke="#224c60" stroke-width="1.5"/>
+    <path d="M 0 14 L 0 4 Q 0 0 4 0 L 14 0" fill="none" stroke="#38bdf8" stroke-width="2"/>
+    <path d="M 544 162 L 554 162 Q 558 162 558 158 L 558 148" fill="none" stroke="#38bdf8" stroke-width="2"/>
+
+    <text x="16" y="26" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" letter-spacing="1" fill="#38bdf8">TOOLCHAIN CHAIN · HOST → DOCKER FALLBACK</text>
+    <line x1="16" y1="36" x2="542" y2="36" stroke="#1d3847" stroke-width="1"/>
+
+    <!-- Host row -->
+    <rect x="16" y="48" width="526" height="32" rx="6" fill="#13232c" stroke="#295f7a" stroke-width="1"/>
+    <rect x="24" y="55" width="78" height="18" rx="4" fill="#183847" stroke="#38bdf8" stroke-width="0.8"/>
+    <text x="63" y="67.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#7dd3fc">HOST-FIRST</text>
+    <text x="112" y="68" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#d9eef8">nvcc · cuobjdump · nsys · ncu · sanitize · clang/opt</text>
+
+    <!-- Connector line + label (aligned under HOST-FIRST so text stays comfortably inside card) -->
+    <line x1="63" y1="80" x2="63" y2="99" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arrowCyan)"/>
+    <text x="80" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#7eb4cc">unsupported SM or missing binary ▸ warm TTL Docker pool</text>
+
+    <!-- 3 Docker container chips -->
+    <g transform="translate(16, 106)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
+      <rect x="0" y="0" width="166" height="42" rx="6" fill="#0f1e26" stroke="#24536b" stroke-width="1"/>
+      <text x="83" y="17" text-anchor="middle" font-size="10.5" font-weight="700" fill="#7dd3fc">cuda-legacy:12.4</text>
+      <text x="83" y="33" text-anchor="middle" font-size="10" fill="#89a8b8">sm_61 · sm_70 ptxas</text>
+
+      <rect x="180" y="0" width="166" height="42" rx="6" fill="#0f1e26" stroke="#24536b" stroke-width="1"/>
+      <text x="263" y="17" text-anchor="middle" font-size="10.5" font-weight="700" fill="#7dd3fc">cuda-modern:13.4</text>
+      <text x="263" y="33" text-anchor="middle" font-size="10" fill="#89a8b8">sm_75..sm_121a ptxas</text>
+
+      <rect x="360" y="0" width="166" height="42" rx="6" fill="#0f1e26" stroke="#24536b" stroke-width="1"/>
+      <text x="443" y="17" text-anchor="middle" font-size="10.5" font-weight="700" fill="#7dd3fc">faial:2024.08</text>
+      <text x="443" y="33" text-anchor="middle" font-size="10" fill="#89a8b8">DRF · BC · UA proof</text>
+    </g>
   </g>
 
-  <!-- Arrow 4 -> 5 -->
-  <line x1="872" y1="113" x2="904" y2="113" stroke="#73e649" stroke-width="2.2" marker-end="url(#arrowGreen)"/>
+  <!-- Right Pillar: ANTIGRAVITY LIFECYCLE GUARD -->
+  <g transform="translate(614, 352)">
+    <rect width="558" height="162" rx="10" fill="#181510" stroke="#785016" stroke-width="1.5"/>
+    <path d="M 0 14 L 0 4 Q 0 0 4 0 L 14 0" fill="none" stroke="#f59e0b" stroke-width="2"/>
+    <path d="M 544 162 L 554 162 Q 558 162 558 158 L 558 148" fill="none" stroke="#f59e0b" stroke-width="2"/>
 
-  <!-- Step 5: PROVE -->
-  <g transform="translate(914, 56)">
-    <rect width="178" height="114" rx="10" fill="#132017" stroke="#459a2e" stroke-width="1.5"/>
-    <path d="M 0 14 L 0 4 Q 0 0 4 0 L 14 0" fill="none" stroke="#73e649" stroke-width="2"/>
-    <path d="M 164 114 L 174 114 Q 178 114 178 110 L 178 100" fill="none" stroke="#73e649" stroke-width="2"/>
-    <rect x="14" y="14" width="24" height="20" rx="4" fill="#1b3a20" stroke="#73e649" stroke-width="1"/>
-    <text x="26" y="28" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#73e649">05</text>
-    <text x="46" y="29" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="14" font-weight="700" fill="#f3f7f4">PROVE</text>
-    <text x="14" y="57" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#9bd88b">faial · ptxas</text>
-    <text x="14" y="76" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#9bd88b">sanitize (4/4)</text>
-    <text x="14" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#93a598">diff · proof-packet</text>
+    <text x="16" y="26" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" letter-spacing="1" fill="#fbbf24">LIFECYCLE GUARD · agy_triage_guard.py (OPTIONAL)</text>
+    <line x1="16" y1="36" x2="542" y2="36" stroke="#3c2c14" stroke-width="1"/>
+
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
+      <!-- Hook 1: PreToolUse -->
+      <rect x="16" y="48" width="526" height="30" rx="6" fill="#221b11" stroke="#5c3f14" stroke-width="1"/>
+      <rect x="24" y="54" width="88" height="18" rx="4" fill="#36250d" stroke="#f59e0b" stroke-width="0.8"/>
+      <text x="68" y="66.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#fbbf24">PreToolUse</text>
+      <text x="122" y="67" font-size="10.5" fill="#ebd9be">blocks &gt;2 blind .cu edits, raw json.load(), pending manifest</text>
+
+      <!-- Hook 2: PostToolUse -->
+      <rect x="16" y="84" width="526" height="30" rx="6" fill="#221b11" stroke="#5c3f14" stroke-width="1"/>
+      <rect x="24" y="90" width="88" height="18" rx="4" fill="#36250d" stroke="#f59e0b" stroke-width="0.8"/>
+      <text x="68" y="102.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#fbbf24">PostToolUse</text>
+      <text x="122" y="103" font-size="10.5" fill="#ebd9be">tracks faial/audit EXIT 2 warnings &amp; __shared__/sync edits</text>
+
+      <!-- Hook 3: Stop -->
+      <rect x="16" y="120" width="526" height="30" rx="6" fill="#221b11" stroke="#5c3f14" stroke-width="1"/>
+      <rect x="24" y="126" width="88" height="18" rx="4" fill="#36250d" stroke="#f59e0b" stroke-width="0.8"/>
+      <text x="68" y="138.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#fbbf24">Stop</text>
+      <text x="122" y="139" font-size="10.5" fill="#ebd9be">blocks premature exit until coverage, faial &amp; sanitize pass</text>
+    </g>
   </g>
 </svg>

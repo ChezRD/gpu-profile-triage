@@ -31,7 +31,7 @@ AI agents guess when optimizing CUDA kernels. They misread partial profiler tabl
 ## How It Works
 
 <p align="center">
-  <img src="assets/workflow.svg" alt="Evidence-gated 5-step workflow: Capture, Triage, 100% Coverage Gate, Edit, Prove" width="100%">
+  <img src="assets/workflow.svg" alt="Evidence-gated 5-stage workflow (Baseline, Capture, Triage + 374 KB, 100% Coverage Gate, Edit &amp; Prove) with Host-to-Docker fallback chain and optional Antigravity lifecycle guard" width="100%">
 </p>
 
 Example compact output on a live kernel:
@@ -128,13 +128,13 @@ python3 "$DIAG" docker prune   # remove managed images too
 ## CLI & Layout
 
 <details>
-<summary><b>Subcommands (29) &amp; Repository Layout</b></summary>
+<summary><b>Subcommands (30) &amp; Repository Layout</b></summary>
 
 | Stage | Subcommands |
 | --- | --- |
 | **Environment & Capture** | `env-check`, `nsys-capture`, `ncu-capture`, `docker`, `cost-fit` |
 | **Analysis & Triage** | `nsys`, `ncu`, `sass-stalls`, `sass-conflicts`, `triage`, `manifest`, `headroom`, `advise`, `scaffold-response`, `check-coverage`, `show` |
-| **Static & Formal Gates** | `audit`, `hygiene`, `sass-verify`, `faial`, `ptxas-matrix`, `sanitize` |
+| **Static & Formal Gates** | `audit`, `hygiene`, `sync-check`, `sass-verify`, `faial`, `ptxas-matrix`, `sanitize` |
 | **KB & Proof** | `recipes`, `kb-lint`, `route-sim`, `diff`, `ablate`, `ledger`, `proof-packet` |
 
 ```text
