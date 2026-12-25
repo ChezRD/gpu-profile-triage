@@ -5554,7 +5554,7 @@ def main() -> int:
     p_cf.add_argument("--decode-pos", type=float, default=None, help="Context position (in same units as --nsys x values) for matching --short-prompt-long-decode.")
     p_cf.add_argument("--allow-flat-sweep", action="store_true", help="Do not exit 1 when --nsys traces have identical launches/grids and flat timing (for genuinely O(1) benchmarks).")
 
-    p_rc = sub.add_parser("recipes", help="Search (BM25 full-text or regex), filter, or read full markdown cards from the 349-recipe index.")
+    p_rc = sub.add_parser("recipes", help="Search (BM25 full-text or regex), filter, or read full markdown cards from the 350-recipe index.")
     p_rc.add_argument("--read", nargs="+", default=None, help="Print full markdown text of one or more recipe IDs")
     p_rc.add_argument("--search", type=str, default=None, help="BM25 full-text search across metadata + full markdown bodies of all recipes")
     p_rc.add_argument("--op", type=str, default=None, help="Filter by op substring (e.g. attention, gemm, rmsnorm, gdn, moe, e2e)")

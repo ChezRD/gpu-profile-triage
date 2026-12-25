@@ -58,7 +58,7 @@
     <text x="46" y="29" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="14" font-weight="700" fill="#f3f7f4">TRIAGE</text>
     <text x="14" y="57" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#9bd88b">F001..F0NN</text>
     <text x="14" y="76" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#93a598">4-bucket headroom</text>
-    <text x="14" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#93a598">349 KB recipes</text>
+    <text x="14" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#93a598">350 KB recipes</text>
   </g>
 
   <!-- Arrow 2 -> 3 -->

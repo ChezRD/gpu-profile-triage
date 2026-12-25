@@ -88,6 +88,9 @@ _DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "skew": ("router", "decaying", "cache", "weak-skew", "moe"),
     "decaying": ("cache", "lfu", "lru", "skew", "moe"),
     "interleave": ("numa", "channels", "ddr4", "offload"),
+    "belady": ("route-sim", "lru", "heat", "cache", "moe"),
+    "pruning": ("tree", "draft", "budgeting", "cold", "moe"),
+    "budgeting": ("moe-spec", "coprune", "pruning", "cold", "moe"),
 }
 
 _VALID_VERDICTS = frozenset({"WIN", "CONDITIONAL", "ANTI"})
