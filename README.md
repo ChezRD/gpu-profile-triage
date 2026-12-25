@@ -143,7 +143,6 @@ gpu-profile-triage/
 ├── README.md           # Project overview & setup
 ├── LICENSE             # MIT License
 ├── assets/             # Header banner & workflow diagram (SVG)
-├── wiki/               # Antigravity integration & anti-inaction hooks guide
 ├── docker/             # Faial + CUDA 12.4 / 13.4 Dockerfiles & shims
 ├── references/         # 348 recipes, index, diagnosis matrix & lever tables
 └── scripts/            # gpu_diag.py, agy_triage_guard.py, gpu_diag_lib/, 82-test suite
