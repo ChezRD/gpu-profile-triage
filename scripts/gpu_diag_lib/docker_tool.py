@@ -19,7 +19,9 @@ import json
 import os
 import shutil
 import signal
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,7 @@ from .common import (
     DOCKER_REUSE_DEFAULT,
     DOCKER_TTL_DEFAULT,
     FAIAL_DOCKER_IMAGE_DEFAULT,
+    find_nvidia_bin_optional,
     get_work_tmp_root,
     named_lock,
     run_cmd,
@@ -1013,3 +1016,55 @@ def prune_docker_resources(*, remove_images: bool = False) -> dict[str, Any]:
         "removed_images": removed_images,
         "remaining_containers": len(list_managed_containers()),
     }
+
+
+def run_cuobjdump(
+    binary_path: Path,
+    flags: list[str],
+    *,
+    timeout: int = 120,
+    reuse_mode: str | None = None,
+    auto_build: bool | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run `cuobjdump` with strict `host -> docker` fallback.
+
+    1. Host first: uses `find_nvidia_bin_optional("cuobjdump")` with zero Docker overhead.
+    2. Docker fallback: if `cuobjdump` is absent on host, uses a warm `cuda-modern`
+       (or already-present `cuda-legacy` when auto-build is disabled) container.
+    """
+    bin_resolved = Path(binary_path).resolve()
+    host_bin = find_nvidia_bin_optional("cuobjdump")
+    if host_bin:
+        return run_cmd([host_bin, *flags, str(binary_path)], timeout=timeout)
+
+    daemon_ok, daemon_err = docker_daemon_ready()
+    if not daemon_ok:
+        raise RuntimeError(
+            "Missing NVIDIA binary 'cuobjdump' on host PATH/CUDA_HOME "
+            f"and Docker fallback is unavailable: {daemon_err}"
+        )
+
+    eff_auto_build = AUTO_BUILD_DEFAULT if auto_build is None else auto_build
+    target = "cuda-modern"
+    if not inspect_docker_image(CUDA_MODERN_IMAGE_DEFAULT)["present"] and not eff_auto_build:
+        if inspect_docker_image(CUDA_LEGACY_IMAGE_DEFAULT)["present"]:
+            target = "cuda-legacy"
+
+    work_dir = Path(tempfile.mkdtemp(prefix="gd_cuobj_", dir=str(get_work_tmp_root())))
+    try:
+        with acquire_docker_session(
+            target,
+            required_paths=[bin_resolved, work_dir],
+            rw_paths=[work_dir],
+            ro_paths=[bin_resolved],
+            reuse_mode=reuse_mode,
+            auto_build=auto_build,
+        ) as sess:
+            cmd = sess.exec_argv(
+                "/usr/local/cuda/bin/cuobjdump",
+                [*flags, str(bin_resolved)],
+                env={"TMPDIR": str(work_dir)},
+            )
+            return run_cmd(cmd, timeout=timeout)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)

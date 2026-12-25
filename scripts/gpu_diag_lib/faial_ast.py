@@ -1,0 +1,709 @@
+"""Faial AST constexpr folding, template wrappers, warp shims, and error/type helpers."""
+from __future__ import annotations
+
+import hashlib
+import re
+from pathlib import Path
+from typing import Any
+
+_FAIAL_QF_BV_NOTE_RE = re.compile(
+    r"WARNING:\s*(?:arithmetic solver cannot handle[^\n\"]*falling back to bit-vector arithmetic[^\n\"]*"
+    r"|user set bit-vector logic[^\n\"]*)",
+    re.I,
+)
+_FAIAL_WARN_RE = re.compile(
+    r"WARNING:\s*(?:UA:|BC:|arithmetic solver|cannot|could not|ignoring|unsupported)[^\n\"]*"
+    r"|Unsupported loop range[^\n\"]*"
+    r"|Not_implemented\([^\n\"]*"
+    r"|D_lang\.lower_switch[^\n\"]*",
+    re.I,
+)
+_FAIAL_FATAL_RE = re.compile(
+    r"ToolError[^\n]*|Parse error[^\n]*|fatal error:[^\n]*|cu-to-json[^\n]*(?:failed|error)[^\n]*"
+    r"|is unsupported:[^\n]*|ERROR:\s*No kernels found[^\n]*|internal error,\s*uncaught exception(?::\s*\n\s*[^\n]+)?"
+    r"|Failure\(\"Internal error:[^\n]*|Fatal error:[^\n]*|unknown option[^\n]*|kernel '[^']+' not found[^\n]*"
+    r"|\bDATA RACE\b[^\n]*|\bdata-race\b[^\n]*|\btimed?\s*out\b[^\n]*",
+    re.I,
+)
+_FAIAL_COST_UNDEF_VAR_RE = re.compile(
+    r"could not simulate cost\b.*?undefined variable:\s*(@?[A-Za-z_][A-Za-z0-9_]*)",
+    re.I,
+)
+_FAIAL_COST_UNKNOWN_READ_RE = re.compile(
+    r"could not simulate cost\b.*?unknown read:\s*([A-Za-z_][A-Za-z0-9_]*)",
+    re.I,
+)
+_FAIAL_COST_UNKNOWN_CALL_RE = re.compile(
+    r"could not simulate cost\b.*?unknown function call:\s*([A-Za-z_][A-Za-z0-9_]*)",
+    re.I,
+)
+
+_TYPE_ELEM_BYTES_MAP: dict[str, int] = {
+    # 16-byte vector types (4 banks/thread; quarter-warp 8-thread wavefronts on SMEM LDS.128)
+    "uint4": 16, "int4": 16, "float4": 16, "double2": 16, "longlong2": 16, "ulonglong2": 16,
+    "__int128": 16, "unsigned __int128": 16, "__int128_t": 16, "__uint128_t": 16,
+    # 8-byte vector / 64-bit scalar types (2 banks/thread; half-warp 16-thread wavefronts on SMEM LDS.64)
+    "uint2": 8, "int2": 8, "float2": 8, "double": 8, "long long": 8, "unsigned long long": 8,
+    "int64_t": 8, "uint64_t": 8, "size_t": 8, "ptrdiff_t": 8, "long": 8, "unsigned long": 8,
+    "short4": 8, "ushort4": 8,
+    # 4-byte scalar / packed types
+    "int": 4, "unsigned int": 4, "signed int": 4, "int32_t": 4, "uint32_t": 4, "float": 4,
+    "half2": 4, "__half2": 4, "__nv_bfloat162": 4, "__bfloat162": 4, "nv_bfloat162": 4,
+    "char4": 4, "uchar4": 4, "short2": 4, "ushort2": 4,
+    "__nv_fp8x4_e4m3": 4, "__nv_fp8x4_e5m2": 4, "__nv_fp8x4_storage_t": 4,
+    # 2-byte scalar / packed types
+    "short": 2, "unsigned short": 2, "signed short": 2, "int16_t": 2, "uint16_t": 2,
+    "half": 2, "__half": 2, "__nv_bfloat16": 2, "__bfloat16": 2, "nv_bfloat16": 2,
+    "char2": 2, "uchar2": 2, "__nv_fp8x2_e4m3": 2, "__nv_fp8x2_e5m2": 2, "__nv_fp8x2_storage_t": 2,
+    # 1-byte scalar types
+    "char": 1, "signed char": 1, "unsigned char": 1, "int8_t": 1, "uint8_t": 1, "bool": 1,
+    "__nv_fp8_e4m3": 1, "__nv_fp8_e5m2": 1, "__nv_fp8_storage_t": 1,
+}
+
+
+def _parse_block_dim_threads(bdim: str) -> int | None:
+    """Return total threads per CTA from a faial `-b` spec (`128`, `[32,4]`, `32,4,1`), or None if unparseable."""
+    nums = [int(x) for x in re.findall(r"\d+", str(bdim or ""))]
+    if not nums or any(n <= 0 for n in nums):
+        return None
+    prod = 1
+    for n in nums:
+        prod *= n
+    return prod
+
+
+_LAUNCH_BOUNDS_RE = re.compile(r"\b__launch_bounds__\s*\(\s*(\d+)\b")
+
+
+def _type_elem_bytes(t_obj: Any) -> int | None:
+    """Return element byte width for a Clang AST type object/qualType, stripping qualifiers, pointers, and array extents."""
+    raw = str(t_obj.get("qualType") or t_obj.get("name") or "") if isinstance(t_obj, dict) else str(t_obj or "")
+    if not raw:
+        return None
+    s = re.sub(r"\[[^\]]*\]", " ", raw)
+    s = re.sub(r"\b(?:const|volatile|__restrict__|__restrict|restrict|struct|class|typename)\b", " ", s)
+    s = s.replace("*", " ").replace("&", " ")
+    s = re.sub(r"\s+", " ", s).strip()
+    if s in _TYPE_ELEM_BYTES_MAP:
+        return _TYPE_ELEM_BYTES_MAP[s]
+    tail = s.split("::")[-1].strip()
+    return _TYPE_ELEM_BYTES_MAP.get(tail)
+
+
+def _summarize_faial_error(combined: str, fatals: list[str], unknowns: list[str]) -> str:
+    """Return a concise, informative error summary instead of a truncated line-number tail like `: 41`."""
+    if unknowns:
+        return unknowns[0][:240]
+    lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+    if fatals:
+        for fl in fatals:
+            # Prefer full matching line from combined (plus next line if trailing colon)
+            for idx, ln in enumerate(lines):
+                if fl in ln:
+                    if ln.endswith(":") and idx + 1 < len(lines):
+                        return f"{ln} {lines[idx + 1]}"[:240]
+                    return ln[:240]
+        return fatals[0][:240]
+    # Filter out bare JSON delimiters and tiny fragment tails (e.g. `: 41`)
+    sig_lines = [
+        ln for ln in lines
+        if ln not in ("{", "}", "[", "]", "},", "],")
+        and not re.fullmatch(r"[:\s\d]+", ln)
+    ]
+    err_lines = [
+        ln for ln in sig_lines
+        if re.search(r"error|exception|fatal|fail|invalid|unsupported|syntax|parse|not found|undeclared", ln, re.I)
+    ]
+    if err_lines:
+        return " | ".join(err_lines[:2])[:240]
+    if sig_lines:
+        return " | ".join(sig_lines[-3:])[:240]
+    return combined.strip()[-200:]
+
+_WARP_SHIMS_CUH = """\
+#pragma once
+/* Warp-op identity shims for faial-cost / faial-bc (which lack --ignore-warp-ops and otherwise silently drop kernels). */
+#ifndef __shfl_sync
+#define __shfl_sync(mask, val, srcLane, ...) (val)
+#endif
+#ifndef __shfl_xor_sync
+#define __shfl_xor_sync(mask, val, laneMask, ...) (val)
+#endif
+#ifndef __shfl_up_sync
+#define __shfl_up_sync(mask, val, delta, ...) (val)
+#endif
+#ifndef __shfl_down_sync
+#define __shfl_down_sync(mask, val, delta, ...) (val)
+#endif
+#ifndef __ballot_sync
+#define __ballot_sync(mask, pred) (0u)
+#endif
+#ifndef __any_sync
+#define __any_sync(mask, pred) (0)
+#endif
+#ifndef __all_sync
+#define __all_sync(mask, pred) (0)
+#endif
+#ifndef __activemask
+#define __activemask() (0xFFFFFFFFu)
+#endif
+#ifndef __match_any_sync
+#define __match_any_sync(mask, val) (0xFFFFFFFFu)
+#endif
+#ifndef __match_all_sync
+#define __match_all_sync(mask, val, pred) (0xFFFFFFFFu)
+#endif
+#ifndef __reduce_add_sync
+#define __reduce_add_sync(mask, val) (val)
+#endif
+#ifndef __reduce_min_sync
+#define __reduce_min_sync(mask, val) (val)
+#endif
+#ifndef __reduce_max_sync
+#define __reduce_max_sync(mask, val) (val)
+#endif
+#ifndef __reduce_and_sync
+#define __reduce_and_sync(mask, val) (val)
+#endif
+#ifndef __reduce_or_sync
+#define __reduce_or_sync(mask, val) (val)
+#endif
+#ifndef __reduce_xor_sync
+#define __reduce_xor_sync(mask, val) (val)
+#endif
+"""
+
+_CAT_JSON_SHIM_SH = """#!/bin/sh
+exec cat "$GD_PRECOMPUTED_JSON"
+"""
+
+
+def _c_div(a: int, b: int) -> int | None:
+    if b == 0:
+        return None
+    q = abs(a) // abs(b)
+    return -q if (a < 0) ^ (b < 0) else q
+
+
+def _c_rem(a: int, b: int) -> int | None:
+    if b == 0:
+        return None
+    r = abs(a) % abs(b)
+    return -r if a < 0 else r
+
+
+def _is_int_or_bool_type(t_obj: Any) -> bool:
+    if isinstance(t_obj, dict):
+        qn = str(t_obj.get("qualType") or t_obj.get("name") or "")
+    else:
+        qn = str(t_obj or "")
+    qn = qn.replace("const", "").replace("constexpr", "").strip()
+    if any(bad in qn for bad in ("float", "double", "half", "*", "[", "struct", "class")):
+        return False
+    return any(tok in qn for tok in ("int", "bool", "long", "short", "char", "size_t", "uint", "unsigned"))
+
+
+def fold_cu_to_json_ast(
+    ast: dict[str, Any],
+    *,
+    fold_constexpr: bool = True,
+    kernel_filter: str = "",
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Fold non-std:: integer/bool constexpr DeclRefExprs into literals and optionally prune non-matching __global__ kernels."""
+    id_vals: dict[str, int] = {}
+    fqn_vals: dict[str, int] = {}
+
+    def _eval_node(node: Any) -> int | None:
+        if not isinstance(node, dict):
+            return None
+        k = node.get("kind")
+        if k == "IntegerLiteral":
+            try:
+                return int(str(node.get("value")), 0)
+            except Exception:
+                return None
+        if k == "CXXBoolLiteralExpr":
+            v = node.get("value")
+            if isinstance(v, bool):
+                return 1 if v else 0
+            return 1 if str(v).lower() in ("true", "1") else 0
+        if k == "SubstNonTypeTemplateParmExpr":
+            for ch in reversed(node.get("inner") or []):
+                ev = _eval_node(ch)
+                if ev is not None:
+                    return ev
+            return None
+        if k in ("ImplicitCastExpr", "ParenExpr", "CStyleCastExpr", "CXXStaticCastExpr", "ConstantExpr", "ExprWithCleanups", "MaterializeTemporaryExpr"):
+            if k == "ConstantExpr" and "value" in node:
+                try:
+                    return int(str(node["value"]), 0)
+                except Exception:
+                    pass
+            for ch in (node.get("inner") or []):
+                ev = _eval_node(ch)
+                if ev is not None:
+                    return ev
+            return None
+        if k == "DeclRefExpr":
+            rd = node.get("referencedDecl") or {}
+            rid = rd.get("id")
+            if rid and rid in id_vals:
+                return id_vals[rid]
+            nm = rd.get("name")
+            quals = node.get("qualifier") or rd.get("qualifier") or []
+            if nm:
+                q_parts = [q.get("name", "") for q in quals if isinstance(q, dict) and q.get("name")]
+                fqn = "::".join([*q_parts, nm]) if q_parts else nm
+                if fqn in fqn_vals:
+                    return fqn_vals[fqn]
+            return None
+        if k == "UnaryOperator":
+            inner = node.get("inner") or []
+            if not inner:
+                return None
+            v = _eval_node(inner[0])
+            if v is None:
+                return None
+            op = node.get("opcode")
+            if op == "+":
+                return +v
+            if op == "-":
+                return -v
+            if op == "~":
+                return ~v
+            if op == "!":
+                return 0 if v else 1
+            return None
+        if k == "BinaryOperator":
+            inner = node.get("inner") or []
+            if len(inner) < 2:
+                return None
+            a = _eval_node(inner[0])
+            b = _eval_node(inner[1])
+            if a is None or b is None:
+                return None
+            op = node.get("opcode")
+            ops_map = {
+                "+": lambda x, y: x + y,
+                "-": lambda x, y: x - y,
+                "*": lambda x, y: x * y,
+                "/": _c_div,
+                "%": _c_rem,
+                "<<": lambda x, y: (x << y) if 0 <= y <= 63 else None,
+                ">>": lambda x, y: (x >> y) if 0 <= y <= 63 else None,
+                "&": lambda x, y: x & y,
+                "|": lambda x, y: x | y,
+                "^": lambda x, y: x ^ y,
+                "==": lambda x, y: 1 if x == y else 0,
+                "!=": lambda x, y: 1 if x != y else 0,
+                "<": lambda x, y: 1 if x < y else 0,
+                "<=": lambda x, y: 1 if x <= y else 0,
+                ">": lambda x, y: 1 if x > y else 0,
+                ">=": lambda x, y: 1 if x >= y else 0,
+                "&&": lambda x, y: 1 if (x and y) else 0,
+                "||": lambda x, y: 1 if (x or y) else 0,
+            }
+            fn = ops_map.get(op)
+            return fn(a, b) if fn else None
+        if k == "ConditionalOperator":
+            inner = node.get("inner") or []
+            if len(inner) < 3:
+                return None
+            c = _eval_node(inner[0])
+            if c is None:
+                return None
+            return _eval_node(inner[1] if c else inner[2])
+        return None
+
+    def _collect(node: Any, scope: list[str]) -> None:
+        if not isinstance(node, dict):
+            return
+        k = node.get("kind")
+        if k == "NamespaceDecl":
+            nm = node.get("name") or ""
+            if nm == "std" or nm.startswith("__"):
+                return
+            nscope = [*scope, nm] if nm else scope
+            for ch in (node.get("inner") or []):
+                _collect(ch, nscope)
+            return
+        if k in ("CXXRecordDecl", "ClassTemplateSpecializationDecl"):
+            nm = node.get("name") or ""
+            nscope = list(scope)
+            imp_q = None
+            for ch in (node.get("inner") or []):
+                if isinstance(ch, dict) and ch.get("kind") == "CXXRecordDecl" and ch.get("isImplicit") and ch.get("qualifier"):
+                    imp_q = [q.get("name", "") for q in ch["qualifier"] if isinstance(q, dict) and q.get("name")]
+                    break
+            if imp_q:
+                nscope = imp_q
+            elif nm:
+                nscope = [*scope, nm]
+            for ch in (node.get("inner") or []):
+                _collect(ch, nscope)
+            return
+        if k in ("VarDecl", "VarTemplateSpecializationDecl"):
+            nm = node.get("name") or ""
+            t_raw = node.get("type")
+            t_str = str(t_raw.get("qualType") or t_raw.get("name") or "") if isinstance(t_raw, dict) else str(t_raw or "")
+            is_ce = bool(node.get("constexpr")) or ("const " in t_str)
+            if nm and is_ce and _is_int_or_bool_type(t_raw):
+                for ch in (node.get("inner") or []):
+                    ev = _eval_node(ch)
+                    if ev is not None:
+                        nid = node.get("id")
+                        if nid:
+                            id_vals[nid] = ev
+                        fqn = "::".join([*scope, nm]) if scope else nm
+                        fqn_vals[fqn] = ev
+                        break
+            return
+        if k == "EnumConstantDecl":
+            nm = node.get("name") or ""
+            for ch in (node.get("inner") or []):
+                ev = _eval_node(ch)
+                if ev is not None:
+                    nid = node.get("id")
+                    if nid:
+                        id_vals[nid] = ev
+                    fqn = "::".join([*scope, nm]) if scope else nm
+                    fqn_vals[fqn] = ev
+                    break
+            return
+        for ch in (node.get("inner") or []):
+            _collect(ch, scope)
+
+    folded_count = 0
+    if fold_constexpr:
+        for _ in range(3):
+            prev = len(id_vals) + len(fqn_vals)
+            _collect(ast, [])
+            if (len(id_vals) + len(fqn_vals)) == prev:
+                break
+
+        def _fold(node: Any) -> Any:
+            nonlocal folded_count
+            if isinstance(node, list):
+                return [_fold(x) for x in node]
+            if not isinstance(node, dict):
+                return node
+            kind = node.get("kind")
+            if kind == "LambdaExpr":
+                # Direct children of LambdaExpr are [CXXRecordDecl, capture_init_0, ..., CompoundStmt].
+                # NEVER fold capture_init DeclRefExpr nodes into literals, or faial-drf fails with
+                # `LambdaExpr capture init not resolvable to a name`.
+                if "inner" in node and isinstance(node["inner"], list):
+                    node["inner"] = [
+                        _fold(ch) if (isinstance(ch, dict) and ch.get("kind") in ("CXXRecordDecl", "CompoundStmt")) else ch
+                        for ch in node["inner"]
+                    ]
+                return node
+            if kind == "DeclRefExpr":
+                rd = node.get("referencedDecl") or {}
+                if rd.get("kind") == "ParmVarDecl":
+                    return node
+                rid = rd.get("id")
+                val = id_vals.get(rid) if rid else None
+                if val is None:
+                    nm = rd.get("name")
+                    quals = node.get("qualifier") or rd.get("qualifier") or []
+                    q_parts = [q.get("name", "") for q in quals if isinstance(q, dict) and q.get("name")]
+                    # Only fall back to FQN lookup when explicitly qualified (`Policy::kVal`)
+                    # or when Clang IDs are unavailable; NEVER shadow an unqualified local VarDecl
+                    # whose Clang ID is absent from `id_vals` with an unrelated global constexpr.
+                    if nm and (q_parts or not rid):
+                        fqn = "::".join([*q_parts, nm]) if q_parts else nm
+                        val = fqn_vals.get(fqn)
+                if val is not None:
+                    t_obj = node.get("type")
+                    t_name = str(t_obj.get("qualType") or t_obj.get("name") or "") if isinstance(t_obj, dict) else str(t_obj or "")
+                    folded_count += 1
+                    if "bool" in t_name:
+                        return {"kind": "CXXBoolLiteralExpr", "type": t_obj or {"qualType": "bool"}, "value": bool(val)}
+                    return {"kind": "IntegerLiteral", "type": t_obj or {"qualType": "int"}, "value": str(int(val))}
+            if "inner" in node and isinstance(node["inner"], list):
+                node["inner"] = [_fold(ch) for ch in node["inner"]]
+            return node
+
+        ast = _fold(ast)
+
+    def _has_dependent_array(nd: Any) -> bool:
+        if isinstance(nd, dict):
+            if nd.get("kind") == "DependentSizedArrayType":
+                return True
+            return any(_has_dependent_array(v) for v in nd.values() if isinstance(v, (dict, list)))
+        if isinstance(nd, list):
+            return any(_has_dependent_array(x) for x in nd if isinstance(x, (dict, list)))
+        return False
+
+    def _has_template_arg(nd: Any) -> bool:
+        return isinstance(nd, dict) and any(
+            isinstance(g, dict) and g.get("kind") == "TemplateArgument" for g in (nd.get("inner") or [])
+        )
+
+    def _refs_template_parm(nd: Any) -> bool:
+        if isinstance(nd, dict):
+            if nd.get("kind") == "DeclRefExpr":
+                rd = nd.get("referencedDecl")
+                if isinstance(rd, dict) and rd.get("kind") == "NonTypeTemplateParmDecl":
+                    return True
+            return any(_refs_template_parm(v) for v in nd.values() if isinstance(v, (dict, list)))
+        if isinstance(nd, list):
+            return any(_refs_template_parm(x) for x in nd if isinstance(x, (dict, list)))
+        return False
+
+    def _is_global_fn(nd: Any) -> bool:
+        if not isinstance(nd, dict) or nd.get("kind") != "FunctionDecl":
+            return False
+        return any(isinstance(ch, dict) and ch.get("kind") == "CUDAGlobalAttr" for ch in (nd.get("inner") or []))
+
+    pruned_dependent_templates = 0
+
+    def _prune_dep_templates(node: Any) -> Any:
+        nonlocal pruned_dependent_templates
+        if not isinstance(node, dict):
+            return node
+        if "inner" in node and isinstance(node["inner"], list):
+            new_in = []
+            for ch in node["inner"]:
+                if isinstance(ch, dict) and ch.get("kind") == "FunctionTemplateDecl" and isinstance(ch.get("inner"), list):
+                    fn_decls = [s for s in ch["inner"] if isinstance(s, dict) and s.get("kind") == "FunctionDecl"]
+                    has_any_ta = any(_has_template_arg(f) for f in fn_decls)
+                    kept = []
+                    pruned_here = 0
+                    for sub in ch["inner"]:
+                        is_uninst_fn = (
+                            isinstance(sub, dict)
+                            and sub.get("kind") == "FunctionDecl"
+                            and (
+                                _has_dependent_array(sub)
+                                or (_is_global_fn(sub) and _refs_template_parm(sub))
+                                or ((not _has_template_arg(sub)) and has_any_ta)
+                            )
+                        )
+                        if is_uninst_fn:
+                            pruned_dependent_templates += 1
+                            pruned_here += 1
+                            continue
+                        kept.append(_prune_dep_templates(sub))
+                    has_fn = any(isinstance(sub, dict) and sub.get("kind") == "FunctionDecl" for sub in kept)
+                    if pruned_here > 0 and not has_fn:
+                        continue
+                    ch["inner"] = kept
+                    new_in.append(ch)
+                else:
+                    new_in.append(_prune_dep_templates(ch))
+            node["inner"] = new_in
+        return node
+
+    ast = _prune_dep_templates(ast)
+
+    pruned_globals: list[str] = []
+    if kernel_filter:
+        kf_base = kernel_filter.split("<", 1)[0].strip()
+
+        def _prune(node: Any) -> Any:
+            if not isinstance(node, dict):
+                return node
+            if "inner" in node and isinstance(node["inner"], list):
+                new_in = []
+                for ch in node["inner"]:
+                    if _is_global_fn(ch):
+                        nm = str(ch.get("name") or "")
+                        if kf_base and kf_base not in nm:
+                            pruned_globals.append(nm)
+                            continue
+                    pruned_ch = _prune(ch)
+                    if (
+                        isinstance(pruned_ch, dict)
+                        and pruned_ch.get("kind") == "FunctionTemplateDecl"
+                        and not any(isinstance(s, dict) and s.get("kind") == "FunctionDecl" for s in (pruned_ch.get("inner") or []))
+                    ):
+                        continue
+                    new_in.append(pruned_ch)
+                node["inner"] = new_in
+            return node
+        ast = _prune(ast)
+
+    kernel_params: set[str] = set()
+    kernel_mem_widths: dict[str, dict[str, Any]] = {}
+    kernel_mutable_loop_vars: dict[str, list[str]] = {}
+    kernel_launch_bounds: dict[str, int] = {}
+    kernel_names_present: set[str] = set()
+    _src_lines_cache: dict[str, list[str]] = {}
+
+    def _extract_launch_bounds(nd: dict[str, Any]) -> int | None:
+        loc = nd.get("loc") or {}
+        fpath = str(loc.get("file") or "")
+        line_no = loc.get("line")
+        if not fpath or not isinstance(line_no, int) or line_no <= 0:
+            return None
+        lines = _src_lines_cache.get(fpath)
+        if lines is None:
+            try:
+                lines = Path(fpath).read_text(encoding="utf-8", errors="ignore").splitlines()
+            except OSError:
+                lines = []
+            _src_lines_cache[fpath] = lines
+        if not lines:
+            return None
+        lo = max(0, line_no - 3)
+        hi = min(len(lines), line_no + 1)
+        snippet = "\n".join(lines[lo:hi])
+        m_lb = _LAUNCH_BOUNDS_RE.search(snippet)
+        return int(m_lb.group(1)) if m_lb else None
+
+    def _collect_kernel_meta(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        if _is_global_fn(node):
+            kn = str(node.get("name") or "").strip()
+            if kn:
+                kernel_names_present.add(kn)
+                lb_val = _extract_launch_bounds(node)
+                if lb_val is not None and lb_val > 0:
+                    prev_lb = kernel_launch_bounds.get(kn)
+                    kernel_launch_bounds[kn] = min(prev_lb, lb_val) if prev_lb is not None else lb_val
+            smem_bytes: set[int] = set()
+            smem_decl_count = 0
+            has_narrow_ptr_cast = False
+            global_bytes: set[int] = set()
+            mut_loop_vars: set[str] = set()
+
+            for ch in (node.get("inner") or []):
+                if isinstance(ch, dict) and ch.get("kind") == "ParmVarDecl":
+                    pnm = str(ch.get("name") or "").strip()
+                    if pnm:
+                        kernel_params.add(pnm)
+                    qt = str((ch.get("type") or {}).get("qualType") or "") if isinstance(ch.get("type"), dict) else ""
+                    if "*" in qt:
+                        eb = _type_elem_bytes(qt)
+                        if eb is not None:
+                            global_bytes.add(eb)
+
+            def _walk_body(nd: Any, loop_depth: int, outer_var_ids: set[str], local_in_loop_ids: set[str]) -> None:
+                nonlocal smem_decl_count, has_narrow_ptr_cast
+                if not isinstance(nd, dict):
+                    return
+                k = nd.get("kind")
+                if k == "VarDecl":
+                    vid = str(nd.get("id") or "")
+                    in_ch = nd.get("inner") or []
+                    is_shared = any(isinstance(c, dict) and c.get("kind") == "CUDASharedAttr" for c in in_ch)
+                    if is_shared:
+                        smem_decl_count += 1
+                        eb = _type_elem_bytes(nd.get("type"))
+                        if eb is not None:
+                            smem_bytes.add(eb)
+                    if vid:
+                        if loop_depth == 0:
+                            outer_var_ids.add(vid)
+                        else:
+                            local_in_loop_ids.add(vid)
+                elif k in ("CStyleCastExpr", "CXXReinterpretCastExpr"):
+                    qt = str((nd.get("type") or {}).get("qualType") or "") if isinstance(nd.get("type"), dict) else ""
+                    if "*" in qt:
+                        eb = _type_elem_bytes(qt)
+                        if eb is not None:
+                            global_bytes.add(eb)
+                            if eb <= 4:
+                                has_narrow_ptr_cast = True
+                elif k in ("BinaryOperator", "CompoundAssignOperator") and loop_depth > 0:
+                    op = str(nd.get("opcode") or "")
+                    if op in ("=", "^=", "+=", "-=", "&=", "|="):
+                        lhs = (nd.get("inner") or [None])[0]
+                        if isinstance(lhs, dict) and lhs.get("kind") == "DeclRefExpr":
+                            rd = lhs.get("referencedDecl") or {}
+                            rid = str(rd.get("id") or "")
+                            rnm = str(rd.get("name") or "")
+                            if rid and rid in outer_var_ids and rid not in local_in_loop_ids and rnm:
+                                mut_loop_vars.add(rnm)
+
+                if k in ("ForStmt", "WhileStmt", "DoStmt"):
+                    # Snapshot outer vars visible before entering this loop; loop-init VarDecls belong to the loop.
+                    sub_local = set(local_in_loop_ids)
+                    in_ch = nd.get("inner") or []
+                    if k == "ForStmt" and in_ch:
+                        # ForStmt children: [init, condVar, cond, inc, body]. Mark init VarDecls as loop-local
+                        # so `for (int k = 0; ...; ++k)` is NOT flagged as outer mutable state.
+                        def _mark_init_decls(x: Any) -> None:
+                            if not isinstance(x, dict):
+                                return
+                            if x.get("kind") == "VarDecl" and x.get("id"):
+                                sub_local.add(str(x["id"]))
+                            for c2 in (x.get("inner") or []):
+                                _mark_init_decls(c2)
+                        _mark_init_decls(in_ch[0])
+                    for c in in_ch:
+                        _walk_body(c, loop_depth + 1, outer_var_ids, sub_local)
+                    return
+
+                for c in (nd.get("inner") or []):
+                    _walk_body(c, loop_depth, outer_var_ids, local_in_loop_ids)
+
+            _walk_body(node, 0, set(), set())
+            if kn:
+                prev = kernel_mem_widths.get(kn)
+                if prev:
+                    smem_bytes.update(prev["smem_bytes"])
+                    smem_decl_count = max(smem_decl_count, prev["smem_decl_count"])
+                    has_narrow_ptr_cast = has_narrow_ptr_cast or prev["has_narrow_ptr_cast"]
+                    global_bytes.update(prev["global_bytes"])
+                kernel_mem_widths[kn] = {
+                    "smem_bytes": sorted(smem_bytes),
+                    "smem_decl_count": smem_decl_count,
+                    "has_narrow_ptr_cast": has_narrow_ptr_cast,
+                    "global_bytes": sorted(global_bytes),
+                    "global_max_bytes": max(global_bytes) if global_bytes else 4,
+                }
+                if mut_loop_vars:
+                    prev_m = set(kernel_mutable_loop_vars.get(kn) or [])
+                    kernel_mutable_loop_vars[kn] = sorted(prev_m | mut_loop_vars)
+        for ch in (node.get("inner") or []):
+            _collect_kernel_meta(ch)
+
+    _collect_kernel_meta(ast)
+
+    meta = {
+        "folded_constants": folded_count,
+        "resolved_total": len(id_vals),
+        "pruned_globals": pruned_globals,
+        "pruned_dependent_templates": pruned_dependent_templates,
+        "kernel_params": sorted(kernel_params),
+        "kernel_mem_widths": kernel_mem_widths,
+        "kernel_mutable_loop_vars": kernel_mutable_loop_vars,
+        "kernel_launch_bounds": kernel_launch_bounds,
+        "kernel_names_present": sorted(kernel_names_present),
+    }
+    return ast, meta
+
+
+def _extract_arch_num(arch: str) -> int:
+    m = re.search(r"(\d{2,3})", arch)
+    return int(m.group(1)) * 10 if m else 890
+
+
+def _build_template_wrapper(
+    src_path: Path,
+    instantiations: list[str],
+    shims_path: str | None,
+    work_dir: Path,
+) -> Path:
+    lines = []
+    if shims_path:
+        lines.append(f'#include "{shims_path}"')
+    lines.append(f'#include "{src_path.resolve()}"')
+    for inst in instantiations:
+        s = inst.strip()
+        if not s:
+            continue
+        if s.startswith("template ") or s.startswith("namespace "):
+            lines.append(s if s.endswith(";") or s.endswith("}") else f"{s};")
+        else:
+            lines.append(f"template __global__ void {s};")
+    h = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:10]
+    wrap = work_dir / f"faial_wrap_{h}.cu"
+    wrap.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return wrap
+
+

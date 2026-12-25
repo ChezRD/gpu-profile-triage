@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import re
 import shutil
 import struct
@@ -14,7 +15,7 @@ from typing import Any
 from .common import (
     CUDA_LEGACY_IMAGE_DEFAULT,
     CUDA_MODERN_IMAGE_DEFAULT,
-    find_nvidia_bin,
+    find_nvidia_bin_optional,
     get_work_tmp_root,
     run_cmd,
 )
@@ -605,6 +606,8 @@ def inspect_cubin_sass_metrics(
                     else:
                         call_details.append(f"0x{_addr:x}->{op}({ops.strip()[:24]})")
         per_fn[sym] = {
+            "sass_inst_count": len(insts),
+            "text_kb": round(len(insts) * 16.0 / 1024.0, 2),
             "stl": stl,
             "ldl": ldl,
             "ldg_u8": ldg_u8,
@@ -680,6 +683,67 @@ def _extract_compile_error_snippet(stderr: str, stdout: str, max_lines: int = 4)
     return _demangle_inline_text(" ; ".join((clean or raw_lines)[-max_lines:]))
 
 
+@functools.lru_cache(maxsize=8)
+def _host_nvcc_supported_archs(host_nvcc: str) -> frozenset[str] | None:
+    """Query host `nvcc` for supported `sm_XX` code targets (`--list-gpu-code`, fallback `--list-gpu-arch`)."""
+    archs: set[str] = set()
+    for flag, prefix in (("--list-gpu-code", "sm_"), ("--list-gpu-arch", "compute_")):
+        try:
+            res = run_cmd([host_nvcc, flag], timeout=10)
+        except Exception:
+            continue
+        if res.returncode != 0:
+            continue
+        for ln in (res.stdout or "").splitlines():
+            tok = ln.strip()
+            if tok.startswith(prefix):
+                archs.add("sm_" + tok[len(prefix):])
+        if archs:
+            return frozenset(archs)
+    return None
+
+
+def _arch_supported_by_host(arch: str, host_archs: frozenset[str] | set[str]) -> bool:
+    """Return True if `arch` (including `sm_90a`/`sm_100a`/`sm_120a`/`sm_121a` variants) is supported by host `nvcc`."""
+    if arch in host_archs:
+        return True
+    if len(arch) > 4 and arch[-1] in ("a", "f") and arch[:-1] in host_archs:
+        return True
+    return False
+
+
+def resolve_ptxas_arch_backends(
+    target_archs: list[str],
+    *,
+    host_nvcc: str | None,
+    host_cuobjdump: str | None,
+    host_supported_archs: frozenset[str] | set[str] | None,
+    prefer_docker_modern: bool = False,
+) -> dict[str, str]:
+    """Resolve per-arch compiler backend (`host` | `cuda-legacy` | `cuda-modern`) with strict `host -> docker` fallback.
+
+    - Host first: any arch supported by host `nvcc` + `cuobjdump` runs natively on host (including legacy rungs on CUDA 12.4 hosts).
+    - Docker fallback: archs unsupported by host `nvcc` (or when host `nvcc`/`cuobjdump` is absent) fall back to
+      `cuda-legacy` (for `sm_50..sm_72`) or `cuda-modern` (for `sm_75..sm_121a`).
+    - Explicit `--docker-modern` (`prefer_docker_modern=True`) forces modern rungs onto `cuda-modern`.
+    """
+    host_ready = bool(host_nvcc and host_cuobjdump)
+    out: dict[str, str] = {}
+    for arch in target_archs:
+        if prefer_docker_modern and arch not in LEGACY_RUNGS:
+            out[arch] = "cuda-modern"
+        elif host_ready and (
+            (host_supported_archs is not None and _arch_supported_by_host(arch, host_supported_archs))
+            or (host_supported_archs is None and arch not in LEGACY_RUNGS)
+        ):
+            out[arch] = "host"
+        elif arch in LEGACY_RUNGS:
+            out[arch] = "cuda-legacy"
+        else:
+            out[arch] = "cuda-modern"
+    return out
+
+
 def run_ptxas_matrix(
     source: Path,
     *,
@@ -711,18 +775,19 @@ def run_ptxas_matrix(
             inc_dirs.append(anc)
             break
 
-    host_nvcc: str | None = None
-    host_cuobjdump: str | None = None
-    if not prefer_docker_modern:
-        try:
-            host_nvcc = find_nvidia_bin("nvcc")
-            host_cuobjdump = find_nvidia_bin("cuobjdump")
-        except RuntimeError:
-            host_nvcc = None
-            host_cuobjdump = None
+    host_nvcc = find_nvidia_bin_optional("nvcc")
+    host_cuobjdump = find_nvidia_bin_optional("cuobjdump")
+    host_supported = _host_nvcc_supported_archs(host_nvcc) if (host_nvcc and host_cuobjdump) else None
+    arch_backends = resolve_ptxas_arch_backends(
+        target_archs,
+        host_nvcc=host_nvcc,
+        host_cuobjdump=host_cuobjdump,
+        host_supported_archs=host_supported,
+        prefer_docker_modern=prefer_docker_modern,
+    )
 
-    needs_legacy_docker = any(a in LEGACY_RUNGS for a in target_archs)
-    needs_modern_docker = any((a not in LEGACY_RUNGS) and (host_nvcc is None) for a in target_archs)
+    needs_legacy_docker = any(b == "cuda-legacy" for b in arch_backends.values())
+    needs_modern_docker = any(b == "cuda-modern" for b in arch_backends.values())
 
     tmp_root = get_work_tmp_root()
     work_dir = Path(tempfile.mkdtemp(prefix="gd_ptxas_", dir=str(tmp_root)))
@@ -770,7 +835,7 @@ def run_ptxas_matrix(
             for arch in target_archs:
                 t0 = time.monotonic()
                 out_cubin = work_dir / f"out_{arch}.cubin"
-                is_legacy = arch in LEGACY_RUNGS
+                backend = arch_backends[arch]
                 nvcc_flags = [
                     "-cubin", "-O3", "-std=c++20",
                     f"-arch={arch}",
@@ -787,7 +852,7 @@ def run_ptxas_matrix(
                     nvcc_flags.append(f"-D{df}")
                 nvcc_flags.extend([str(source.resolve()), "-o", str(out_cubin)])
 
-                sess = legacy_sess if is_legacy else (modern_sess if host_nvcc is None else None)
+                sess = legacy_sess if backend == "cuda-legacy" else (modern_sess if backend == "cuda-modern" else None)
                 if sess is not None:
                     tc_label = f"docker:{sess.image}"
                     cmd = sess.exec_argv("/usr/local/cuda/bin/nvcc", nvcc_flags, env={"TMPDIR": str(exec_tmp)})
@@ -873,13 +938,20 @@ def run_ptxas_matrix(
                     slowpath_calls = int(sm.get("slowpath_calls", 0))
                     l1_wipe_loops = list(sm.get("l1_wipe_spin_loops") or [])
                     ldgsts_unawaited = list(sm.get("ldgsts_unawaited_bars") or [])
+                    sass_inst_count = int(sm.get("sass_inst_count", 0))
+                    text_kb = float(sm.get("text_kb", 0.0))
                     ctas, warps, occ = _estimate_occupancy(arch, ent["regs"], ent["static_smem_bytes"], block_threads)
                     viols: list[str] = []
                     sync_warns: list[str] = []
+                    icache_warns: list[str] = []
+                    if text_kb > 64.0:
+                        icache_warns.append(
+                            f"ICACHE_BLOAT_RISK({sass_inst_count}i/{text_kb:.1f}KB>64KB:cap #pragma unroll; See KB recipe `pragma-unroll-sra-mlp-icache-rf-and-smem-rules`)"
+                        )
                     if ldgsts_unawaited:
-                        viols.append(f"CP_ASYNC_MISSING_WAIT({';'.join(ldgsts_unawaited[:2])})")
+                        viols.append(f"CP_ASYNC_MISSING_WAIT({';'.join(ldgsts_unawaited[:2])}; See KB recipe `compute-sanitizer-cp-async-and-divergent-sync-hazards`)")
                     if l1_wipe_loops:
-                        msg_l1 = f"L1_WIPE_IN_SPIN_LOOP({';'.join(l1_wipe_loops[:2])})"
+                        msg_l1 = f"L1_WIPE_IN_SPIN_LOOP({';'.join(l1_wipe_loops[:2])}; See KB recipe `megakernel-grid-barrier-cctl-ivall-vs-cuda-graph-conditionals`)"
                         sync_warns.append(msg_l1)
                         if strict_sync:
                             viols.append(msg_l1)
@@ -890,7 +962,7 @@ def run_ptxas_matrix(
                     if stl > 0 or ldl > 0:
                         viols.append(f"SASS_SPILL(STL={stl},LDL={ldl})")
                     if shfl_tramp_spills > 0:
-                        viols.append(f"SHFL_TRAMPOLINE_SPILL({shfl_tramp_spills}:hoist shfl.sync out of divergent branch)")
+                        viols.append(f"SHFL_TRAMPOLINE_SPILL({shfl_tramp_spills}:hoist shfl.sync out of divergent branch; See KB recipe `ptxas-warpsync-shfl-trampoline-outlining-and-stl-spill-trap`)")
                     if calls > 0:
                         det = f":{';'.join(call_details[:2])}" if call_details else ""
                         hint = ""
@@ -940,6 +1012,9 @@ def run_ptxas_matrix(
                         "occupancy_pct": occ,
                         "ptxas_warnings": warns,
                         "sync_warnings": sync_warns,
+                        "icache_warnings": icache_warns,
+                        "sass_inst_count": sass_inst_count,
+                        "text_kb": text_kb,
                         "l1_wipe_spin_loop_count": len(l1_wipe_loops),
                         "ldgsts_unawaited_bar_count": len(ldgsts_unawaited),
                         "distinct_bar_ids": list(sm.get("distinct_bar_ids") or []),

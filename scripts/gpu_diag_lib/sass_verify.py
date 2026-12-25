@@ -6,7 +6,8 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .common import find_nvidia_bin, run_cmd
+from .common import run_cmd
+from .docker_tool import run_cuobjdump
 
 # Each method entry supports:
 #   require_any: at least one regex must match actual SASS opcode lines (ignored if empty)
@@ -298,8 +299,7 @@ def verify_sass_binary(
     else:
         if not binary_path.is_file():
             raise RuntimeError(f"Binary/cubin/fatbin not found: {binary_path}")
-        cuobjdump = find_nvidia_bin("cuobjdump")
-        res = run_cmd([cuobjdump, "--dump-sass", str(binary_path)], timeout=120)
+        res = run_cuobjdump(binary_path, ["--dump-sass"], timeout=120)
         if res.returncode != 0:
             raise RuntimeError(f"cuobjdump --dump-sass failed: {(res.stderr or res.stdout).strip()[:400]}")
         sass_text = res.stdout or ""

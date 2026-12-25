@@ -9,6 +9,7 @@ helpers, early returns, and thread-dependent loops.
 from __future__ import annotations
 
 from collections import deque
+import os
 import re
 import shutil
 import subprocess
@@ -17,7 +18,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .common import get_work_tmp_root, run_cmd
+from .common import find_nvidia_bin_optional, get_work_tmp_root, run_cmd
 
 _DEFINE_HDR_RE = re.compile(r"^define\b[^@]*@(\"[^\"]+\"|[A-Za-z0-9_.$-]+)\s*\(")
 _BLOCK_LABEL_RE = re.compile(r'^([A-Za-z0-9_.-]+|"[^"]+"):\s*(?:;.*)?$')
@@ -544,11 +545,15 @@ def analyze_llvm_ir_sync(
 
 
 def _detect_cuda_path() -> str | None:
-    nvcc = shutil.which("nvcc")
+    nvcc = find_nvidia_bin_optional("nvcc")
     if nvcc:
         root = Path(nvcc).resolve().parent.parent
         if (root / "include" / "cuda_runtime.h").is_file():
             return str(root)
+    for env_k in ("CUDA_HOME", "CUDA_PATH"):
+        ev = os.environ.get(env_k, "").strip()
+        if ev and (Path(ev) / "include" / "cuda_runtime.h").is_file():
+            return ev
     for cand in ("/usr/local/cuda", "/opt/cuda"):
         if (Path(cand) / "include" / "cuda_runtime.h").is_file():
             return cand
