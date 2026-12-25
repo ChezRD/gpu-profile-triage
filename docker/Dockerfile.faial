@@ -1,0 +1,75 @@
+# Self-contained Faial static DRF / BC / UA analyzer with comprehensive CUDA 12.x/13.x intrinsic shims.
+FROM registry.gitlab.com/umb-svl/faial/faial-tools:latest
+
+ARG GPU_TRIAGE_CONTEXT_SHA=unknown
+LABEL gpu_triage.managed="1" \
+      gpu_triage.target="faial" \
+      gpu_triage.context_sha256="${GPU_TRIAGE_CONTEXT_SHA}"
+
+USER root
+
+COPY faial_shims/fcntl.h /opt/faial/share/c-to-json/include/fcntl.h
+COPY faial_shims/sys_mman.h /opt/faial/share/c-to-json/include/sys/mman.h
+COPY faial_shims/cuda_fp8.h /opt/faial/share/c-to-json/include/cuda_fp8.h
+COPY faial_shims/cuda_pipeline.h /opt/faial/share/c-to-json/include/cuda_pipeline.h
+COPY faial_shims/cuda_pipeline_primitives.h /opt/faial/share/c-to-json/include/cuda_pipeline_primitives.h
+COPY faial_shims/cuda_profiler_api.h /opt/faial/share/c-to-json/include/cuda_profiler_api.h
+COPY faial_shims/nvToolsExt.h /opt/faial/share/c-to-json/include/nvToolsExt.h
+COPY faial_shims/nvtx3/nvToolsExt.h /opt/faial/share/c-to-json/include/nvtx3/nvToolsExt.h
+COPY faial_shims/gpu_triage_cuda_shims.h /opt/faial/share/c-to-json/include/gpu_triage_cuda_shims.h
+
+RUN <<'SCRIPT'
+set -eu
+for bin in faial-drf faial-bc faial-cost; do
+  printf '#!/bin/sh\nexport PATH="/opt/faial/bin:${PATH:-/usr/local/bin:/usr/bin:/bin}"\nexport LD_LIBRARY_PATH="/opt/faial/lib:${LD_LIBRARY_PATH:-}"\nexec "/opt/faial/bin/%s" "$@"\n' "$bin" \
+    > "/usr/local/bin/$bin"
+  chmod +x "/usr/local/bin/$bin"
+done
+
+# Extend cudaGraphNodeType and auto-include comprehensive CUDA shims from cuda.h and cuda_bf16.h
+sed -i 's/cudaGraphNodeTypeCount,/cudaGraphNodeTypeConditional = 0x0d,\ncudaGraphNodeTypeCount,/' \
+  /opt/faial/share/c-to-json/include/cuda.h
+printf '\n#include <gpu_triage_cuda_shims.h>\n' >> /opt/faial/share/c-to-json/include/cuda.h
+printf '\ntypedef __nv_bfloat16 __bfloat16;\ntypedef __nv_bfloat162 __bfloat162;\n' \
+  >> /opt/faial/share/c-to-json/include/cuda_bf16.h
+# Provide inline body for __ldg so faial-drf tracks real memory reads on __ldg(ptr)
+sed -i 's/^template <typename T> __device__ T __ldg(const T \*ptr);$/template <typename T> __device__ __forceinline__ T __ldg(const T *ptr) { return *ptr; }/' \
+  /opt/faial/share/c-to-json/include/cuda_runtime.h
+
+# Build-time smoke test verifying every intrinsic family parses cleanly via cu-to-json & faial-drf
+cat <<'EOF' > /tmp/faial_shim_smoke.cu
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <cuda_pipeline.h>
+#include <stdint.h>
+
+__global__ void k_shim_smoke(const uint4* g_in, int32_t* g_out, __nv_fp8_e4m3* g_fp8) {
+  __shared__ uint4 sm[128];
+  int tid = threadIdx.x;
+  __pipeline_memcpy_async(&sm[tid], &g_in[tid], 16u);
+  __pipeline_commit();
+  __pipeline_wait_prior(0);
+  __syncthreads();
+  uint4 v = __ldcs(&sm[tid]);
+  int acc = __dp4a((int)v.x, (int)v.y, 0);
+  unsigned int sh = __funnelshift_r(v.z, v.w, 4u);
+  unsigned int br = __brev(sh);
+  int mx = __reduce_max_sync(0xFFFFFFFFu, acc + (int)br);
+  unsigned int m = __match_any_sync(0xFFFFFFFFu, mx);
+  float f = __exp2f(__log2f((float)(mx + (int)m + 1)));
+  __nv_fp8_storage_t q = __nv_cvt_float_to_fp8(f, __NV_SATFINITE, __NV_E4M3);
+  g_fp8[tid].__x = q;
+  __stcs(&g_out[tid], mx);
+}
+EOF
+
+/usr/local/bin/faial-drf -b 128 --ignore-warp-ops --opaque-calls=skip-without-arrays --assume-delin /tmp/faial_shim_smoke.cu
+/usr/local/bin/faial-bc --help >/dev/null
+/usr/local/bin/faial-cost --help >/dev/null
+rm -f /tmp/faial_shim_smoke.cu
+SCRIPT
+
+WORKDIR /workspace
+ENTRYPOINT ["/usr/local/bin/faial-drf"]

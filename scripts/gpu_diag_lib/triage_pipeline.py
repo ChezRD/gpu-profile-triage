@@ -1,0 +1,113 @@
+"""One-shot triage pipeline: headroom + manifest + advise + scaffold-response (+ optional recipe cards)."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Callable
+
+from .common import atomic_write_json
+
+
+def run_triage(
+    out_dir: Path,
+    *,
+    nsys_path: Path | None = None,
+    ncu_path: Path | None = None,
+    audit_path: Path | None = None,
+    load_json_fn: Callable[[Path, tuple[str, ...]], dict[str, Any]],
+    build_manifest_fn: Callable[..., dict[str, Any]],
+    compute_headroom_fn: Callable[..., dict[str, Any]],
+    advise_report_fn: Callable[..., dict[str, Any]],
+    scaffold_response_fn: Callable[[Path], dict[str, Any]],
+    read_recipes_fn: Callable[[list[str]], list[dict[str, str]]],
+    backend: str = "cuda",
+    framework: str = "auto",
+    bytes_per_round_gb: float | None = None,
+    bw_gb_s: float | None = None,
+    rounds: int | None = None,
+    reference_ms: float | None = None,
+    min_kernel_pct: float = 1.5,
+    min_gap_ms: float = 1.0,
+    read_top_recipes: int = 0,
+    ledger_path: Path | None = None,
+) -> dict[str, Any]:
+    """Run the complete triage bundle in one deterministic invocation."""
+    if not (nsys_path or ncu_path or audit_path):
+        raise RuntimeError("`triage` requires at least one of `--nsys`, `--ncu`, or `--audit`.")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    ns = load_json_fn(nsys_path, ("nsys",)) if nsys_path else None
+    nc = load_json_fn(ncu_path, ("ncu",)) if ncu_path else None
+    au = load_json_fn(audit_path, ("audit",)) if audit_path else None
+
+    mf_path = out_dir / "diag_manifest.json"
+    hr_path = out_dir / "diag_headroom.json"
+    adv_path = out_dir / "diag_advice.json"
+    resp_path = out_dir / "diag_response.json"
+
+    manifest = build_manifest_fn(
+        ns, nc, au,
+        min_kernel_pct=min_kernel_pct,
+        min_gap_ms=min_gap_ms,
+        group_similar=True,
+        source_report_paths={"nsys": nsys_path, "ncu": ncu_path, "audit": audit_path},
+    )
+    atomic_write_json(mf_path, manifest)
+
+    headroom: dict[str, Any] | None = None
+    if nsys_path is not None:
+        headroom = compute_headroom_fn(
+            nsys_path,
+            ncu_path=ncu_path,
+            reference_ms=reference_ms,
+            bytes_per_round_gb=bytes_per_round_gb,
+            bw_gb_s=bw_gb_s,
+            rounds=rounds,
+        )
+        atomic_write_json(hr_path, headroom)
+
+    advice = advise_report_fn(
+        mf_path,
+        backend=backend,
+        framework=framework,
+        headroom_path=hr_path if headroom is not None else None,
+        ledger_path=ledger_path,
+        top=12,
+    )
+    atomic_write_json(adv_path, advice)
+
+    scaffold = scaffold_response_fn(mf_path)
+    atomic_write_json(resp_path, scaffold)
+
+    top_try = [r["id"] for r in advice.get("top_action_plan", [])[:3]]
+    top_anti = [a["id"] for a in advice.get("top_anti_traps", [])[:2]]
+    recipe_cards: list[dict[str, str]] = []
+    if read_top_recipes > 0:
+        wanted = (top_try[:read_top_recipes] + top_anti[:1])[: max(1, read_top_recipes)]
+        if wanted:
+            recipe_cards = read_recipes_fn(wanted)
+
+    return {
+        "kind": "triage",
+        "out_dir": str(out_dir),
+        "decision": advice["decision"],
+        "decision_reason": advice["decision_reason"],
+        "finding_count": manifest["finding_count"],
+        "manifest_sha256": manifest["manifest_sha256"],
+        "outputs": {
+            "manifest": str(mf_path),
+            "headroom": str(hr_path) if headroom is not None else None,
+            "advice": str(adv_path),
+            "response_scaffold": str(resp_path),
+        },
+        "headroom_verdict": headroom["verdict"] if headroom else None,
+        "attainable_pct": headroom.get("attainable_pct") if headroom else None,
+        "ncu_coverage_pct": headroom.get("ncu_coverage_pct") if headroom else None,
+        "top_try_recipes": top_try,
+        "top_anti_recipes": top_anti,
+        "ledger_warnings": advice.get("ledger_warnings") or [],
+        "recipe_cards": recipe_cards,
+        "next_cmd": (
+            f"python3 gpu_diag.py check-coverage {mf_path} {resp_path}"
+            + (f" --headroom {hr_path}" if headroom is not None else "")
+        ),
+    }

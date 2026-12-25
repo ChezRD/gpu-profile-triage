@@ -1,0 +1,96 @@
+---
+name: gpu-profile-triage
+description: Exhaustive, zero-guessing GPU performance diagnosis and regression-gated optimization using NVIDIA Nsight Systems (nsys), Nsight Compute (ncu), cuobjdump, Faial formal DRF/BC/UA, cross-rung ptxas, and compute-sanitizer via the unified `gpu_diag.py` toolchain. Use before optimizing any CUDA pipeline or kernel, whenever analyzing .nsys-rep/.sqlite/.ncu-rep/.csv profiles, hunting GPU idle gaps or memory/compute bottlenecks, or auditing why throughput is below roofline. Do not use for non-GPU CPU-only code or pure Rust/C++ logic without GPU traces.
+---
+
+# GPU Profile Triage & Unified CUDA Verification Toolchain
+
+**Invariant:** Never guess from partial profiler tables, never hand-roll fragile `ncu`/`nsys`/`faial`/`ptxas`/`sanitizer` bash loops when a first-class `gpu_diag.py` command exists, and never edit `.cu`/`.cuh` before **100%** of findings (`F001..F0NN`) pass `check-coverage`.
+All `gpu_diag.py` commands print a **compact digest by default**; pass `--full` (or `show <file> --full [--kernel <re>]`) when drilling into details.
+
+```bash
+DIAG="<path-to-gpu-profile-triage>/scripts/gpu_diag.py"
+```
+
+---
+
+## Mandatory 4-Step Loop (Zero Ad-Hoc Boilerplate)
+
+### Step 0 — Quiet Box, Clocks, Toolchain & Scaling Floor
+```bash
+python3 "$DIAG" env-check
+python3 "$DIAG" docker status               # optional pre-warm: `docker ensure faial cuda-legacy`; cleanup: `docker down` / `docker prune`
+python3 "$DIAG" cost-fit --nsys 4=/tmp/d4k.json 16=/tmp/d16k.json 64=/tmp/d64k.json --x-name ctx_k --short-prompt-long-decode /tmp/d_short_16k.json --decode-pos 16
+```
+- `cost-fit` fails closed (`exit 1`, `SWEEP_NO_OP_SUSPECT`) if all traces have identical kernel launches/grids and flat timing (catches ignored CLI sweep flags like `--T`).
+- **Prompt-length != Decode-context gate:** Always pair long-prompt sweeps with a short-prompt (`N_TOK <= 256`) + long-decode (`pos >= 16K`) trace via `--short-prompt-long-decode <diag.json>` to catch hardcoded `N_TOK` guards that skip BMMA-KV (`PROMPT_LEN_HARDCODE_BMMA_SKIP`) or collapse `n_splits`/graph buckets (`PROMPT_LEN_HARDCODE_SPLITS_COLLAPSE`).
+- Verify fast-path activation on every run (no silent graph/drafter/DMA fallbacks; for cold DMA/offload ring benches assert `h2d_calls > 0`).
+
+### Step 1 — Deterministic Capture, Micro-Arch, Audit & One-Shot Triage
+Never scrape `diag_*.json` with ad-hoc `json.load()` — use `show` or the built-in subcommands:
+```bash
+# 1a. Timeline capture (automatic gpu_lock, clock lock/unlock, LC_ALL=C, --cuda-graph-trace=node, fresh-process --best-of N + bimodality/--max-cv gate):
+python3 "$DIAG" nsys-capture -o /tmp/nsys_run --json-out /tmp/diag_nsys.json --clocks <SM_MHZ> --best-of 3 --max-cv 3.0 [--auto-decode|--after-kernel <re>] [--rounds <N>] -- <cmd>
+
+# 1b. Multi-kernel NCU capture (auto-selects top hot NSYS kernels to >=75% cov, auto-translates C++ `<128, true>`, locks GPU+clocks, auto-merges JSON):
+python3 "$DIAG" ncu-capture -o /tmp/ncu_batch --from-nsys /tmp/diag_nsys.json --top 8 --clocks <SM_MHZ> --json-out /tmp/diag_ncu.json -- <cmd>
+# Or single/explicit kernels (repeatable -k):
+python3 "$DIAG" ncu-capture -o /tmp/ncu_k -k 'k_name<128, 2, true>' -c 1 -- <cmd>
+
+# 1c. Per-line SASS bank conflicts (L1 Conflicts Shared N-Way, never drops samples==0!), warp stalls, and declarative SASS signature proof:
+python3 "$DIAG" sass-conflicts /tmp/ncu_batch/*.ncu-rep* --top 10
+python3 "$DIAG" sass-stalls    /tmp/ncu_batch/*.ncu-rep* --top 5
+python3 "$DIAG" sass-verify    <exe_or_cubin> --expect aligned_vec_copy imma_s8 [--kernel <re>]   # fail-closed required + forbidden SASS gate
+
+# 1d. Binary spills (STACK==0), Pure-INT global+SMEM FP gate, SASS IMAD.WIDE/HI + MUFU offload audit, & source hygiene + jscpd clone gate:
+python3 "$DIAG" audit --binary <exe> --src-dir <src...> --strict-int [--ban-regex "fp16out|EP_HALF"] --out /tmp/diag_audit.json
+# Exit codes: 0=clean, 1=hard Pure-INT/spill/ban fail, 2=SASS IMAD/MUFU warnings (do NOT ignore; `--allow-warnings` only after NCU/manifest proof).
+python3 "$DIAG" hygiene <src...> --strict   # LOC, ASCII, __CUDA_ARCH__, static bans, Pure-INT FP, dup #includes, kernel zoo, launch magic, dead __device__/inline helpers (`dead_helper_count==0`), & jscpd clones (`--min-lines 6 --min-tokens 50`)
+
+# 1e. One-shot triage bundle (generates diag_manifest.json + diag_headroom.json + diag_advice.json + diag_response.json, auto-binds op-level 1 WIN + 1 ANTI KB checklists for top-8 hot ops, surfaces top 2 KB recipes & flags prior LOSE hypotheses; never bypass KB recipes with `--read-recipes 0`):
+python3 "$DIAG" triage --nsys /tmp/diag_nsys.json --ncu /tmp/diag_ncu.json --audit /tmp/diag_audit.json \
+  --out-dir /tmp/triage [--bytes-per-round <GB> --bw-gb-s <BW>] [--ledger /tmp/hyp_ledger.jsonl] [--read-recipes 3]
+```
+*(Inspect any JSON with `show <file.json> [--full] [--kernel <re>]` — never ad-hoc `json.load()`; full-text BM25 recipe search: `recipes --search "<free text>"`; MoE cache ceiling sim: `route-sim <trace.jsonl|--demo skewed> --fraction 0.5`; KB integrity gate: `kb-lint`.)*
+
+### Step 2 — 100% Coverage Before First Edit
+```bash
+python3 "$DIAG" check-coverage /tmp/triage/diag_manifest.json /tmp/triage/diag_response.json --headroom /tmp/triage/diag_headroom.json --out /tmp/triage/diag_coverage.json
+```
+`check-coverage` fails closed on:
+- `PROVEN_FLOOR` stamped onto open microarch/autonomy/spill/FP/SFU defects (`UNCOALESCED_GLOBAL_LD`, `SPARSE_GLOBAL_ST`, `SMEM_BANK_CONFLICTS`, `SM_STARVED`, `BARRIER_BOUND`, `MIO_THROTTLED`, `AUDIT_SFU_MUFU_OFFLOAD`, `NSYS_TINY_GRID_GLUE_STORM`, `AUDIT_*`) or missing numeric `floor_formula`; bare `ACCEPT_TRADEOFF` on hot `AUDIT_SFU_MUFU_OFFLOAD` (`>=1 ms`) without numeric `DRAM`/`xu_pipe`/ablation proof (also enforced in `proof-packet`).
+- **Excessive or bogus `ACCEPT_TRADEOFF` rubber-stamping:** unconditionally rejected on hard/measurement defects (`AUDIT_SPILL`, `AUDIT_BANNED`, `AUDIT_HOST_POLLING_LOOP`, `NSYS_GPU_AUTONOMY`, `NSYS_HIGH_RUN_VARIANCE`, `NSYS_BIMODAL_CAPTURE`, `NSYS_ALLOC_IN_HOT_WINDOW`, `NSYS_TINY_GRID_GLUE_STORM >=2ms`, `NSYS_GPU_IDLE >=5ms`); rejects bogus pointer-arithmetic excuses on `AUDIT_IMAD_WIDE_HI` (`imad_ptr` is already excluded); rejects DRAM-only excuses on hot `AUDIT_SFU_MUFU_OFFLOAD` without `xu_pipe`/stall/ablation proof; rejects `>=3` HIGH `ACCEPT_TRADEOFF` exceeding `FIX_NOW` or discarding `>50%` of HIGH ms (even under `PIVOT`).
+- **Stale profiles:** any audited `.cu`/`.cuh` modified after `nsys`/`ncu`/`audit` capture (`STALE PROFILE`).
+
+### Step 3 — Top-Down Execution & Unified Fail-Closed Verification Gates
+Fix top-down by descending `loss_ms` after `check-coverage == 0` (always edit `.cu`/`.cuh` via `edit_file`/`write_file`, never via bash/python):
+1. **GPU Autonomy first:** `0 H2D`, `0..1 D2H`, `<=2%` idle, `0` hot-window `cudaMalloc`/host syncs (`CUDA Graph WHILE` / persistent GPU ring).
+2. **Pure-INT (Global + SMEM) + Silicon-Calibrated SASS Pipe & SMEM Bank-Conflict Budget:**
+   - **Real physics (`sm_89 @ 2535 MHz`):** `IMMA.S8` (`174.7T`) / `IMMA.S4` (`349.4T`) / `dp4a` (`43.2T`) beat FP Tensor/SIMT `2.3–8.0×`, and `1 B` `int8` beats `4 B` `float`/`int32` by `4.4–6.5×` DRAM & `5.3×` SMEM occupancy (`5` vs `1 CTA/SM`). Conversely, scalar `FFMA`/`FADD` (`1.0–1.2 cyc`, `18.7T`) is the **fastest scalar pipe** (`IMAD32 = 2.0c`, `FMNMX/IMNMX = 2.0c`, `I2FP = 2.0c`, `IMAD.WIDE/HI = 4.0c`, scalar **`F2I = 8.0c` on `VQ_MUFU`** — replace with `+12582912.0f` magic-bias + `cvt.pack.sat.s8` for `2.08×` faster quant!).
+   - **Hard bans (`exit 1`):** `0` mutable 2D `float*`/`half*` intermediate buffers (KV, GEMM/FFN/QKV, activations), `0` `__shared__` FP16/BF16/FP64 or unannotated 2D/large (`>=256`-elem) `__shared__ float` tiles, **`0` `FP_BITCAST_STORAGE_SMUGGLING`** (NEVER smuggle float bits into `int32_t*` / `__shared__ int32_t[]` via `__float_as_int` — `0`-diff identical SASS, `0 B` saved, `64.5×` slower on `atomicCAS`!), and `0` unswizzled 2D pow2-128B SMEM column accesses (`SMEM_BANK_CONFLICT_UNSWIZZLED`).
+   - **Honest FP32 boundaries & byte-wide SMEM protection:** Small 1D partials/metadata/atomics (`d_part_ml`, `d_lse`, `d_loss`, `d_atomic_*`) and `__shared__ float[<=256]` are allowed directly; unavoidable global `float*` (e.g. FP32 residual where `int32` Q16 is also `4 B` with `+4` regs & worse range) use `// FP32_BOUNDARY(reason=residual_fp32|split_partial|atomic_accum|training_state|host_boundary, proof=<numeric >=20 chars>)`; unavoidable static FP32 SMEM tiles use `// OZAKI_FP32_BOUNDARY(reason=tri_solve|ozaki_accum|wy_recurrence, proof=<numeric >=20 chars>)`. When shrinking SMEM to `int8_t`, pack `4× int8` (`LDS.32`) or `16× int8` (`LDS.128`/`LDSM`) with XOR swizzle or `+4B`/`+16B` pad (`0` `LDS.S8`/`STS.U8`, `audit` `EXIT 2` on `AUDIT_SMEM_BYTE_WIDE_ACCESS`). For 1D in-register scalar math, keep native `FFMA` unless $\Delta C = 1.0\Delta\text{FFMA} + 2.0\Delta\text{INT32/FMNMX/I2FP} + 4.0\Delta\text{IMAD.W/H} + 8.0\Delta\text{F2I/MUFU} < 0$; replace `/3` with `(x*171)>>9`; never add `BAR.SYNC` to save `<=4× MUFU`.
+3. **Unified Static Formal Proof (`faial`) — auto-folds C++ `constexpr` template constants, injects warp shims for `faial-cost`, fails closed on `kernels: []` and ANY `WARNING:`:**
+   ```bash
+   python3 "$DIAG" faial <target.cu|.cuh> --mode all -b 128 [-I "$SRC"] [--instantiate 'ns::k_foo<128, true>(const int*, int*)'] [--strict-cost]
+   ```
+   - Automatically builds `gpu-triage-faial:2024.08` (with comprehensive CUDA 12.x/13.x intrinsic shims baked in) on first use, reuses a single warm TTL container (`docker exec -i`, zero leftover trash), folds `Policy::k*`/`MmaTileCaps::k*` in `cu-to-json --print-id` JSON AST (zero Z3 hangs, zero `-p` `RC=125` crashes, **never** `--assume-in-bounds`), injects warp shims for `bc`/`ua` (eliminates silent `{"kernels": []}` drops), and isolates `--kernel` in JSON.
+   - Only if `faial --mode ua` hits `Not_implemented("&")` / `Unsupported loop range` after clean `drf`, back it up with `sass-conflicts` + `sanitize` (`0 errors`).
+4. **Unified Cross-Rung `ptxas` + All-4 `compute-sanitizer` + Multi-Context `diff` + Causal Ablation & Proof Packet (strictly AFTER the final edit!):**
+   ```bash
+   python3 "$DIAG" ptxas-matrix <target.cu> --archs sm_61,sm_70,sm_75,sm_80,sm_86,sm_89,sm_90a,sm_100a,sm_120a [-I "$SRC"] [--max-regs 128]
+   python3 "$DIAG" sanitize -- <test_binary> [args...]   # memcheck + initcheck(global+shared!) + racecheck(hazard, fails on warnings>0) + synccheck
+   python3 "$DIAG" diff --matrix 4K=/tmp/b4k.json:/tmp/a4k.json 16K=/tmp/b16k.json:/tmp/a16k.json 64K=/tmp/b64k.json:/tmp/a64k.json --max-regress-pct 3.0
+   python3 "$DIAG" ablate --champion "<cmd>" --variant no_opt="<cmd>" --clocks <SM_MHZ> --iters 5 --strict
+   python3 "$DIAG" ledger add --file /tmp/hyp_ledger.jsonl --id <id> --category <cat> --verdict WIN|LOSE|NOISE --summary "<what>" --revisit-when "<condition>"
+   python3 "$DIAG" proof-packet --workload <name> --claim "<claim>" --nsys ... --ncu ... --headroom ... --audit ... --faial ... --sanitize ... --diff ... --coverage ... --parity-passed --out /tmp/proof.json --strict
+   ```
+   - `ptxas-matrix` auto-routes `sm_61,sm_70` to the bundled minimal `gpu-triage-cuda-legacy:12.4` image (auto-built and reused via warm `docker exec`) and `sm_75..sm_121a` to host `nvcc` (or bundled `gpu-triage-cuda-modern:13.4` via `--docker-modern`), asserting `0 B STACK`, `0 spills`, `0 STL/LDL`, `0 warnings`, and filtering `ptxas 13+` `CALL.REL.NOINC` exit/warp-collective micro-thunks (printing callee details on any real `OUTLINED_CALL`). Run `hygiene`/`audit`/`ptxas-matrix`/`sanitize` across **all** active targets, never a cherry-picked subset.
+   - `diff` fails closed on `0` matched kernels (`DIFF_ZERO_KERNEL_OVERLAP`) and catches template-parameter renames via unique base-name fallback.
+   - Stop after 3 consecutive noise-level candidates and re-profile from Step 0.
+
+---
+
+## Full Reference Docs (Read On Demand)
+- **[references/gpu-autonomy-and-levers.md](references/gpu-autonomy-and-levers.md)** — GPU autonomy patterns, Pure-INT/Ozaki-2/3/bit-trick catalog, SASS `IMAD` cycle table, Dense/MoE/Hybrid lever matrix.
+- **[references/diagnosis-matrix.md](references/diagnosis-matrix.md)** — Full `nsys`/`ncu` signal-to-fix lookup, bare-metal rules, measurement traps.
+- **[references/recipes-index.md](references/recipes-index.md)** — 348 `WIN`/`CONDITIONAL`/`ANTI` recipes (query via `gpu_diag.py recipes` / `advise` / `triage --read-recipes`).

@@ -1,0 +1,32 @@
+# Minimal modern CUDA AOT compiler & SASS disassembler (on-demand for --docker-modern or nvcc-less hosts).
+ARG BASE_IMAGE=nvidia/cuda:13.4.3-base-ubuntu24.04
+FROM ${BASE_IMAGE}
+
+ARG CUDA_APT_SUFFIX=13-4
+ARG GPU_TRIAGE_CONTEXT_SHA=unknown
+LABEL gpu_triage.managed="1" \
+      gpu_triage.target="cuda-modern" \
+      gpu_triage.context_sha256="${GPU_TRIAGE_CONTEXT_SHA}"
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV CUDA_HOME=/usr/local/cuda
+ENV PATH=/usr/local/cuda/bin:${PATH}
+ENV LD_LIBRARY_PATH=/usr/local/cuda/lib64:${LD_LIBRARY_PATH}
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    g++ \
+    cuda-nvcc-${CUDA_APT_SUFFIX} \
+    cuda-cudart-dev-${CUDA_APT_SUFFIX} \
+    cuda-cuobjdump-${CUDA_APT_SUFFIX} \
+    cuda-nvdisasm-${CUDA_APT_SUFFIX} \
+    cuda-cccl-${CUDA_APT_SUFFIX} \
+    && rm -rf /var/lib/apt/lists/* \
+    && nvcc --version \
+    && cuobjdump --version \
+    && printf '#include <cuda_fp16.h>\n__global__ void k_smoke(int* o){ o[threadIdx.x] = threadIdx.x; }\n' > /tmp/smoke.cu \
+    && nvcc -cubin -O3 -std=c++20 -arch=sm_89 /tmp/smoke.cu -o /tmp/smoke.cubin \
+    && cuobjdump -sass /tmp/smoke.cubin | grep -q "EXIT" \
+    && rm -f /tmp/smoke.cu /tmp/smoke.cubin
+
+WORKDIR /workspace
+CMD ["bash"]

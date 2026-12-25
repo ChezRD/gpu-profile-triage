@@ -1,0 +1,96 @@
+"""All-4 compute-sanitizer runner (memcheck, initcheck[global+shared], racecheck[hazard], synccheck)."""
+from __future__ import annotations
+
+import re
+import time
+from typing import Any
+
+from .common import find_nvidia_bin, gpu_lock, run_cmd
+
+DEFAULT_TOOLS = ["memcheck", "initcheck", "racecheck", "synccheck"]
+_ERR_SUMMARY_RE = re.compile(r"ERROR SUMMARY:\s*(\d+)\s+error", re.I)
+_RACE_SUMMARY_RE = re.compile(r"RACECHECK SUMMARY:.*?\((\d+)\s+errors?,\s*(\d+)\s+warnings?\)", re.I)
+
+
+def run_sanitize(
+    cmd_argv: list[str],
+    *,
+    tools: list[str] | None = None,
+    kernel_name: str | None = None,
+    print_limit: int = 20,
+    launch_timeout: int = 60,
+    timeout_secs: int = 180,
+    use_gpu_lock: bool = True,
+    gpu_idx: int = 0,
+) -> dict[str, Any]:
+    """Run all selected `compute-sanitizer` tools fail-closed with `--error-exitcode=1` and SMEM initcheck."""
+    if not cmd_argv:
+        raise RuntimeError("Provide target command after `--` for `sanitize`.")
+    san_bin = find_nvidia_bin("compute-sanitizer")
+    selected = tools or list(DEFAULT_TOOLS)
+    results: dict[str, Any] = {}
+    total_errors = 0
+    all_passed = True
+
+    with gpu_lock(gpu=gpu_idx, enabled=use_gpu_lock):
+        for tool in selected:
+            if tool not in ("memcheck", "initcheck", "racecheck", "synccheck"):
+                raise RuntimeError(f"Unsupported sanitizer tool `{tool}`")
+            argv = [
+                san_bin,
+                "--tool", tool,
+                "--error-exitcode=1",
+                f"--print-limit={print_limit}",
+                f"--launch-timeout={launch_timeout}",
+            ]
+            if tool == "initcheck":
+                # Default is global only; pass `all` to also catch uninitialized __shared__ memory reads!
+                argv.extend(["--initcheck-address-space", "all"])
+            elif tool == "racecheck":
+                argv.extend(["--racecheck-report", "hazard"])
+            if kernel_name:
+                argv.extend(["--kernel-name", kernel_name])
+            argv.extend(cmd_argv)
+
+            t0 = time.monotonic()
+            res = run_cmd(argv, timeout=timeout_secs)
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            out = (res.stdout or "") + "\n" + (res.stderr or "")
+            m_sum = _ERR_SUMMARY_RE.search(out)
+            err_cnt = int(m_sum.group(1)) if m_sum else (0 if res.returncode == 0 else 1)
+            warn_cnt = 0
+            if tool == "racecheck":
+                # `racecheck --racecheck-report hazard` reports intra-warp / cp.async RAW hazards
+                # as warnings with `0 errors` and exit code 0 unless warnings are fail-closed!
+                m_rc = _RACE_SUMMARY_RE.search(out)
+                if m_rc:
+                    err_cnt = max(err_cnt, int(m_rc.group(1)))
+                    warn_cnt = int(m_rc.group(2))
+            samples = [
+                ln.strip()
+                for ln in out.splitlines()
+                if ln.strip().startswith("=========") and not ln.strip().startswith("========= COMPUTE-SANITIZER")
+                and "ERROR SUMMARY: 0" not in ln
+                and "(0 errors, 0 warnings)" not in ln
+            ][:6]
+            ok = (res.returncode == 0 and err_cnt == 0 and warn_cnt == 0)
+            if not ok:
+                all_passed = False
+            total_errors += err_cnt + warn_cnt
+            results[tool] = {
+                "passed": ok,
+                "errors": err_cnt,
+                "warnings": warn_cnt,
+                "exit_code": res.returncode,
+                "elapsed_ms": elapsed_ms,
+                "sample_errors": samples if not ok else [],
+            }
+
+    return {
+        "kind": "sanitize",
+        "command": cmd_argv,
+        "gpu_lock": use_gpu_lock,
+        "passed": all_passed,
+        "total_errors": total_errors,
+        "tools": results,
+    }
