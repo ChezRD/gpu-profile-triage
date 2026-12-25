@@ -324,16 +324,22 @@ def build_proof_packet(
     else:
         _add_gate("diff_no_regression", False, True, None, "missing --diff report", "diff_no_regression: no regression diff report attached")
 
-    # 8. 100% manifest coverage gate
+    # 8. 100% manifest coverage gate (rejects silently omitted `--ncu` when `--ncu` is missing or flagged)
     if cv is not None:
-        cv_ok = bool(cv.get("passed"))
+        cv_sum = cv.get("summary") or {}
+        cv_ncu_omitted = bool(cv_sum.get("ncu_omitted"))
+        cv_ok = bool(cv.get("passed")) and not cv_ncu_omitted
         _add_gate(
             "triage_coverage_100pct",
             cv_ok,
             True,
             coverage_path,
-            f"passed={cv_ok} errors={len(cv.get('errors') or [])}",
-            "triage_coverage_100pct: check-coverage did not pass 100%",
+            f"passed={cv_ok} errors={len(cv.get('errors') or [])} ncu_omitted={cv_ncu_omitted}",
+            (
+                "triage_coverage_100pct: coverage manifest omitted `--ncu` (`ncu_omitted=true`) — cannot certify without NCU"
+                if cv_ncu_omitted
+                else "triage_coverage_100pct: check-coverage did not pass 100%"
+            ),
         )
     else:
         _add_gate("triage_coverage_100pct", False, True, None, "missing --coverage report", "triage_coverage_100pct: no check-coverage report attached")

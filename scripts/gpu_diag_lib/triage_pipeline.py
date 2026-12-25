@@ -7,6 +7,46 @@ from typing import Any, Callable
 from .common import atomic_write_json
 
 
+def _compute_ncu_only_headroom(nc: dict[str, Any]) -> dict[str, Any]:
+    """Compute per-kernel roofline headroom on NCU-only triage so headroom is never null."""
+    per_k: list[dict[str, Any]] = []
+    tot_w = 0.0
+    w_att = 0.0
+    local_opt: list[str] = []
+    for k in (nc.get("kernels") or []):
+        h = k.get("headline") or {}
+        dur_us = float(h.get("duration_us") or 0.0)
+        pcts = [float(h[key]) for key in ("dram_pct", "tensor_pct", "sm_pct") if h.get(key) is not None]
+        att = min(100.0, max(pcts)) if pcts else None
+        per_k.append({
+            "kernel": k.get("short_name", ""),
+            "duration_us": round(dur_us, 2),
+            "dram_pct": h.get("dram_pct"),
+            "tensor_pct": h.get("tensor_pct"),
+            "sm_pct": h.get("sm_pct"),
+            "attainable_pct": round(att, 1) if att is not None else None,
+        })
+        if att is not None and dur_us >= 30.0:
+            tot_w += dur_us
+            w_att += dur_us * att
+            if dur_us >= 50.0 and att < 50.0:
+                local_opt.append(f"{k.get('short_name', '?')}({att:.1f}%)")
+    agg_att = round(w_att / tot_w, 1) if tot_w > 0.0 else None
+    verdict = "CONTINUE" if (local_opt or (agg_att is not None and agg_att < 60.0)) else "PIVOT"
+    return {
+        "kind": "headroom",
+        "mode": "ncu_only",
+        "verdict": verdict,
+        "attainable_pct": agg_att,
+        "ncu_coverage_pct": 100.0 if per_k else 0.0,
+        "ncu_coverage_sufficient": bool(per_k),
+        "false_saturation_alert": bool(local_opt),
+        "local_optimum_kernels": local_opt[:8],
+        "per_kernel_roofline": per_k[:16],
+        "note": "NCU-only per-kernel roofline (duration sums across mutually exclusive microbenches are non-additive).",
+    }
+
+
 def run_triage(
     out_dir: Path,
     *,
@@ -44,6 +84,24 @@ def run_triage(
     adv_path = out_dir / "diag_advice.json"
     resp_path = out_dir / "diag_response.json"
 
+    # NCU coverage continuity: preserve prior open HIGH NCU count if overwriting a bundle for the same binary without `--ncu`.
+    prior_high_ncu = 0
+    if nc is None and mf_path.is_file():
+        try:
+            import json as _json  # noqa: PLC0415
+            prev_mf = _json.loads(mf_path.read_text(encoding="utf-8"))
+            prev_bin = (prev_mf.get("sources") or {}).get("audit_binary")
+            cur_bin = au.get("binary") if au else None
+            if not prev_bin or not cur_bin or prev_bin == cur_bin:
+                prior_high_ncu = sum(
+                    1
+                    for pf in (prev_mf.get("findings") or [])
+                    if str(pf.get("category") or "").upper().startswith("NCU_")
+                    and str(pf.get("severity") or "").upper() == "HIGH"
+                )
+        except Exception:
+            prior_high_ncu = 0
+
     manifest = build_manifest_fn(
         ns, nc, au,
         min_kernel_pct=min_kernel_pct,
@@ -51,6 +109,8 @@ def run_triage(
         group_similar=True,
         source_report_paths={"nsys": nsys_path, "ncu": ncu_path, "audit": audit_path},
     )
+    if prior_high_ncu > 0:
+        manifest["prior_open_high_ncu_count"] = prior_high_ncu
     atomic_write_json(mf_path, manifest)
 
     headroom: dict[str, Any] | None = None
@@ -63,6 +123,9 @@ def run_triage(
             bw_gb_s=bw_gb_s,
             rounds=rounds,
         )
+        atomic_write_json(hr_path, headroom)
+    elif nc is not None:
+        headroom = _compute_ncu_only_headroom(nc)
         atomic_write_json(hr_path, headroom)
 
     advice = advise_report_fn(
