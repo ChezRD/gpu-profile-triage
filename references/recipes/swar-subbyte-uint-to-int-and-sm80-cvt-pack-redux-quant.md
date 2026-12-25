@@ -39,5 +39,6 @@ Dynamic activation quantization, sub-byte weight unpacking, and epilogue `int8` 
 2. Gate `cvt.pack.sat.s8.s32.b32` and `__reduce_max_sync` behind `#if __CUDA_ARCH__ >= 800` with `PRMT` / `__shfl_xor_sync` fallbacks for `sm_61..sm_75`, and verify with `gpu_diag.py sass-verify --expect redux_warp_max f2ip_pack_s8`.
 
 ## Pitfalls & Falsifiers
+- **PTX `cvt.pack.sat.s8.s32.b32 d, a, b, c` operand order (`d = {c[15:0], clamp(a), clamp(b)}`):** Byte 0 comes from `b`, byte 1 from `a`, and bytes `[3:2]` from `c[15:0]`. Always pack high pair `(p3, p2, 0)` first, then low pair `(p1, p0, q)`—passing `(p0, p1)` / `(p2, p3)` silently scrambles byte lanes (verified `cos = -0.019` on live attention parity!).
 - **Negative floats in `__reduce_max_sync`:** IEEE-754 negative numbers have sign bit `1` and reverse magnitude ordering as `uint32_t` — ALWAYS apply `fabsf(x)` (or sign-bit flip) before passing float bits to `__reduce_max_sync`!
 - **`NaN` inputs:** `NaN` bit patterns (`0x7FC00000`) dominate unsigned `max`; sanitize non-finite inputs if the upstream activation can produce `NaN`.
