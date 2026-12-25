@@ -129,18 +129,19 @@ class GpuDiagAllScenariosTests(unittest.TestCase):
     # 2. recipes index integrity, filtering, --read, fail-closed missing ID
     def test_02_recipes_index_integrity_and_cli(self) -> None:
         files = sorted(p.stem for p in RECIPES_DIR.glob("*.md"))
-        self.assertEqual(len(files), 348)
+        self.assertEqual(len(files), 349)
 
         # Query all recipes as JSON
         res_all = run_diag("recipes", "--backend", "all", "--top", "500", "--json")
         payload = json.loads(res_all.stdout)
-        self.assertEqual(payload["total_corpus"], 348)
-        self.assertEqual(payload["matched"], 348)
+        self.assertEqual(payload["total_corpus"], 349)
+        self.assertEqual(payload["matched"], 349)
         for new_spec_id in (
             "dmtp-cooperative-mtp-anchor-feeding-and-stream-overlap",
             "dspine-adjacent-causal-injection-block-drafting",
             "batched-mtp-step2-tree-and-soft-mtp-kl-distillation",
             "three-way-hybrid-speculative-tree-mtp-diffusion-suffix",
+            "cpu-moe-offload-ccx-numa-thread-sweep-and-dimm-thermal-trap",
         ):
             self.assertIn(new_spec_id, files)
         idx_ids = sorted(r["id"] for r in payload["recipes"])
@@ -2032,8 +2033,8 @@ class GpuDiagAllScenariosTests(unittest.TestCase):
         self.assertIn("KB Lint: PASS", r_ok.stdout)
         ld = json.loads(lint_out.read_text(encoding="utf-8"))
         self.assertTrue(ld["passed"])
-        self.assertEqual(ld["stats"]["indexed_recipes"], 348)
-        self.assertEqual(ld["stats"]["recipe_files"], 348)
+        self.assertEqual(ld["stats"]["indexed_recipes"], 349)
+        self.assertEqual(ld["stats"]["recipe_files"], 349)
         self.assertEqual(ld["stats"]["banned_leak_hits"], 0)
         self.assertEqual(ld["stats"]["broken_cross_links"], 0)
         self.assertEqual(ld["stats"]["doc_count_mismatches"], 0)
@@ -2257,7 +2258,7 @@ class GpuDiagAllScenariosTests(unittest.TestCase):
         from gpu_diag_lib.kb_routing import recommend_for_finding
 
         recipes = mod.load_recipe_index()
-        self.assertEqual(len(recipes), 348)
+        self.assertEqual(len(recipes), 349)
 
         cases = [
             (
@@ -2392,7 +2393,7 @@ class GpuDiagAllScenariosTests(unittest.TestCase):
         from gpu_diag_lib.kb_routing import recommend_for_finding
 
         recipes = mod.load_recipe_index()
-        self.assertEqual(len(recipes), 348)
+        self.assertEqual(len(recipes), 349)
 
         # 1. Routing & BM25 search for all 5 new SFU/Ozaki-II/SASS cards
         routing_cases = [

@@ -9,7 +9,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B%20(stdlib%20only)-3776AB?style=flat-square&logo=python&logoColor=white)](#dependencies)
 [![Target: sm_89 Ada](https://img.shields.io/badge/Target-sm__89%20Ada%20%C2%B7%20IMMA%2FINT-76B900?style=flat-square&logo=nvidia&logoColor=white)](#target-scope--limitations)
-[![KB: 348 Recipes](https://img.shields.io/badge/KB-348%20Recipes-1f2937?style=flat-square)](references/recipes-index.md)
+[![KB: 349 Recipes](https://img.shields.io/badge/KB-349%20Recipes-1f2937?style=flat-square)](references/recipes-index.md)
 
 [Install](#install-for-ai-agents) · [Antigravity Hooks (Wiki)](https://github.com/ChezRD/gpu-profile-triage/wiki/Antigravity-Integration) · [Workflow](#how-it-works) · [Dependencies](#dependencies) · [Limitations](#target-scope--limitations)
 
@@ -19,7 +19,7 @@
 
 AI agents guess when optimizing CUDA kernels. They misread partial profiler tables, ignore spills or bank conflicts, and accept slow workarounds.
 
-`gpu-profile-triage` bundles a standalone skill (`SKILL.md`), a zero-dependency Python CLI (`scripts/gpu_diag.py`), self-building Docker containers (`docker/`), and **348 recipes** (`references/recipes/`) into one fail-closed loop.
+`gpu-profile-triage` bundles a standalone skill (`SKILL.md`), a zero-dependency Python CLI (`scripts/gpu_diag.py`), self-building Docker containers (`docker/`), and **349 recipes** (`references/recipes/`) into one fail-closed loop.
 
 ## What You Get
 
@@ -144,7 +144,7 @@ gpu-profile-triage/
 ├── LICENSE             # MIT License
 ├── assets/             # Header banner & workflow diagram (SVG)
 ├── docker/             # Faial + CUDA 12.4 / 13.4 Dockerfiles & shims
-├── references/         # 348 recipes, index, diagnosis matrix & lever tables
+├── references/         # 349 recipes, index, diagnosis matrix & lever tables
 └── scripts/            # gpu_diag.py, agy_triage_guard.py, gpu_diag_lib/, 82-test suite
 ```
 

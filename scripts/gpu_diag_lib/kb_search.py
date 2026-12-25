@@ -82,6 +82,12 @@ _DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "fmnmx3": ("vimnmx3", "ffma2", "sm_100"),
     "ffma2": ("fadd2", "fmul2", "fp32x2", "sm_100"),
     "esc": ("ozaki", "unsigned", "slice", "exponent"),
+    "numa": ("ccx", "interleave", "threads", "offload"),
+    "ccx": ("numa", "threads", "offload", "barrier"),
+    "dimm": ("thermal", "throttle", "ddr4", "ddr5", "offload"),
+    "skew": ("router", "decaying", "cache", "weak-skew", "moe"),
+    "decaying": ("cache", "lfu", "lru", "skew", "moe"),
+    "interleave": ("numa", "channels", "ddr4", "offload"),
 }
 
 _VALID_VERDICTS = frozenset({"WIN", "CONDITIONAL", "ANTI"})
