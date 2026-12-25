@@ -3424,7 +3424,8 @@ __global__ void k_plain_zero_bc(int* out) {
         self.assertIn("k_plain_zero_bc", d_tmpl["kernels_analyzed"])
         self.assertFalse(any("k_uninst_header_helper" in k for k in d_tmpl["kernels_analyzed"]))
 
-        # (C) Faial symbolic non-zero BC: must NOT silently pass --strict-cost or display misleading max=0 alone.
+        # (C) Faial symbolic non-zero BC: default mode MUST exit 2 (`EXIT 2 [FAIAL_COST_WARNINGS]`),
+        #     `--allow-cost-warnings` exits 0, and `--strict-cost` fails closed (exit 1, NONZERO_COST).
         sym_bc_cu = self.td / "sym_bc.cu"
         sym_bc_cu.write_text(
             """\
@@ -3449,17 +3450,22 @@ __global__ void k_sym_bc(int* out, int n) {
         )
         out_sym_soft = self.td / "faial_sym_soft.json"
         r_soft = run_diag("faial", str(sym_bc_cu), "--mode", "bc", "-b", "32", "--out", str(out_sym_soft), check=False)
-        self.assertEqual(r_soft.returncode, 0, r_soft.stdout + "\n" + r_soft.stderr)
+        self.assertEqual(r_soft.returncode, 2, r_soft.stdout + "\n" + r_soft.stderr)
+        self.assertIn("EXIT 2 [FAIAL_COST_WARNINGS]", r_soft.stdout)
         d_soft = json.loads(out_sym_soft.read_text(encoding="utf-8"))
         self.assertGreaterEqual(d_soft["cost"]["bc"].get("symbolic_nonzero_count", 0), 1, d_soft["cost"]["bc"])
+        self.assertGreaterEqual(d_soft.get("cost_warning_count", 0), 1, d_soft)
         self.assertIn("symbolic(", r_soft.stdout)
+
+        r_allow = run_diag("faial", str(sym_bc_cu), "--mode", "bc", "-b", "32", "--allow-cost-warnings", check=False)
+        self.assertEqual(r_allow.returncode, 0, r_allow.stdout + "\n" + r_allow.stderr)
 
         out_sym_strict = self.td / "faial_sym_strict.json"
         r_strict = run_diag(
             "faial", str(sym_bc_cu), "--mode", "bc", "-b", "32", "--strict-cost",
             "--out", str(out_sym_strict), check=False,
         )
-        self.assertNotEqual(r_strict.returncode, 0, f"--strict-cost silently passed symbolic BC!\n{r_strict.stdout}")
+        self.assertEqual(r_strict.returncode, 1, f"--strict-cost must exit 1 on symbolic BC!\n{r_strict.stdout}")
         d_strict = json.loads(out_sym_strict.read_text(encoding="utf-8"))
         self.assertFalse(d_strict["passed"])
         self.assertEqual(d_strict["cost"]["bc"]["verdict"], "NONZERO_COST")
@@ -4535,11 +4541,11 @@ static inline void host_prof_wrap() {
         self.assertNotIn("Traceback", r_fail.stderr)
         self.assertNotIn("NameError", r_fail.stderr)
         self.assertIn("[NOTE]", r_fail.stdout)
-        self.assertIn("-p M_stride=<val>", r_fail.stdout)
+        self.assertIn("-p M_stride=128", r_fail.stdout)
         d_fail = json.loads(out_fail.read_text(encoding="utf-8"))
         self.assertFalse(d_fail["passed"])
         self.assertTrue(any("FAIAL_COST_UA_WARNING" in f for f in d_fail["failures"]), d_fail["failures"])
-        self.assertTrue(any("-p M_stride=<val>" in n for n in d_fail["notes"]), f"Missing -p hint in notes: {d_fail['notes']}")
+        self.assertTrue(any("-p M_stride=128" in n for n in d_fail["notes"]), f"Missing -p hint in notes: {d_fail['notes']}")
 
         out_ok = self.td / "fa_ua_ok.json"
         r_ok = run_diag("faial", str(cu), "--mode", "ua", "-b", "256", "-p", "M_stride=16", "--out", str(out_ok))
@@ -6692,6 +6698,121 @@ static inline void host_prof_wrap() {
         self.assertEqual(valid["bar_sync_count"], 2)
         self.assertEqual(valid["bar_arv_count"], 1)
         self.assertEqual(valid["distinct_bar_ids"], [0, 1, 2])
+
+    def test_85_faial_exact_bc_ua_vector_smem_cidd_and_exit2(self) -> None:
+        """Faial catches exact BC>0 and UA>=2x over-fetch via EXIT 2 (and exit 1 under --strict-cost),
+        models pure 16B/8B uint4/uint2 SMEM at hardware quarter/half-warp width (0 false BC), avoids P13
+        data-dependent LUT/--popc double-fail, and emits loop-carried mutable-state CIDD hint."""
+        from gpu_diag_lib.docker_tool import docker_daemon_ready  # noqa: PLC0415
+        if not docker_daemon_ready()[0]:
+            self.skipTest("Docker daemon unavailable")
+
+        # 1. Pure uint4 (16B) linear SMEM -> hardware quarter-warp (--warp-size 8) => BC=0, exit 0 even with --strict-cost!
+        #    Real uint4 column conflict -> STILL caught at quarter-warp width (cost=14, exit 2 / --strict-cost exit 1)!
+        cu_u4 = self.td / "k_u4_smem.cu"
+        cu_u4.write_text(
+            "#include <cuda_runtime.h>\n"
+            "__global__ void k_u4_clean(const uint4* in, uint4* out) {\n"
+            "    __shared__ uint4 sm[128];\n"
+            "    int tid = threadIdx.x;\n"
+            "    sm[tid] = in[tid];\n"
+            "    __syncthreads();\n"
+            "    out[tid] = sm[tid];\n"
+            "}\n"
+            "__global__ void k_u4_conflict(const uint4* in, uint4* out) {\n"
+            "    __shared__ uint4 sm[32][8];\n"
+            "    int tid = threadIdx.x;\n"
+            "    sm[tid & 31][0] = in[tid];\n"
+            "    __syncthreads();\n"
+            "    out[tid] = sm[tid & 31][0];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        out_u4_ok = self.td / "u4_ok.json"
+        r_u4_ok = run_diag(
+            "faial", str(cu_u4), "--mode", "all", "-b", "128", "--kernel", "k_u4_clean", "--strict-cost",
+            "--out", str(out_u4_ok), check=False,
+        )
+        self.assertEqual(r_u4_ok.returncode, 0, r_u4_ok.stdout + r_u4_ok.stderr)
+        d_u4_ok = json.loads(out_u4_ok.read_text(encoding="utf-8"))
+        self.assertEqual(d_u4_ok["cost"]["bc"]["max_numeric_cost"], 0, d_u4_ok["cost"]["bc"])
+        self.assertEqual(d_u4_ok["cost"]["bc"]["kernels"][0].get("hardware_warp_size"), 8)
+
+        r_u4_bad = run_diag(
+            "faial", str(cu_u4), "--mode", "bc", "-b", "128", "--kernel", "k_u4_conflict", check=False,
+        )
+        self.assertEqual(r_u4_bad.returncode, 2, r_u4_bad.stdout + r_u4_bad.stderr)
+        self.assertIn("FAIAL_COST_BC_NONZERO", r_u4_bad.stdout)
+
+        # 2. 32x uncoalesced global access -> EXIT 2 [FAIAL_COST_WARNINGS] by default, EXIT 1 with --strict-cost,
+        #    while coalesced uint4/int/uint16 stay EXIT 0.
+        cu_ua = self.td / "k_ua_gate.cu"
+        cu_ua.write_text(
+            "#include <cuda_runtime.h>\n"
+            "__global__ void k_coal(const int* in, int* out) { int t = threadIdx.x; out[t] = in[t]; }\n"
+            "__global__ void k_strided32(const int* in, int* out) { int t = threadIdx.x; out[t * 32] = in[t * 32]; }\n",
+            encoding="utf-8",
+        )
+        r_coal = run_diag("faial", str(cu_ua), "--mode", "ua", "-b", "32", "--kernel", "k_coal", "--strict-cost", check=False)
+        self.assertEqual(r_coal.returncode, 0, r_coal.stdout + r_coal.stderr)
+
+        out_ua = self.td / "ua_bad.json"
+        r_ua2 = run_diag("faial", str(cu_ua), "--mode", "ua", "-b", "32", "--kernel", "k_strided32", "--out", str(out_ua), check=False)
+        self.assertEqual(r_ua2.returncode, 2, r_ua2.stdout + r_ua2.stderr)
+        self.assertIn("FAIAL_COST_UA_UNCOALESCED", r_ua2.stdout)
+        self.assertIn("EXIT 2 [FAIAL_COST_WARNINGS]", r_ua2.stdout)
+        d_ua = json.loads(out_ua.read_text(encoding="utf-8"))
+        self.assertEqual(d_ua["cost"]["ua"]["verdict"], "WARN_UNCOALESCED")
+        self.assertGreaterEqual(d_ua["cost"]["ua"]["uncoalesced_kernels"][0]["overfetch_ratio"], 7.5)
+
+        r_ua_strict = run_diag("faial", str(cu_ua), "--mode", "ua", "-b", "32", "--kernel", "k_strided32", "--strict-cost", check=False)
+        self.assertEqual(r_ua_strict.returncode, 1, r_ua_strict.stdout + r_ua_strict.stderr)
+
+        # 3. Data-dependent LUT read (`unknown read: in`, approximate_index=1, placeholder 31) MUST NOT false-fail
+        #    even under --strict-cost (downgraded to [NOTE] -> verify via ncu sass-conflicts).
+        cu_lut = self.td / "k_lut_approx.cu"
+        cu_lut.write_text(
+            "#include <cuda_runtime.h>\n"
+            "__global__ void k_lut(const int* in, int* out) {\n"
+            "    __shared__ int lut[256];\n"
+            "    int tid = threadIdx.x;\n"
+            "    lut[tid] = in[tid];\n"
+            "    lut[tid + 128] = in[tid + 128];\n"
+            "    __syncthreads();\n"
+            "    int w = in[tid] & 255;\n"
+            "    out[tid] = lut[w ^ (tid & 15)];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_lut = run_diag("faial", str(cu_lut), "--mode", "all", "-b", "128", "--strict-cost", check=False)
+        self.assertEqual(r_lut.returncode, 0, r_lut.stdout + r_lut.stderr)
+
+        # 4. Loop-carried mutable ping-pong `cur = nxt` triggers loop-carried CIDD hint (not __ballot_sync hint).
+        cu_mut = self.td / "k_mut_cur.cu"
+        cu_mut.write_text(
+            "#include <cuda_runtime.h>\n"
+            "__global__ void k_mut(const int* in, int* out, int K) {\n"
+            "    __shared__ int sm[2][128];\n"
+            "    int tid = threadIdx.x;\n"
+            "    int cur = 0;\n"
+            "    sm[0][tid] = in[tid];\n"
+            "    __syncthreads();\n"
+            "    int acc = 0;\n"
+            "    for (int kt = 0; kt < K; ++kt) {\n"
+            "        int nxt = cur ^ 1;\n"
+            "        if (kt + 1 < K) sm[nxt][tid] = in[(kt + 1) * 128 + tid];\n"
+            "        acc += sm[cur][(tid + 1) & 127];\n"
+            "        __syncthreads();\n"
+            "        cur = nxt;\n"
+            "    }\n"
+            "    out[tid] = acc;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_mut = run_diag("faial", str(cu_mut), "--mode", "drf", "-b", "128", check=False)
+        self.assertEqual(r_mut.returncode, 1, r_mut.stdout + r_mut.stderr)
+        self.assertIn("loop-carried mutable state", r_mut.stdout)
+        self.assertIn("step & 1", r_mut.stdout)
 
 
 if __name__ == "__main__":

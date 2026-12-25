@@ -5160,7 +5160,13 @@ def _print_ptxas_matrix(data: dict[str, Any], full: bool = False, kernel_regex: 
 
 
 def _print_faial(data: dict[str, Any], full: bool = False) -> None:
-    status = "PASS" if data.get("passed") else f"FAIL ({len(data.get('failures') or [])} failure(s))"
+    cw_list = data.get("cost_warnings") or []
+    if not data.get("passed"):
+        status = f"FAIL ({len(data.get('failures') or [])} failure(s))"
+    elif cw_list:
+        status = f"WARN ({len(cw_list)} cost warning(s))"
+    else:
+        status = "PASS"
     meta = data.get("ast_meta") or {}
     dk = data.get("docker") or {}
     fold_s = f" | folded={meta.get('folded_constants', 0)}" if data.get("fold_constexpr") else ""
@@ -5176,10 +5182,17 @@ def _print_faial(data: dict[str, Any], full: bool = False) -> None:
         print(f"  COST[{m}]: {cr['verdict']} ({cost_disp}, {cr['elapsed_ms']}ms, kernels={len(cr.get('kernels') or [])})")
         if full:
             for kc in cr.get("kernels") or []:
-                print(f"    {kc.get('kernel')}: {kc.get('total_cost') or kc.get('error')}")
-    if full or not data.get("passed"):
+                extra = ""
+                if kc.get("hardware_warp_size"):
+                    extra += f" [hw_ws={kc['hardware_warp_size']}, raw_ws32={kc.get('raw_ws32_cost')}]"
+                if kc.get("overfetch_ratio") is not None:
+                    extra += f" [{kc['sectors_per_access']}/{kc['ideal_sectors_per_access']}={kc['overfetch_ratio']}x]"
+                print(f"    {kc.get('kernel')}: {kc.get('total_cost') or kc.get('error')}{extra}")
+    if full or not data.get("passed") or cw_list:
         for n in (data.get("notes") or [])[:5]:
             print(f"  [NOTE] {n}")
+    for cw in cw_list[:10]:
+        print(f"  [WARN] {cw}")
     for fl in (data.get("failures") or [])[:10]:
         print(f"  [FAIL] {fl}")
 
@@ -5650,7 +5663,9 @@ def main() -> int:
     p_fa.add_argument("--z3-timeout-ms", type=int, default=15000)
     p_fa.add_argument("--logic", type=str, default=None)
     p_fa.add_argument("--array", type=str, default=None)
-    p_fa.add_argument("--strict-cost", action="store_true", help="Fail closed (exit 1) when numeric bc/ua cost > 0.")
+    p_fa.add_argument("--strict-cost", action="store_true", help="Fail closed (exit 1) when proven exact bc > 0 or ua over-fetch >= --ua-overfetch-ratio.")
+    p_fa.add_argument("--allow-cost-warnings", action="store_true", help="Return exit 0 (instead of exit 2) on FAIAL_BC_NONZERO / FAIAL_UA_UNCOALESCED warnings after NCU proof.")
+    p_fa.add_argument("--ua-overfetch-ratio", type=float, default=2.0, help="Global sectors/access over-fetch multiplier vs coalesced element-width ideal that triggers FAIAL_UA_UNCOALESCED (default: 2.0).")
     p_fa.add_argument("--image", type=str, default=None, help="Optional Docker image override (default: gpu-triage-faial:2024.08).")
     p_fa.add_argument("--no-auto-build", action="store_true", help="Fail closed instead of auto-building a missing managed Docker image.")
     p_fa.add_argument("--docker-reuse", choices=["pool", "session", "none"], default=None, help="Container reuse mode (default: pool).")
@@ -5997,6 +6012,7 @@ def main() -> int:
             logic=args.logic,
             array_name=args.array,
             strict_cost=args.strict_cost,
+            ua_overfetch_ratio=args.ua_overfetch_ratio,
             auto_build=(False if args.no_auto_build else None),
             reuse_mode=args.docker_reuse,
         )
@@ -6006,7 +6022,16 @@ def main() -> int:
         if args.out:
             _write_json_with_hint(args.out, data)
         _print_faial(data, full=args.full)
-        return 0 if data["passed"] else 1
+        if not data["passed"]:
+            return 1
+        n_cw = int(data.get("cost_warning_count") or 0)
+        if n_cw > 0 and not args.allow_cost_warnings:
+            print(
+                f"EXIT 2 [FAIAL_COST_WARNINGS]: {n_cw} proven cost warning(s) (exact SMEM bank conflicts or >= {args.ua_overfetch_ratio:.1f}x global over-fetch) — "
+                "do NOT ignore! Fix SMEM XOR swizzle/padding or global coalescing (pass `--allow-cost-warnings` ONLY after proving 0 excessive wavefronts / BW-bound via NCU `sass-conflicts`)."
+            )
+            return 2
+        return 0
 
     if args.cmd == "ptxas-matrix":
         archs = [a.strip() for a in args.archs.split(",") if a.strip()]

@@ -54,7 +54,7 @@ FAIAL_SANITIZER_EXEMPT_RE = re.compile(
     re.I,
 )
 FAIAL_WARN_RE = re.compile(
-    r"(?:^|\n)\s*(?:\[FAIL\]\s*FAIAL_[A-Z_]+[^\n]*|WARNING:[^\n]+)"
+    r"(?:^|\n)\s*(?:\[FAIL\]\s*FAIAL_[A-Z_]+[^\n]*|\[WARN\]\s*FAIAL_COST_[A-Z_]+[^\n]*|EXIT\s+2\s+\[FAIAL_COST_WARNINGS\][^\n]*|WARNING:[^\n]+)"
 )
 AUDIT_WARN_RE = re.compile(r"EXIT\s+2\s+\[AUDIT_WARNINGS\][^\n]*")
 PURE_INT_BAN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -407,6 +407,8 @@ def _handle_post_tool_use(payload: dict[str, Any], art_dir: Path, ledger: dict[s
                     ledger["audit_warnings"] = []
             elif subcmd == "faial":
                 warns = [m.group(0).strip() for m in FAIAL_WARN_RE.finditer(out_text)]
+                if "--allow-cost-warnings" in cmd and not failed:
+                    warns = [w for w in warns if not re.search(r"FAIAL_COST_(?:BC_NONZERO|UA_UNCOALESCED)|FAIAL_COST_WARNINGS", w)]
                 faial_bad = failed or bool(FAIAL_FAIL_RE.search(out_text)) or bool(warns)
                 if faial_bad:
                     ledger["faial_parse_failed"] = True

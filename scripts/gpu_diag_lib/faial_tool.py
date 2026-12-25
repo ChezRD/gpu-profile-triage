@@ -61,6 +61,47 @@ _FAIAL_COST_UNKNOWN_READ_RE = re.compile(
     r"could not simulate cost\b.*?unknown read:\s*([A-Za-z_][A-Za-z0-9_]*)",
     re.I,
 )
+_FAIAL_COST_UNKNOWN_CALL_RE = re.compile(
+    r"could not simulate cost\b.*?unknown function call:\s*([A-Za-z_][A-Za-z0-9_]*)",
+    re.I,
+)
+
+_TYPE_ELEM_BYTES_MAP: dict[str, int] = {
+    # 16-byte vector types (4 banks/thread; quarter-warp 8-thread wavefronts on SMEM LDS.128)
+    "uint4": 16, "int4": 16, "float4": 16, "double2": 16, "longlong2": 16, "ulonglong2": 16,
+    "__int128": 16, "unsigned __int128": 16, "__int128_t": 16, "__uint128_t": 16,
+    # 8-byte vector / 64-bit scalar types (2 banks/thread; half-warp 16-thread wavefronts on SMEM LDS.64)
+    "uint2": 8, "int2": 8, "float2": 8, "double": 8, "long long": 8, "unsigned long long": 8,
+    "int64_t": 8, "uint64_t": 8, "size_t": 8, "ptrdiff_t": 8, "long": 8, "unsigned long": 8,
+    "short4": 8, "ushort4": 8,
+    # 4-byte scalar / packed types
+    "int": 4, "unsigned int": 4, "signed int": 4, "int32_t": 4, "uint32_t": 4, "float": 4,
+    "half2": 4, "__half2": 4, "__nv_bfloat162": 4, "__bfloat162": 4, "nv_bfloat162": 4,
+    "char4": 4, "uchar4": 4, "short2": 4, "ushort2": 4,
+    "__nv_fp8x4_e4m3": 4, "__nv_fp8x4_e5m2": 4, "__nv_fp8x4_storage_t": 4,
+    # 2-byte scalar / packed types
+    "short": 2, "unsigned short": 2, "signed short": 2, "int16_t": 2, "uint16_t": 2,
+    "half": 2, "__half": 2, "__nv_bfloat16": 2, "__bfloat16": 2, "nv_bfloat16": 2,
+    "char2": 2, "uchar2": 2, "__nv_fp8x2_e4m3": 2, "__nv_fp8x2_e5m2": 2, "__nv_fp8x2_storage_t": 2,
+    # 1-byte scalar types
+    "char": 1, "signed char": 1, "unsigned char": 1, "int8_t": 1, "uint8_t": 1, "bool": 1,
+    "__nv_fp8_e4m3": 1, "__nv_fp8_e5m2": 1, "__nv_fp8_storage_t": 1,
+}
+
+
+def _type_elem_bytes(t_obj: Any) -> int | None:
+    """Return element byte width for a Clang AST type object/qualType, stripping qualifiers, pointers, and array extents."""
+    raw = str(t_obj.get("qualType") or t_obj.get("name") or "") if isinstance(t_obj, dict) else str(t_obj or "")
+    if not raw:
+        return None
+    s = re.sub(r"\[[^\]]*\]", " ", raw)
+    s = re.sub(r"\b(?:const|volatile|__restrict__|__restrict|restrict|struct|class|typename)\b", " ", s)
+    s = s.replace("*", " ").replace("&", " ")
+    s = re.sub(r"\s+", " ", s).strip()
+    if s in _TYPE_ELEM_BYTES_MAP:
+        return _TYPE_ELEM_BYTES_MAP[s]
+    tail = s.split("::")[-1].strip()
+    return _TYPE_ELEM_BYTES_MAP.get(tail)
 
 
 def _summarize_faial_error(combined: str, fatals: list[str], unknowns: list[str]) -> str:
@@ -499,20 +540,113 @@ def fold_cu_to_json_ast(
         ast = _prune(ast)
 
     kernel_params: set[str] = set()
+    kernel_mem_widths: dict[str, dict[str, Any]] = {}
+    kernel_mutable_loop_vars: dict[str, list[str]] = {}
 
-    def _collect_kernel_params(node: Any) -> None:
+    def _collect_kernel_meta(node: Any) -> None:
         if not isinstance(node, dict):
             return
         if _is_global_fn(node):
+            kn = str(node.get("name") or "").strip()
+            smem_bytes: set[int] = set()
+            smem_decl_count = 0
+            has_narrow_ptr_cast = False
+            global_bytes: set[int] = set()
+            mut_loop_vars: set[str] = set()
+
             for ch in (node.get("inner") or []):
                 if isinstance(ch, dict) and ch.get("kind") == "ParmVarDecl":
                     pnm = str(ch.get("name") or "").strip()
                     if pnm:
                         kernel_params.add(pnm)
-        for ch in (node.get("inner") or []):
-            _collect_kernel_params(ch)
+                    qt = str((ch.get("type") or {}).get("qualType") or "") if isinstance(ch.get("type"), dict) else ""
+                    if "*" in qt:
+                        eb = _type_elem_bytes(qt)
+                        if eb is not None:
+                            global_bytes.add(eb)
 
-    _collect_kernel_params(ast)
+            def _walk_body(nd: Any, loop_depth: int, outer_var_ids: set[str], local_in_loop_ids: set[str]) -> None:
+                nonlocal smem_decl_count, has_narrow_ptr_cast
+                if not isinstance(nd, dict):
+                    return
+                k = nd.get("kind")
+                if k == "VarDecl":
+                    vid = str(nd.get("id") or "")
+                    in_ch = nd.get("inner") or []
+                    is_shared = any(isinstance(c, dict) and c.get("kind") == "CUDASharedAttr" for c in in_ch)
+                    if is_shared:
+                        smem_decl_count += 1
+                        eb = _type_elem_bytes(nd.get("type"))
+                        if eb is not None:
+                            smem_bytes.add(eb)
+                    if vid:
+                        if loop_depth == 0:
+                            outer_var_ids.add(vid)
+                        else:
+                            local_in_loop_ids.add(vid)
+                elif k in ("CStyleCastExpr", "CXXReinterpretCastExpr"):
+                    qt = str((nd.get("type") or {}).get("qualType") or "") if isinstance(nd.get("type"), dict) else ""
+                    if "*" in qt:
+                        eb = _type_elem_bytes(qt)
+                        if eb is not None:
+                            global_bytes.add(eb)
+                            if eb <= 4:
+                                has_narrow_ptr_cast = True
+                elif k in ("BinaryOperator", "CompoundAssignOperator") and loop_depth > 0:
+                    op = str(nd.get("opcode") or "")
+                    if op in ("=", "^=", "+=", "-=", "&=", "|="):
+                        lhs = (nd.get("inner") or [None])[0]
+                        if isinstance(lhs, dict) and lhs.get("kind") == "DeclRefExpr":
+                            rd = lhs.get("referencedDecl") or {}
+                            rid = str(rd.get("id") or "")
+                            rnm = str(rd.get("name") or "")
+                            if rid and rid in outer_var_ids and rid not in local_in_loop_ids and rnm:
+                                mut_loop_vars.add(rnm)
+
+                if k in ("ForStmt", "WhileStmt", "DoStmt"):
+                    # Snapshot outer vars visible before entering this loop; loop-init VarDecls belong to the loop.
+                    sub_local = set(local_in_loop_ids)
+                    in_ch = nd.get("inner") or []
+                    if k == "ForStmt" and in_ch:
+                        # ForStmt children: [init, condVar, cond, inc, body]. Mark init VarDecls as loop-local
+                        # so `for (int k = 0; ...; ++k)` is NOT flagged as outer mutable state.
+                        def _mark_init_decls(x: Any) -> None:
+                            if not isinstance(x, dict):
+                                return
+                            if x.get("kind") == "VarDecl" and x.get("id"):
+                                sub_local.add(str(x["id"]))
+                            for c2 in (x.get("inner") or []):
+                                _mark_init_decls(c2)
+                        _mark_init_decls(in_ch[0])
+                    for c in in_ch:
+                        _walk_body(c, loop_depth + 1, outer_var_ids, sub_local)
+                    return
+
+                for c in (nd.get("inner") or []):
+                    _walk_body(c, loop_depth, outer_var_ids, local_in_loop_ids)
+
+            _walk_body(node, 0, set(), set())
+            if kn:
+                prev = kernel_mem_widths.get(kn)
+                if prev:
+                    smem_bytes.update(prev["smem_bytes"])
+                    smem_decl_count = max(smem_decl_count, prev["smem_decl_count"])
+                    has_narrow_ptr_cast = has_narrow_ptr_cast or prev["has_narrow_ptr_cast"]
+                    global_bytes.update(prev["global_bytes"])
+                kernel_mem_widths[kn] = {
+                    "smem_bytes": sorted(smem_bytes),
+                    "smem_decl_count": smem_decl_count,
+                    "has_narrow_ptr_cast": has_narrow_ptr_cast,
+                    "global_bytes": sorted(global_bytes),
+                    "global_max_bytes": max(global_bytes) if global_bytes else 4,
+                }
+                if mut_loop_vars:
+                    prev_m = set(kernel_mutable_loop_vars.get(kn) or [])
+                    kernel_mutable_loop_vars[kn] = sorted(prev_m | mut_loop_vars)
+        for ch in (node.get("inner") or []):
+            _collect_kernel_meta(ch)
+
+    _collect_kernel_meta(ast)
 
     meta = {
         "folded_constants": folded_count,
@@ -520,6 +654,8 @@ def fold_cu_to_json_ast(
         "pruned_globals": pruned_globals,
         "pruned_dependent_templates": pruned_dependent_templates,
         "kernel_params": sorted(kernel_params),
+        "kernel_mem_widths": kernel_mem_widths,
+        "kernel_mutable_loop_vars": kernel_mutable_loop_vars,
     }
     return ast, meta
 
@@ -573,6 +709,7 @@ def run_faial(
     logic: str | None = None,
     array_name: str | None = None,
     strict_cost: bool = False,
+    ua_overfetch_ratio: float = 2.0,
     image: str = FAIAL_DOCKER_IMAGE_DEFAULT,
     auto_build: bool | None = None,
     reuse_mode: str | None = None,
@@ -693,10 +830,43 @@ def run_faial(
             drf_res: dict[str, Any] | None = None
             cost_results: dict[str, Any] = {}
             failures: list[str] = []
+            cost_warnings: list[str] = []
             all_warnings: list[str] = []
             all_notes: list[str] = []
             kernels_analyzed: list[str] = []
             ast_meta: dict[str, Any] = {}
+
+            def _lookup_kmeta(table: dict[str, Any], kname: str) -> Any:
+                if kname in table:
+                    return table[kname]
+                base = kname.split("<", 1)[0].strip()
+                return table.get(base)
+
+            def _run_cost_helper(metric_name: str, extra_flags: list[str], exec_env_in: dict[str, str]) -> dict[str, dict[str, Any]]:
+                """Run a fast auxiliary `faial-cost` pass (e.g. --warp-size 8/16 or --metric count) on the cached AST."""
+                h_args = ["--metric", metric_name, "-b", str(block_dim), "--json", *extra_flags]
+                if metric_name == "bc":
+                    h_args.append("--bc-delin")
+                if grid_dim:
+                    h_args.extend(["-g", str(grid_dim)])
+                for p in (params or []):
+                    h_args.extend(["-p", p])
+                h_args.append(str(actual_target))
+                try:
+                    h_proc = run_cmd(session.exec_argv("/opt/faial/bin/faial-cost", h_args, env=exec_env_in), timeout=timeout_secs)
+                    if h_proc.returncode != 0:
+                        return {}
+                    h_comb = (h_proc.stdout or "") + "\n" + (h_proc.stderr or "")
+                    h_out: dict[str, dict[str, Any]] = {}
+                    for h_obj in parse_mixed_json_objects(h_comb):
+                        for hk in (h_obj.get("kernels") or []):
+                            if isinstance(hk, dict):
+                                hkn = str(hk.get("kernel_name") or hk.get("name") or "")
+                                if hkn:
+                                    h_out[hkn] = hk
+                    return h_out
+                except Exception:
+                    return {}
 
             for m in modes_to_run:
                 t0 = time.monotonic()
@@ -929,10 +1099,26 @@ def run_faial(
                             for r_desc in races[:4]:
                                 failures.append(f"FAIAL_DRF_{verdict}(rc={rc}): {r_desc}")
                             if has_cidd_only_race:
-                                failures.append(
-                                    "FAIAL_DRF_CIDD_HINT: over-approx [CIDD] on data-dependent index (e.g. __ballot_sync/__popc scatter) -> "
-                                    "verify SMEM arrays with `--array <smem_name>` and prove global scatter via `gpu_diag.py sanitize`."
-                                )
+                                mut_tbl = (ast_meta or {}).get("kernel_mutable_loop_vars") or {}
+                                mut_hits: list[str] = []
+                                for w in race_witnesses:
+                                    mv = _lookup_kmeta(mut_tbl, str(w.get("kernel") or ""))
+                                    if mv:
+                                        for vn in mv:
+                                            if vn not in mut_hits:
+                                                mut_hits.append(vn)
+                                if mut_hits:
+                                    failures.append(
+                                        f"FAIAL_DRF_CIDD_HINT: over-approx [CIDD] likely from loop-carried mutable state "
+                                        f"({', '.join(mut_hits[:4])}, e.g. `cur = nxt` / `cur ^= 1`) -> compute buffer slot "
+                                        "directly from the loop counter (`int cur = step & 1; int nxt = cur ^ 1;`), "
+                                        "or verify via `gpu_diag.py sanitize`."
+                                    )
+                                else:
+                                    failures.append(
+                                        "FAIAL_DRF_CIDD_HINT: over-approx [CIDD] on data-dependent index (e.g. __ballot_sync/__popc scatter) -> "
+                                        "verify SMEM arrays with `--array <smem_name>` and prove global scatter via `gpu_diag.py sanitize`."
+                                    )
                             trans_files = sorted({
                                 Path(w["loc1"]["filename"]).name
                                 for w in race_witnesses
@@ -981,10 +1167,9 @@ def run_faial(
                     }
                 else:
                     k_params = set((ast_meta or {}).get("kernel_params") or [])
+                    k_widths_tbl = (ast_meta or {}).get("kernel_mem_widths") or {}
                     k_costs: list[dict[str, Any]] = []
                     k_errs: list[str] = []
-                    symbolic_nonzero_kernels: list[str] = []
-                    max_numeric_cost: int | None = None
                     for k in parsed_kernels:
                         kn = str(k.get("kernel_name") or k.get("name") or "")
                         if kn and kn not in kernels_analyzed:
@@ -994,15 +1179,215 @@ def run_faial(
                             k_costs.append({"kernel": kn, "error": str(k["error"])})
                             continue
                         tc_raw = str(k.get("total_cost") if k.get("total_cost") is not None else "").strip()
-                        tc_int: int | None = None
-                        if re.fullmatch(r"\d+", tc_raw):
-                            tc_int = int(tc_raw)
-                            max_numeric_cost = tc_int if max_numeric_cost is None else max(max_numeric_cost, tc_int)
-                        elif tc_raw:
-                            symbolic_nonzero_kernels.append(f"{kn}={tc_raw[:64]}")
-                        k_costs.append({"kernel": kn, "total_cost": tc_raw, "numeric_cost": tc_int})
+                        tc_int: int | None = int(tc_raw) if re.fullmatch(r"\d+", tc_raw) else None
+                        k_costs.append({
+                            "kernel": kn,
+                            "total_cost": tc_raw,
+                            "numeric_cost": tc_int,
+                            "exact_index": int(k.get("exact_index") or 0),
+                            "approximate_index": int(k.get("approximate_index") or 0),
+                            "total_index": int(k.get("total_index") or 0),
+                            "total_loop": int(k.get("total_loop") or 0),
+                        })
+
                     empty_kernels = (len(k_costs) == 0)
+                    base_clean = (not timed_out and rc == 0 and not fatals and not empty_kernels and not k_errs)
+                    cost_notes: list[str] = []
+
+                    # Hardware sub-warp bank-conflict refinement for 16B (uint4, 4 quarter-warps of 8 threads)
+                    # and 8B (uint2, 2 half-warps of 16 threads) SMEM arrays. Default faial-cost --warp-size 32
+                    # models all 32 lanes as 4B words, emitting a false 4-way (3/access) or 2-way (1/access)
+                    # conflict on clean linear uint4/uint2 SMEM!
+                    if m == "bc" and base_clean:
+                        need_ws: dict[int, list[dict[str, Any]]] = {}
+                        mixed_probe: list[tuple[int, dict[str, Any]]] = []
+                        for kc in k_costs:
+                            if kc.get("error"):
+                                continue
+                            has_nz = (kc.get("numeric_cost") is not None and kc["numeric_cost"] > 0) or (
+                                kc.get("numeric_cost") is None and bool(kc.get("total_cost"))
+                            )
+                            if not has_nz:
+                                continue
+                            km = _lookup_kmeta(k_widths_tbl, kc["kernel"]) or {}
+                            sbytes = km.get("smem_bytes") or []
+                            narrow_cast = bool(km.get("has_narrow_ptr_cast"))
+                            if sbytes == [16] and not narrow_cast:
+                                need_ws.setdefault(8, []).append(kc)
+                            elif sbytes == [8] and not narrow_cast:
+                                need_ws.setdefault(16, []).append(kc)
+                            elif (16 in sbytes or 8 in sbytes) and (len(sbytes) > 1 or narrow_cast):
+                                ws_p = 8 if 16 in sbytes else 16
+                                mixed_probe.append((ws_p, kc))
+
+                        ws_cache: dict[int, dict[str, dict[str, Any]]] = {}
+                        for ws_val, kc_list in need_ws.items():
+                            sub_map = _run_cost_helper("bc", ["--warp-size", str(ws_val)], exec_env)
+                            ws_cache[ws_val] = sub_map
+                            for kc in kc_list:
+                                hk = sub_map.get(kc["kernel"])
+                                if not hk or hk.get("error"):
+                                    continue
+                                new_raw = str(hk.get("total_cost") if hk.get("total_cost") is not None else "").strip()
+                                new_int = int(new_raw) if re.fullmatch(r"\d+", new_raw) else None
+                                raw_32 = kc["total_cost"]
+                                kc["raw_ws32_cost"] = raw_32
+                                kc["hardware_warp_size"] = ws_val
+                                kc["total_cost"] = new_raw
+                                kc["numeric_cost"] = new_int
+                                width_lbl = "16B (uint4/float4)" if ws_val == 8 else "8B (uint2/double)"
+                                wf_lbl = "quarter-warp (--warp-size 8)" if ws_val == 8 else "half-warp (--warp-size 16)"
+                                note_v = (
+                                    f"COST[bc] {kc['kernel']} uses pure {width_lbl} SMEM: evaluated at hardware "
+                                    f"{wf_lbl} -> cost={new_raw} (vs 32-thread 4B artifact {raw_32})."
+                                )
+                                cost_notes.append(note_v)
+                                if note_v not in all_notes:
+                                    all_notes.append(note_v)
+
+                        for ws_p, kc in mixed_probe:
+                            if ws_p not in ws_cache:
+                                ws_cache[ws_p] = _run_cost_helper("bc", ["--warp-size", str(ws_p)], exec_env)
+                            hk = ws_cache[ws_p].get(kc["kernel"])
+                            if hk and not hk.get("error"):
+                                p_raw = str(hk.get("total_cost") if hk.get("total_cost") is not None else "").strip()
+                                kc["subwarp_probe_cost"] = p_raw
+                                if p_raw == "0":
+                                    note_m = (
+                                        f"COST[bc] {kc['kernel']} mixes 16B/8B and <=4B SMEM: --warp-size {ws_p} gives 0 "
+                                        f"(ws=32 cost={kc['total_cost']} may be a 16B/8B quarter-warp artifact or a 2-way 4B conflict) -> "
+                                        "verify exact bank conflicts via `ncu` (`sass-conflicts`)."
+                                    )
+                                    cost_notes.append(note_m)
+                                    if note_m not in all_notes:
+                                        all_notes.append(note_m)
+
+                    # Classify `faial-cost` warnings BEFORE evaluating exact vs approx-only nonzero cost so that
+                    # unmodeled data-dependent reads/intrinsics (`unknown read`, `unknown function call: __popc`,
+                    # `@AccessState*`, local loop vars) are cleanly accounted for (`nonparam_warn_count`) and
+                    # downgraded to `[NOTE]` on a clean run (never falsely billed as proven exact BC=31).
+                    warns: list[str] = []
+                    nonparam_vars: list[str] = []
+                    nonparam_warn_count = 0
+                    param_undef_vars: list[str] = []
+                    for w in raw_warns:
+                        mur = _FAIAL_COST_UNKNOWN_READ_RE.search(w)
+                        if mur and base_clean:
+                            rv = f"$read_{mur.group(1)}"
+                            if rv not in nonparam_vars:
+                                nonparam_vars.append(rv)
+                            nonparam_warn_count += 1
+                            continue
+                        muc = _FAIAL_COST_UNKNOWN_CALL_RE.search(w)
+                        if muc and base_clean:
+                            cv = f"{muc.group(1)}()"
+                            if cv not in nonparam_vars:
+                                nonparam_vars.append(cv)
+                            nonparam_warn_count += 1
+                            continue
+                        muv = _FAIAL_COST_UNDEF_VAR_RE.search(w)
+                        if muv and base_clean:
+                            uv = muv.group(1)
+                            is_nonparam = (
+                                uv.startswith("@")
+                                or bool(re.fullmatch(r"u\d+", uv))
+                                or (bool(k_params) and uv not in k_params)
+                            )
+                            if is_nonparam:
+                                if uv not in nonparam_vars:
+                                    nonparam_vars.append(uv)
+                                nonparam_warn_count += 1
+                                continue
+                            if uv not in param_undef_vars:
+                                param_undef_vars.append(uv)
+                        elif muv:
+                            uv = muv.group(1)
+                            if not uv.startswith("@") and not re.fullmatch(r"u\d+", uv) and (not k_params or uv in k_params):
+                                if uv not in param_undef_vars:
+                                    param_undef_vars.append(uv)
+                            elif uv not in nonparam_vars:
+                                nonparam_vars.append(uv)
+                        warns.append(w)
+
+                    # Recompute numeric/symbolic/exact BC summaries after hardware vector-SMEM refinement.
+                    max_numeric_cost: int | None = None
+                    symbolic_nonzero_kernels: list[str] = []
+                    exact_bc_nonzero_kernels: list[dict[str, Any]] = []
+                    approx_only_bc_kernels: list[str] = []
+                    for kc in k_costs:
+                        if kc.get("error"):
+                            continue
+                        tc_int = kc.get("numeric_cost")
+                        tc_raw = str(kc.get("total_cost") or "")
+                        approx_idx = max(int(kc.get("approximate_index") or 0), nonparam_warn_count)
+                        tot_loop = int(kc.get("total_loop") or 0)
+                        if tc_int is not None:
+                            max_numeric_cost = tc_int if max_numeric_cost is None else max(max_numeric_cost, tc_int)
+                            if m == "bc" and tc_int > 0:
+                                # When faial-cost cannot simulate a data-dependent SMEM index (e.g. LUT read, __popc,
+                                # or bitshift loop var), it substitutes worst-case 31 conflicts per unmodeled access
+                                # (and leaves `approximate_index == 0` in JSON). Only flag proven exact conflicts!
+                                is_sim_fallback = approx_idx > 0 and (
+                                    (tot_loop == 0 and tc_int <= 31 * approx_idx)
+                                    or (tot_loop > 0 and (tc_int % 31 == 0 or nonparam_warn_count > 0))
+                                )
+                                if not is_sim_fallback:
+                                    exact_bc_nonzero_kernels.append(kc)
+                                else:
+                                    approx_only_bc_kernels.append(f"{kc['kernel']}={tc_int}(unmodeled={approx_idx})")
+                        elif tc_raw:
+                            symbolic_nonzero_kernels.append(f"{kc['kernel']}={tc_raw[:64]}")
+                            if m == "bc":
+                                if approx_idx == 0:
+                                    exact_bc_nonzero_kernels.append(kc)
+                                else:
+                                    approx_only_bc_kernels.append(f"{kc['kernel']}={tc_raw[:48]}(unmodeled={approx_idx})")
+
+                    # Global coalescing (UA / UA-SAT) over-fetch analysis:
+                    # For element width W in {1,2,4,8,16}B, 100% coalesced 32-thread warp = W 32B sectors/access.
+                    uncoalesced_kernels: list[dict[str, Any]] = []
+                    if m in ("ua", "ua-sat") and base_clean:
+                        count_map: dict[str, dict[str, Any]] | None = None
+                        for kc in k_costs:
+                            if kc.get("error"):
+                                continue
+                            tc_int = kc.get("numeric_cost")
+                            approx_idx = max(int(kc.get("approximate_index") or 0), nonparam_warn_count)
+                            tot_idx = int(kc.get("total_index") or 0)
+                            tot_loop = int(kc.get("total_loop") or 0)
+                            if tc_int is None or tc_int <= 0 or approx_idx > 0:
+                                continue
+                            km = _lookup_kmeta(k_widths_tbl, kc["kernel"]) or {}
+                            denom: int | None = None
+                            if tot_loop == 0 and tot_idx > 0:
+                                denom = tot_idx
+                            elif tot_loop > 0 and int(km.get("smem_decl_count") or 0) == 0:
+                                if count_map is None:
+                                    count_map = _run_cost_helper("count", [], exec_env)
+                                ck = count_map.get(kc["kernel"])
+                                c_raw = str(ck.get("total_cost") or "").strip() if ck else ""
+                                if re.fullmatch(r"\d+", c_raw) and int(c_raw) > 0:
+                                    denom = int(c_raw)
+                            if denom and denom > 0:
+                                g_max = max(1, int(km.get("global_max_bytes") or 4))
+                                ideal_per_acc = float(g_max)
+                                sec_per_acc = float(tc_int) / float(denom)
+                                ratio = sec_per_acc / ideal_per_acc
+                                kc["sectors_per_access"] = round(sec_per_acc, 2)
+                                kc["ideal_sectors_per_access"] = ideal_per_acc
+                                kc["overfetch_ratio"] = round(ratio, 2)
+                                if ratio >= ua_overfetch_ratio:
+                                    uncoalesced_kernels.append({
+                                        "kernel": kc["kernel"],
+                                        "total_cost": tc_int,
+                                        "access_count": denom,
+                                        "sectors_per_access": round(sec_per_acc, 2),
+                                        "ideal_sectors_per_access": ideal_per_acc,
+                                        "overfetch_ratio": round(ratio, 2),
+                                    })
+
                     verdict = "PASS"
+                    mode_cost_warnings: list[str] = []
                     if timed_out:
                         verdict = "TIMEOUT"
                         failures.append(f"FAIAL_COST_{m.upper()}_TIMEOUT({timeout_secs}s)")
@@ -1024,60 +1409,67 @@ def run_faial(
                     elif k_errs:
                         verdict = "UNSUPPORTED"
                         failures.extend(f"FAIAL_COST_{m.upper()}_KERNEL_ERROR: {ke}" for ke in k_errs[:5])
-                    elif strict_cost and m == "bc" and (
-                        (max_numeric_cost is not None and max_numeric_cost > 0) or symbolic_nonzero_kernels
-                    ):
-                        verdict = "NONZERO_COST"
-                        if symbolic_nonzero_kernels:
+                    elif m == "bc" and exact_bc_nonzero_kernels and not warns:
+                        for ek in exact_bc_nonzero_kernels[:6]:
+                            cw = (
+                                f"FAIAL_COST_BC_NONZERO: {ek['kernel']} has proven exact bank conflicts "
+                                f"(cost={ek['total_cost']}) -> add XOR swizzle or +4B/+16B SMEM padding "
+                                "(or verify 0 excessive wavefronts via `ncu` `sass-conflicts`)."
+                            )
+                            mode_cost_warnings.append(cw)
+                            if cw not in cost_warnings:
+                                cost_warnings.append(cw)
+                        if strict_cost:
+                            verdict = "NONZERO_COST"
+                            exact_syms = [
+                                f"{ek['kernel']}={str(ek.get('total_cost') or '')[:64]}"
+                                for ek in exact_bc_nonzero_kernels
+                                if ek.get("numeric_cost") is None
+                            ]
+                            if exact_syms:
+                                failures.append(
+                                    f"FAIAL_COST_{m.upper()}_NONZERO(max={max_numeric_cost}, "
+                                    f"symbolic={len(exact_syms)}: {exact_syms[0]})"
+                                )
+                            else:
+                                failures.append(f"FAIAL_COST_{m.upper()}_NONZERO(max={max_numeric_cost})")
+                        else:
+                            verdict = "WARN_NONZERO"
+                    elif m in ("ua", "ua-sat") and uncoalesced_kernels and not warns:
+                        for uk in uncoalesced_kernels[:6]:
+                            cw = (
+                                f"FAIAL_COST_UA_UNCOALESCED: {uk['kernel']} emits {uk['sectors_per_access']} sectors/access "
+                                f"vs {int(uk['ideal_sectors_per_access'])}B coalesced ideal {uk['ideal_sectors_per_access']} "
+                                f"({uk['overfetch_ratio']}x over-fetch, total={uk['total_cost']}/{uk['access_count']} accesses) -> "
+                                "coalesce inner warp stride or stage via SMEM."
+                            )
+                            mode_cost_warnings.append(cw)
+                            if cw not in cost_warnings:
+                                cost_warnings.append(cw)
+                        if strict_cost:
+                            verdict = "UNCOALESCED"
+                            top_u = uncoalesced_kernels[0]
                             failures.append(
-                                f"FAIAL_COST_{m.upper()}_NONZERO(max={max_numeric_cost}, "
-                                f"symbolic={len(symbolic_nonzero_kernels)}: {symbolic_nonzero_kernels[0]})"
+                                f"FAIAL_COST_{m.upper()}_UNCOALESCED({top_u['kernel']}: "
+                                f"{top_u['sectors_per_access']}/{top_u['ideal_sectors_per_access']}={top_u['overfetch_ratio']}x)"
                             )
                         else:
-                            failures.append(f"FAIAL_COST_{m.upper()}_NONZERO(max={max_numeric_cost})")
-
-                    # Classify `faial-cost` warnings: real kernel parameters (`ParmVarDecl`) & unsupported loops remain
-                    # hard FAIL, while unmodeled non-parameter variables (`@AccessState*`, `u<N>`, local bitshift/loop vars)
-                    # on a clean `verdict == "PASS"` are downgraded to `[NOTE]` (cannot be supplied via `-p`).
-                    warns: list[str] = []
-                    nonparam_vars: list[str] = []
-                    param_undef_vars: list[str] = []
-                    for w in raw_warns:
-                        mur = _FAIAL_COST_UNKNOWN_READ_RE.search(w)
-                        if mur and verdict == "PASS":
-                            rv = f"$read_{mur.group(1)}"
-                            if rv not in nonparam_vars:
-                                nonparam_vars.append(rv)
-                            continue
-                        muv = _FAIAL_COST_UNDEF_VAR_RE.search(w)
-                        if muv and verdict == "PASS":
-                            uv = muv.group(1)
-                            is_nonparam = (
-                                uv.startswith("@")
-                                or bool(re.fullmatch(r"u\d+", uv))
-                                or (bool(k_params) and uv not in k_params)
-                            )
-                            if is_nonparam:
-                                if uv not in nonparam_vars:
-                                    nonparam_vars.append(uv)
-                                continue
-                            if uv not in param_undef_vars:
-                                param_undef_vars.append(uv)
-                        elif muv:
-                            uv = muv.group(1)
-                            if not uv.startswith("@") and not re.fullmatch(r"u\d+", uv) and (not k_params or uv in k_params):
-                                if uv not in param_undef_vars:
-                                    param_undef_vars.append(uv)
-                            elif uv not in nonparam_vars:
-                                nonparam_vars.append(uv)
-                        warns.append(w)
+                            verdict = "WARN_UNCOALESCED"
 
                     for w in warns:
                         if w not in all_warnings:
                             all_warnings.append(w)
-                    cost_notes: list[str] = []
                     if warns:
                         failures.extend(f"FAIAL_COST_{m.upper()}_WARNING: {w}" for w in warns[:5])
+                    if approx_only_bc_kernels and m == "bc":
+                        note_ap = (
+                            f"COST[bc] approximate/unmodeled index fallback on {', '.join(approx_only_bc_kernels[:4])} "
+                            "(faial-cost substitutes worst-case 31 per data-dependent read/intrinsic; not a proven exact BC) -> "
+                            "verify bank conflicts via `ncu` (`sass-conflicts`)."
+                        )
+                        cost_notes.append(note_ap)
+                        if note_ap not in all_notes:
+                            all_notes.append(note_ap)
                     remediation_cmd: str | None = None
                     if param_undef_vars:
                         def _suggest_shape(vname: str) -> int:
@@ -1119,6 +1511,10 @@ def run_faial(
                         "max_numeric_cost": max_numeric_cost,
                         "symbolic_nonzero_count": len(symbolic_nonzero_kernels),
                         "symbolic_nonzero_kernels": symbolic_nonzero_kernels,
+                        "exact_nonzero_count": len(exact_bc_nonzero_kernels),
+                        "approx_only_count": len(approx_only_bc_kernels),
+                        "uncoalesced_kernels": uncoalesced_kernels,
+                        "cost_warnings": mode_cost_warnings,
                         "kernels": k_costs,
                         "warnings": warns,
                         "notes": cost_notes,
@@ -1137,6 +1533,8 @@ def run_faial(
             "ast_meta": ast_meta,
             "docker": docker_meta,
             "passed": len(failures) == 0,
+            "cost_warning_count": len(cost_warnings),
+            "cost_warnings": cost_warnings,
             "kernels_analyzed": kernels_analyzed,
             "drf": drf_res,
             "cost": cost_results,
