@@ -6463,6 +6463,24 @@ static inline void host_prof_wrap() {
         s_stale = run_hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True})
         self.assertEqual(s_stale.get("decision"), "continue", s_stale)
 
+        # 9) Actionable `-p <var>=<val>` hint surfaced on Stop for `undefined variable: N / head_dim`
+        append_transcript(
+            17,
+            "Faial (ua): kernel_demo.cu | FAIL (2 failure(s)) | kernels=1\n"
+            "  [FAIL] FAIAL_COST_UA_WARNING: WARNING: UA: could not simulate cost 8 * tid * N: undefined variable: N\n"
+            "  [FAIL] FAIAL_COST_UA_WARNING: WARNING: UA: could not simulate cost 4 * tid * head_dim: undefined variable: head_dim",
+        )
+        run_hook({
+            "hookEventName": "PostToolUse",
+            "stepIdx": 17,
+            "error": "exit status 1",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} faial {cu} --mode ua -b 128"}},
+        })
+        s_undef = run_hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True})
+        self.assertEqual(s_undef.get("decision"), "continue", s_undef)
+        self.assertIn("-p N=4096", str(s_undef.get("reason")))
+        self.assertIn("-p head_dim=128", str(s_undef.get("reason")))
+
     def test_82_tier1_sync_hygiene_and_guard_rules(self) -> None:
         """Tier 1 SYNC-01..07 guards in hygiene_tool.py and expanded async/grid sync trigger in agy_triage_guard.py."""
         from gpu_diag_lib import hygiene_tool  # noqa: PLC0415

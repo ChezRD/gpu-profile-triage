@@ -1078,16 +1078,31 @@ def run_faial(
                     cost_notes: list[str] = []
                     if warns:
                         failures.extend(f"FAIAL_COST_{m.upper()}_WARNING: {w}" for w in warns[:5])
+                    remediation_cmd: str | None = None
                     if param_undef_vars:
-                        p_flags = " ".join(f"-p {v}=<val>" for v in param_undef_vars[:4])
+                        def _suggest_shape(vname: str) -> int:
+                            vl = vname.lower()
+                            if vl in ("n", "k", "l", "seq_len", "ctx_len", "kv_len", "vocab", "hidden"):
+                                return 4096
+                            if "stride" in vl or vl in ("m", "d", "head_dim", "hd", "dim", "rows", "cols"):
+                                return 128
+                            return 128
+
+                        p_flags = " ".join(f"-p {v}={_suggest_shape(v)}" for v in param_undef_vars[:6])
+                        k_flag = (
+                            f" --kernel {kernel}"
+                            if kernel
+                            else (f" --kernel {k_costs[0]['kernel']}" if (len(k_costs) > 1 and k_costs[0].get("kernel")) else "")
+                        )
+                        remediation_cmd = f"gpu_diag.py faial {target} --mode {m} -b {block_dim}{k_flag} {p_flags}"
                         multi_k_hint = (
-                            " (multi-kernel file: also pass `--kernel <name>` because `-p` errors on kernels lacking that param)"
+                            " (multi-kernel file: keep `--kernel <name>` because `-p` errors on kernels lacking that param)"
                             if (len(k_costs) > 1 and not kernel)
                             else ""
                         )
                         note_p = (
-                            f"COST[{m}] undefined kernel parameter(s) {', '.join(param_undef_vars[:4])}: "
-                            f"pass concrete shape(s) via `{p_flags}`{multi_k_hint} so faial-cost can simulate exact addresses."
+                            f"COST[{m}] undefined kernel parameter(s) {', '.join(param_undef_vars[:6])}: "
+                            f"re-run `{remediation_cmd}`{multi_k_hint} so faial-cost can simulate exact addresses."
                         )
                         cost_notes.append(note_p)
                         all_notes.append(note_p)
@@ -1107,6 +1122,7 @@ def run_faial(
                         "kernels": k_costs,
                         "warnings": warns,
                         "notes": cost_notes,
+                        "remediation_cmd": remediation_cmd,
                         "elapsed_ms": elapsed_ms,
                     }
 

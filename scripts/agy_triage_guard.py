@@ -484,8 +484,22 @@ def _handle_stop(payload: dict[str, Any], art_dir: Path, ledger: dict[str, Any])
 
     faial_warns = ledger.get("faial_warnings") or []
     if faial_warns:
+        undef_vars = list(dict.fromkeys(
+            m.group(1)
+            for w in faial_warns
+            for m in re.finditer(r"undefined variable:\s*([A-Za-z_][A-Za-z0-9_]*)", str(w))
+        ))
+        param_hint = ""
+        if undef_vars:
+            p_flags = " ".join(
+                f"-p {v}={'4096' if v.lower() in ('n', 'k', 'l', 'seq_len', 'ctx_len', 'kv_len') else '128'}"
+                for v in undef_vars[:6]
+            )
+            param_hint = f" (for undefined parameter(s) {', '.join(undef_vars[:6])}, re-run `python3 {GPU_DIAG_PY} faial <file.cu> --mode ua -b 128 [--kernel <name>] {p_flags}`)"
         reasons.append(
-            "Unresolved `faial` WARNING(s) — fix root cause (or verify with 4/4 `sanitize` + `sass-conflicts`): "
+            "Unresolved `faial` WARNING(s) — fix root cause"
+            + param_hint
+            + " (or verify with 4/4 `sanitize` + `sass-conflicts`): "
             + " | ".join(faial_warns[:3])
         )
 
