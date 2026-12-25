@@ -427,6 +427,114 @@ def fold_cu_to_json_ast(
 
         ast = _fold(ast)
 
+    # Soundly lower pure scalar math calls (fmaxf/fminf/fabsf/fmaf/exp2f/...) and
+    # thread-local scalar `__builtin_memcpy(&local_a, &local_b, n)` bit-casts so
+    # `faial-drf` never aborts with `undefined-kernel` when a shared-memory scalar
+    # value (e.g. `sm_m[w]`) is passed to `fmaxf`, while preserving 100% of array
+    # accesses in all arguments and NEVER touching shared/global pointer memcpy.
+    _PURE_SCALAR_UNARY_MATH = frozenset({
+        "fabsf", "fabs", "exp2f", "exp2", "expf", "exp", "log2f", "log2", "logf", "log",
+        "sqrtf", "sqrt", "rsqrtf", "rsqrt", "tanhf", "tanh", "sinf", "cosf",
+        "rintf", "rint", "floorf", "floor", "ceilf", "ceil", "truncf", "trunc", "roundf", "round",
+    })
+    _PURE_SCALAR_BINARY_MATH = frozenset({
+        "fmaxf", "fmax", "fminf", "fmin", "powf", "pow", "copysignf", "copysign", "hypotf",
+    })
+    _PURE_SCALAR_TERNARY_MATH = frozenset({"fmaf", "fma"})
+
+    shared_var_ids: set[str] = set()
+
+    def _collect_shared_ids(nd: Any) -> None:
+        if isinstance(nd, dict):
+            if nd.get("kind") == "VarDecl":
+                if any(isinstance(c, dict) and c.get("kind") == "CUDASharedAttr" for c in (nd.get("inner") or [])):
+                    vid = str(nd.get("id") or "")
+                    if vid:
+                        shared_var_ids.add(vid)
+            for v in nd.values():
+                if isinstance(v, (dict, list)):
+                    _collect_shared_ids(v)
+        elif isinstance(nd, list):
+            for x in nd:
+                if isinstance(x, (dict, list)):
+                    _collect_shared_ids(x)
+
+    _collect_shared_ids(ast)
+
+    def _unwrap_casts(nd: Any) -> Any:
+        while isinstance(nd, dict) and nd.get("kind") in (
+            "ImplicitCastExpr", "ParenExpr", "CStyleCastExpr", "CXXStaticCastExpr", "ExprWithCleanups",
+        ):
+            inn = nd.get("inner") or []
+            if not inn:
+                break
+            nd = inn[0]
+        return nd
+
+    def _callee_name(call_nd: dict[str, Any]) -> str:
+        inn = call_nd.get("inner") or []
+        if not inn:
+            return ""
+        fn = _unwrap_casts(inn[0])
+        if isinstance(fn, dict) and fn.get("kind") == "DeclRefExpr":
+            rd = fn.get("referencedDecl") or {}
+            return str(rd.get("name") or "")
+        return ""
+
+    def _is_local_scalar_addr(arg_nd: Any) -> bool:
+        u = _unwrap_casts(arg_nd)
+        if not isinstance(u, dict) or u.get("kind") != "UnaryOperator" or u.get("opcode") != "&":
+            return False
+        inn = u.get("inner") or []
+        if not inn:
+            return False
+        ref = _unwrap_casts(inn[0])
+        if not isinstance(ref, dict) or ref.get("kind") != "DeclRefExpr":
+            return False
+        rd = ref.get("referencedDecl") or {}
+        if rd.get("kind") not in ("VarDecl", "ParmVarDecl"):
+            return False
+        rid = str(rd.get("id") or "")
+        if rid and rid in shared_var_ids:
+            return False
+        t_raw = ref.get("type")
+        qt = str(t_raw.get("qualType") or t_raw.get("name") or "") if isinstance(t_raw, dict) else str(t_raw or "")
+        if not qt or "*" in qt or "[" in qt:
+            return False
+        return True
+
+    def _lower_pure_calls(nd: Any) -> Any:
+        if isinstance(nd, list):
+            return [_lower_pure_calls(x) for x in nd]
+        if not isinstance(nd, dict):
+            return nd
+        if "inner" in nd and isinstance(nd["inner"], list):
+            nd["inner"] = [_lower_pure_calls(ch) for ch in nd["inner"]]
+        if nd.get("kind") == "CallExpr":
+            cname = _callee_name(nd)
+            inn = nd.get("inner") or []
+            args = inn[1:]
+            ret_t = nd.get("type") or {"qualType": "float"}
+            if cname in _PURE_SCALAR_UNARY_MATH and len(args) == 1:
+                return {"kind": "ParenExpr", "type": ret_t, "inner": [args[0]]}
+            if cname in _PURE_SCALAR_BINARY_MATH and len(args) == 2:
+                return {"kind": "BinaryOperator", "type": ret_t, "opcode": "+", "inner": [args[0], args[1]]}
+            if cname in _PURE_SCALAR_TERNARY_MATH and len(args) == 3:
+                return {
+                    "kind": "BinaryOperator",
+                    "type": ret_t,
+                    "opcode": "+",
+                    "inner": [
+                        {"kind": "BinaryOperator", "type": ret_t, "opcode": "*", "inner": [args[0], args[1]]},
+                        args[2],
+                    ],
+                }
+            if cname == "__builtin_memcpy" and len(args) == 3 and _is_local_scalar_addr(args[0]) and _is_local_scalar_addr(args[1]):
+                return {"kind": "IntegerLiteral", "type": {"qualType": "int"}, "value": "0"}
+        return nd
+
+    ast = _lower_pure_calls(ast)
+
     def _has_dependent_array(nd: Any) -> bool:
         if isinstance(nd, dict):
             if nd.get("kind") == "DependentSizedArrayType":
@@ -501,19 +609,32 @@ def fold_cu_to_json_ast(
     pruned_globals: list[str] = []
     if kernel_filter:
         kf_base = kernel_filter.split("<", 1)[0].strip()
+        kf_unqual = kf_base.rsplit("::", 1)[-1].strip()
 
-        def _prune(node: Any) -> Any:
+        def _prune(node: Any, scope: list[str]) -> Any:
             if not isinstance(node, dict):
                 return node
+            next_scope = scope
+            if node.get("kind") == "NamespaceDecl":
+                ns_nm = str(node.get("name") or "").strip()
+                if ns_nm:
+                    next_scope = [*scope, ns_nm]
             if "inner" in node and isinstance(node["inner"], list):
                 new_in = []
                 for ch in node["inner"]:
                     if _is_global_fn(ch):
                         nm = str(ch.get("name") or "")
-                        if kf_base and kf_base not in nm:
-                            pruned_globals.append(nm)
+                        fqn = "::".join([*next_scope, nm]) if next_scope else nm
+                        matched = (
+                            (not kf_base)
+                            or (kf_base in fqn)
+                            or (kf_base in nm)
+                            or ("::" in kf_base and kf_unqual == nm and fqn.endswith(kf_base))
+                        )
+                        if not matched:
+                            pruned_globals.append(fqn)
                             continue
-                    pruned_ch = _prune(ch)
+                    pruned_ch = _prune(ch, next_scope)
                     if (
                         isinstance(pruned_ch, dict)
                         and pruned_ch.get("kind") == "FunctionTemplateDecl"
@@ -523,7 +644,7 @@ def fold_cu_to_json_ast(
                     new_in.append(pruned_ch)
                 node["inner"] = new_in
             return node
-        ast = _prune(ast)
+        ast = _prune(ast, [])
 
     kernel_params: set[str] = set()
     kernel_mem_widths: dict[str, dict[str, Any]] = {}

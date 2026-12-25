@@ -50,7 +50,7 @@ FAIAL_FAIL_RE = re.compile(r"\bFAIAL_[A-Z_]+|\bDRF:\s*RACE\b|\bFAIL\s*\(\d+\s+fa
 FAIAL_REAL_RACE_RE = re.compile(r"\bFAIAL_DRF_RACE\b|\bDRF:\s*RACE\b")
 FAIAL_SANITIZER_EXEMPT_RE = re.compile(
     r"Unsupported loop range|Not_implemented\(|FAIAL_DRF_PARSE_ERROR|FAIAL_DRF_REJECTED"
-    r"|FAIAL_DRF_DROPPED_KERNEL|FAIAL_COST_[A-Z]+_DROPPED_KERNEL|PARSE_ERROR",
+    r"|FAIAL_DRF_DROPPED_KERNEL|FAIAL_COST_[A-Z]+_(?:DROPPED_KERNEL|EMPTY_KERNELS)|PARSE_ERROR",
     re.I,
 )
 FAIAL_WARN_RE = re.compile(

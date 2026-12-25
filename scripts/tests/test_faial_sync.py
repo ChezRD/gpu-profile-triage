@@ -1080,3 +1080,57 @@ static inline void host_prof_wrap() {
         self.assertEqual(r_real.returncode, 1, f"Real race inside __launch_bounds__(32) MUST fail closed!\n{r_real.stdout}")
         self.assertIn("FAIAL_DRF_RACE", r_real.stdout)
 
+    def test_94_faial_scalar_math_builtin_memcpy_and_qualified_kernel_filter(self) -> None:
+        """Faial AST lowering must handle scalar fmaxf(sm[w]) & local-register __builtin_memcpy without
+        undefined-kernel rejections, match namespace-qualified `--kernel ns::sub::k_name`, and STILL
+        catch real data races inside `fmaxf` arguments (soundness check)."""
+        from gpu_diag_lib.docker_tool import docker_daemon_ready  # noqa: PLC0415
+        if not docker_daemon_ready()[0]:
+            self.skipTest("Docker daemon unavailable")
+
+        cu = self.td / "k_math_memcpy_ns.cu"
+        cu.write_text(
+            "#include <cuda_runtime.h>\n"
+            "#include <stdint.h>\n"
+            "namespace outer { namespace inner {\n"
+            "__device__ __forceinline__ uint32_t bitcast_f2u(float x) {\n"
+            "    uint32_t bits = 0u;\n"
+            "    __builtin_memcpy(&bits, &x, sizeof(bits));\n"
+            "    return bits;\n"
+            "}\n"
+            "__global__ void k_clean_math(const float* in, uint32_t* out) {\n"
+            "    __shared__ float sm[128];\n"
+            "    int tid = threadIdx.x;\n"
+            "    sm[tid] = in[tid];\n"
+            "    __syncthreads();\n"
+            "    float m = fmaxf(sm[tid], sm[tid ^ 1]);\n"
+            "    out[tid] = bitcast_f2u(m);\n"
+            "}\n"
+            "__global__ void k_racy_fmaxf(const float* in, float* out) {\n"
+            "    __shared__ float sm[128];\n"
+            "    int tid = threadIdx.x;\n"
+            "    sm[tid] = in[tid];\n"
+            "    out[tid] = fmaxf(sm[tid], sm[tid ^ 1]);\n"
+            "}\n"
+            "} }\n",
+            encoding="utf-8",
+        )
+        # 1) Namespace-qualified `--kernel outer::inner::k_clean_math` passes DRF + BC + UA (`kernels=1`)
+        out_ok = self.td / "faial_94_ok.json"
+        r_ok = run_diag(
+            "faial", str(cu), "--mode", "all", "-b", "128",
+            "--kernel", "outer::inner::k_clean_math", "--out", str(out_ok), check=False,
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        d_ok = json.loads(out_ok.read_text(encoding="utf-8"))
+        self.assertEqual(len(d_ok["kernels_analyzed"]), 1, d_ok["kernels_analyzed"])
+
+        # 2) Soundness: real race inside `fmaxf(sm[tid], sm[tid ^ 1])` MUST still fail with FAIAL_DRF_RACE
+        r_race = run_diag(
+            "faial", str(cu), "--mode", "drf", "-b", "128",
+            "--kernel", "outer::inner::k_racy_fmaxf", check=False,
+        )
+        self.assertEqual(r_race.returncode, 1, f"Real race inside fmaxf MUST fail closed!\n{r_race.stdout}")
+        self.assertIn("FAIAL_DRF_RACE", r_race.stdout)
+
+
