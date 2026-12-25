@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.jpg" alt="gpu-profile-triage — CUDA IMMA/INT SASS &amp; Faial Agent Skill" width="100%">
+</p>
+
 # gpu-profile-triage
 
 Standalone AI coding-agent skill, unified CUDA profiling/verification CLI (`scripts/gpu_diag.py`), self-contained Docker toolchain (`docker/`), and 348-recipe empirical knowledge base (`references/recipes/`) for zero-guessing GPU kernel optimization.
@@ -93,6 +97,8 @@ gpu-profile-triage/
 ├── SKILL.md                  # Agent skill entry point & mandatory 4-step workflow
 ├── README.md                 # Project overview, limitations, dependencies & install guide
 ├── LICENSE                   # MIT License
+├── assets/
+│   └── banner.jpg            # Repository header banner
 ├── docker/
 │   ├── Dockerfile.faial      # Faial 2024.08 + CUDA 12.x/13.x intrinsic shims
 │   ├── Dockerfile.cuda-legacy# Minimal CUDA 12.4 AOT compiler for sm_61 / sm_70
