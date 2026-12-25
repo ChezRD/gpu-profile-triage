@@ -452,6 +452,9 @@ def inspect_cubin_sass_metrics(
                         def _is_conv_stub_ok(x_op: str) -> bool:
                             return x_op.startswith(("IMAD.MOV", "MOV", "RET", "NOP"))
 
+                        def _is_bpt_trap_stub_ok(x_op: str) -> bool:
+                            return x_op.startswith(("BPT.TRAP", "IMAD.MOV", "MOV", "RET", "NOP"))
+
                         if thunk_ops and thunk_ops[-1][0].startswith("RET"):
                             has_ws = any(x[0].startswith("WARPSYNC") for x in thunk_ops)
                             has_collective = any(x[0].startswith(("SHFL", "VOTE", "MATCH", "REDUX")) for x in thunk_ops)
@@ -471,6 +474,15 @@ def inspect_cubin_sass_metrics(
                             elif (not has_local_spill) and has_ws and (not has_collective) and len(thunk_ops) <= 4 and all(_is_bare_syncwarp_ok(x[0]) for x in thunk_ops):
                                 is_warpsync_thunk = True
                             elif (not has_local_spill) and has_bra_conv_prefix and len(thunk_ops) <= 3 and all(_is_conv_stub_ok(x[0]) for x in thunk_ops):
+                                is_warpsync_thunk = True
+                            # Blackwell sm_100a+ tcgen05.alloc/tcgen05.dealloc cold trap stub:
+                            # `BPT.TRAP 0x1 ; IMAD.MOV.U32 R*, RZ, RZ, 0x0 ; RET.REL.NODEC` (<=4 insts, 0 spills).
+                            elif (
+                                (not has_local_spill)
+                                and len(thunk_ops) <= 4
+                                and thunk_ops[0][0].startswith("BPT.TRAP")
+                                and all(_is_bpt_trap_stub_ok(x[0]) for x in thunk_ops)
+                            ):
                                 is_warpsync_thunk = True
                     if (
                         is_jump_over_bra

@@ -6026,6 +6026,42 @@ static inline void host_prof_wrap() {
         self.assertEqual(vm["calls"], 0, vm)
         self.assertEqual(vm["exit_trampolines"], 1, vm)
 
+        # (5b) Blackwell sm_100a tcgen05.alloc/dealloc cold `BPT.TRAP 0x1 ; IMAD.MOV ; RET.REL.NODEC` stub MUST be filtered cleanly
+        tmem_sass = """
+        Function : _Z12k_tmem_probePj
+        /*0000*/                   CALL.REL.NOINC 0x0020 ;
+        /*0010*/                   EXIT ;
+        /*0020*/                   BPT.TRAP 0x1 ;
+        /*0030*/                   IMAD.MOV.U32 R3, RZ, RZ, 0x0 ;
+        /*0040*/                   RET.REL.NODEC R2 0x0 ;
+        """
+        tm = inspect_cubin_sass_metrics(tmem_sass)["_Z12k_tmem_probePj"]
+        self.assertEqual(tm["calls"], 0, tm)
+        self.assertEqual(tm["exit_trampolines"], 1, tm)
+
+        if shutil.which("nvcc") and shutil.which("cuobjdump") and _nvcc_supports_arch("sm_100a"):
+            cu_tm = self.td / "ptxas_tcgen05_78.cu"
+            cu_tm.write_text(
+                "#include <cuda_runtime.h>\n"
+                "#include <stdint.h>\n"
+                "__global__ void k_tmem_alloc_dealloc(uint32_t* out) {\n"
+                "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000\n"
+                "    __shared__ uint32_t sm_addr;\n"
+                "    if (threadIdx.x < 32) {\n"
+                '        asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 32;" :: "r"((uint32_t)__cvta_generic_to_shared(&sm_addr)));\n'
+                "        uint32_t t = sm_addr;\n"
+                '        asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 32;" :: "r"(t));\n'
+                "        if (threadIdx.x == 0) *out = t;\n"
+                "    }\n"
+                "#else\n"
+                "    if (threadIdx.x == 0) *out = 0;\n"
+                "#endif\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            r_tm = run_diag("ptxas-matrix", str(cu_tm), "--archs", "sm_100a", check=False)
+            self.assertEqual(r_tm.returncode, 0, r_tm.stdout + r_tm.stderr)
+
         # (6) Compact ptxas-matrix display MUST surface COMPILE_FAILED + per-arch failures before flooding 12 identical OUTLINED_CALL rows
         ptx_cmp = self.td / "ptxas_compact_78.json"
         rows_cmp = []
