@@ -29,7 +29,8 @@ def _print_nsys_summary(data: dict[str, Any], top: int = 12, full: bool = False)
         )
     rnd_info = f" | Rounds={s['rounds']} ({s['ms_per_round']} ms/rnd, busy={s['busy_ms_per_round']} ms/rnd)" if s.get("rounds") else ""
     slice_info = f" | SlicedAfter={s['window_sliced_after']}" if s.get("window_sliced_after") else ""
-    print(f"Window: {s['window_ms']} ms | Busy: {s['gpu_busy_ms']} ms | Idle: {s['gpu_idle_ms']} ms ({s['gpu_idle_pct']}%){rnd_info}{slice_info}")
+    gmode_info = f" | GraphTrace={s['graph_trace_mode']}" if s.get("graph_trace_mode") == "graph" else ""
+    print(f"Window: {s['window_ms']} ms | Busy: {s['gpu_busy_ms']} ms | Idle: {s['gpu_idle_ms']} ms ({s['gpu_idle_pct']}%){rnd_info}{slice_info}{gmode_info}")
     ov_parts: list[str] = []
     if s.get("kernel_concurrency_ratio") is not None and float(s["kernel_concurrency_ratio"]) > 1.005:
         ov_parts.append(f"kernel_conc={s['kernel_concurrency_ratio']}x (sum={s.get('sum_kernel_ms')}ms)")
@@ -37,6 +38,11 @@ def _print_nsys_summary(data: dict[str, Any], top: int = 12, full: bool = False)
         ov_parts.append(f"DMA={s['dma_overlap_pct']}% hidden (exposed={s.get('exposed_dma_ms')}ms)")
     if s.get("startup_gap_ms") and float(s["startup_gap_ms"]) > 0.0:
         ov_parts.append(f"steady_idle={s.get('steady_state_idle_pct')}% (startup_gap={s['startup_gap_ms']}ms)")
+    if s.get("cupti_graph_while_overhead_ms") and float(s["cupti_graph_while_overhead_ms"]) > 0.0:
+        ov_parts.append(
+            f"CUPTI_WHILE_overhead={s['cupti_graph_while_overhead_ms']}ms ({s.get('cupti_graph_while_backedges', 0)}x back-edges; "
+            f"eff_idle={s.get('effective_gpu_idle_pct')}%; use --cuda-graph-trace=graph for exact wall-time)"
+        )
     if ov_parts:
         print(f"Overlap: {' | '.join(ov_parts)}")
     print(f"Launches: {s['total_kernel_launches']} ({s['distinct_kernels']} distinct) | H2D={s['h2d_calls']} D2H={s['d2h_calls']} D2D={s['d2d_calls']} Pageable={s['pageable_memcpy_calls']}")

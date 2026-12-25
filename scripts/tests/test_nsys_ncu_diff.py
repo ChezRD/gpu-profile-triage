@@ -1364,5 +1364,187 @@ class NsysNcuDiffTests(GpuDiagTestCase):
         self.assertGreater(h0["l1_global_ld_bytes"], 150_000_000.0)
         self.assertIn("gl_exc=8.7%", r_ncu.stdout)
 
+    def test_95_nsys_graph_trace_and_cupti_while_reentry_overhead(self) -> None:
+        """Verify coarse CUPTI_ACTIVITY_KIND_GRAPH_TRACE (--cuda-graph-trace=graph) support,
+        sound CUPTI_GRAPH_WHILE_REENTRY overhead isolation under --cuda-graph-trace=node,
+        and fail-closed rejection of real host-loop / multi-launch / sync / slow-SWITCH gaps."""
+        import sqlite3
+
+        # 1) Coarse --cuda-graph-trace=graph fixture (NO CUPTI_ACTIVITY_KIND_KERNEL table at all)
+        sql_coarse = self.td / "while_graph_coarse.sqlite"
+        c1 = sqlite3.connect(str(sql_coarse))
+        c1.executescript(
+            """
+            CREATE TABLE TARGET_INFO_GPU (name TEXT, smCount INT, maxWarpsPerSm INT, totalMemory INT, memoryBandwidth REAL);
+            CREATE TABLE StringIds (id INT, value TEXT);
+            CREATE TABLE CUPTI_ACTIVITY_KIND_GRAPH_TRACE (
+                start INT, end INT, deviceId INT, contextId INT, greenContextId INT,
+                streamId INT, correlationId INT, globalPid INT, graphId INT, graphExecId INT
+            );
+            CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME (start INT, end INT, nameId INT, correlationId INT);
+            INSERT INTO TARGET_INFO_GPU VALUES ('Test GPU', 34, 48, 16000000000, 288000000000.0);
+            INSERT INTO StringIds VALUES (1, 'cudaGraphLaunch_v10000'), (2, 'cudaStreamSynchronize');
+            -- Single autonomous 64ms conditional WHILE graph launch (CPU launch API precedes GPU start)
+            INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (900000, 950000, 1, 307), (65000000, 65050000, 2, 308);
+            INSERT INTO CUPTI_ACTIVITY_KIND_GRAPH_TRACE VALUES (1000000, 65000000, 0, 1, 0, 7, 307, 1, 1, 1);
+            """
+        )
+        c1.commit()
+        c1.close()
+
+        out_c1 = self.td / "diag_nsys_coarse.json"
+        r_c1 = run_diag("nsys", str(sql_coarse), "--out", str(out_c1))
+        d_c1 = json.loads(out_c1.read_text(encoding="utf-8"))
+        self.assertEqual(d_c1["summary"]["graph_trace_mode"], "graph")
+        self.assertAlmostEqual(d_c1["summary"]["window_ms"], 64.0, places=2)
+        self.assertAlmostEqual(d_c1["summary"]["gpu_idle_pct"], 0.0, places=2)
+        self.assertEqual(d_c1["summary"]["coarse_graph_trace_calls"], 1)
+        self.assertTrue(d_c1["gpu_autonomy"]["autonomous_pass"], d_c1["gpu_autonomy"])
+        self.assertIn("COARSE_GRAPH_TRACE", d_c1["kernels"][0]["flags"])
+        self.assertTrue(any("GRAPH_KERNELS_HIDDEN_IN_NSYS" in w for w in d_c1["warnings"]), d_c1["warnings"])
+        self.assertIn("GraphTrace=graph", r_c1.stdout)
+
+        # 2) Node-trace conditional WHILE fixture: 10 iterations inside ONE correlationId (307),
+        #    same graphId=3, back-edge (node 102 -> node 101) with 100us CUPTI reentry gap each.
+        sql_while = self.td / "while_node.sqlite"
+        c2 = sqlite3.connect(str(sql_while))
+        c2.executescript(
+            """
+            CREATE TABLE TARGET_INFO_GPU (name TEXT, smCount INT, maxWarpsPerSm INT, totalMemory INT, memoryBandwidth REAL);
+            CREATE TABLE StringIds (id INT, value TEXT);
+            CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (
+                start INT, end INT, shortName INT, demangledName INT, correlationId INT,
+                gridX INT, gridY INT, gridZ INT, blockX INT, blockY INT, blockZ INT,
+                registersPerThread INT, staticSharedMemory INT, dynamicSharedMemory INT,
+                localMemoryPerThread INT, graphId INT, graphNodeId INT
+            );
+            CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME (start INT, end INT, nameId INT, correlationId INT);
+            INSERT INTO TARGET_INFO_GPU VALUES ('Test GPU', 34, 48, 16000000000, 288000000000.0);
+            INSERT INTO StringIds VALUES (1, 'k_body_step'), (2, 'k_while_cond');
+            """
+        )
+        t = 1_000_000
+        for it in range(10):
+            # Body kernel (node 101): 300 us, cond kernel (node 102): 20 us, 100 us CUPTI back-edge gap
+            c2.execute(
+                "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?, ?, 1, 1, 307, 68, 1, 1, 128, 1, 1, 32, 0, 0, 0, 3, 101)",
+                (t, t + 300_000),
+            )
+            t += 300_000
+            c2.execute(
+                "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?, ?, 2, 2, 307, 1, 1, 1, 32, 1, 1, 16, 0, 0, 0, 3, 102)",
+                (t, t + 20_000),
+            )
+            t += 20_000
+            if it < 9:
+                t += 100_000  # 100 us CUPTI WHILE reentry gap (9x = 0.9 ms = ~22% raw idle)
+        c2.commit()
+        c2.close()
+
+        out_c2 = self.td / "diag_nsys_while.json"
+        r_c2 = run_diag("nsys", str(sql_while), "--out", str(out_c2))
+        d_c2 = json.loads(out_c2.read_text(encoding="utf-8"))
+        self.assertEqual(d_c2["summary"]["graph_trace_mode"], "node")
+        self.assertGreater(d_c2["summary"]["gpu_idle_pct"], 20.0)
+        self.assertAlmostEqual(d_c2["summary"]["cupti_graph_while_overhead_ms"], 0.9, places=2)
+        self.assertEqual(d_c2["summary"]["cupti_graph_while_backedges"], 9)
+        self.assertAlmostEqual(d_c2["summary"]["effective_gpu_idle_pct"], 0.0, places=2)
+        self.assertTrue(d_c2["gpu_autonomy"]["autonomous_pass"], d_c2["gpu_autonomy"])
+        self.assertTrue(d_c2["gpu_autonomy"]["cupti_while_overhead_adjusted"])
+        self.assertEqual(d_c2["idle_gap_chains"][0]["cause_api"], "CUPTI_GRAPH_WHILE_REENTRY")
+        self.assertTrue(d_c2["idle_gap_chains"][0]["cupti_overhead"])
+        self.assertIn("CUPTI_WHILE_overhead=0.9ms", r_c2.stdout)
+
+        # Manifest must NOT raise a false HIGH NSYS_GPU_IDLE finding for CUPTI_GRAPH_WHILE_REENTRY
+        mf_path = self.td / "diag_mf_while.json"
+        run_diag("manifest", "--nsys", str(out_c2), "--out", str(mf_path))
+        mf = json.loads(mf_path.read_text(encoding="utf-8"))
+        self.assertFalse(any(f["category"] == "NSYS_GPU_IDLE" for f in mf["findings"]), mf["findings"])
+
+        # 3) Negative soundness: distinct correlationIds per iteration (host-loop graph launches)
+        #    MUST NOT be discounted as CUPTI_GRAPH_WHILE_REENTRY and MUST FAIL gpu_autonomy.
+        sql_host = self.td / "host_loop_graph.sqlite"
+        c3 = sqlite3.connect(str(sql_host))
+        c3.executescript(
+            """
+            CREATE TABLE TARGET_INFO_GPU (name TEXT, smCount INT, maxWarpsPerSm INT, totalMemory INT, memoryBandwidth REAL);
+            CREATE TABLE StringIds (id INT, value TEXT);
+            CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (
+                start INT, end INT, shortName INT, demangledName INT, correlationId INT,
+                gridX INT, gridY INT, gridZ INT, blockX INT, blockY INT, blockZ INT,
+                registersPerThread INT, staticSharedMemory INT, dynamicSharedMemory INT,
+                localMemoryPerThread INT, graphId INT, graphNodeId INT
+            );
+            INSERT INTO TARGET_INFO_GPU VALUES ('Test GPU', 34, 48, 16000000000, 288000000000.0);
+            INSERT INTO StringIds VALUES (1, 'k_body_step'), (2, 'k_tail');
+            """
+        )
+        t = 1_000_000
+        for it in range(10):
+            corr = 500 + it  # DIFFERENT correlationId per host cudaGraphLaunch!
+            c3.execute(
+                "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?, ?, 1, 1, ?, 68, 1, 1, 128, 1, 1, 32, 0, 0, 0, 3, 101)",
+                (t, t + 300_000, corr),
+            )
+            t += 300_000
+            c3.execute(
+                "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?, ?, 2, 2, ?, 1, 1, 1, 32, 1, 1, 16, 0, 0, 0, 3, 102)",
+                (t, t + 20_000, corr),
+            )
+            t += 20_000
+            if it < 9:
+                t += 100_000
+        c3.commit()
+        c3.close()
+
+        out_c3 = self.td / "diag_nsys_host.json"
+        run_diag("nsys", str(sql_host), "--out", str(out_c3))
+        d_c3 = json.loads(out_c3.read_text(encoding="utf-8"))
+        self.assertEqual(d_c3["summary"]["cupti_graph_while_overhead_ms"], 0.0)
+        self.assertFalse(d_c3["gpu_autonomy"]["autonomous_pass"], d_c3["gpu_autonomy"])
+        self.assertIn("GPU_IDLE_GT_2PCT", " ".join(d_c3["gpu_autonomy"]["violations"]))
+
+        # 4) Negative soundness: pathological 1.5ms/iter gap (e.g. 7-way SWITCH stall) inside same correlationId
+        #    MUST NOT be discounted (> 400 us median cap) and MUST FAIL gpu_autonomy.
+        sql_sw = self.td / "slow_switch_while.sqlite"
+        c4 = sqlite3.connect(str(sql_sw))
+        c4.executescript(
+            """
+            CREATE TABLE TARGET_INFO_GPU (name TEXT, smCount INT, maxWarpsPerSm INT, totalMemory INT, memoryBandwidth REAL);
+            CREATE TABLE StringIds (id INT, value TEXT);
+            CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (
+                start INT, end INT, shortName INT, demangledName INT, correlationId INT,
+                gridX INT, gridY INT, gridZ INT, blockX INT, blockY INT, blockZ INT,
+                registersPerThread INT, staticSharedMemory INT, dynamicSharedMemory INT,
+                localMemoryPerThread INT, graphId INT, graphNodeId INT
+            );
+            INSERT INTO TARGET_INFO_GPU VALUES ('Test GPU', 34, 48, 16000000000, 288000000000.0);
+            INSERT INTO StringIds VALUES (1, 'k_body_step'), (2, 'k_while_cond');
+            """
+        )
+        t = 1_000_000
+        for it in range(6):
+            c4.execute(
+                "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?, ?, 1, 1, 307, 68, 1, 1, 128, 1, 1, 32, 0, 0, 0, 3, 101)",
+                (t, t + 300_000),
+            )
+            t += 300_000
+            c4.execute(
+                "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?, ?, 2, 2, 307, 1, 1, 1, 32, 1, 1, 16, 0, 0, 0, 3, 102)",
+                (t, t + 20_000),
+            )
+            t += 20_000
+            if it < 5:
+                t += 1_500_000  # 1.5 ms real stall -> MUST NOT be discounted
+        c4.commit()
+        c4.close()
+
+        out_c4 = self.td / "diag_nsys_sw.json"
+        run_diag("nsys", str(sql_sw), "--out", str(out_c4))
+        d_c4 = json.loads(out_c4.read_text(encoding="utf-8"))
+        self.assertEqual(d_c4["summary"]["cupti_graph_while_overhead_ms"], 0.0)
+        self.assertFalse(d_c4["gpu_autonomy"]["autonomous_pass"], d_c4["gpu_autonomy"])
+
+
 
 

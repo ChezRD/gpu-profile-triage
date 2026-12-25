@@ -145,12 +145,20 @@ def build_proof_packet(
         cap = ns.get("capture") or {}
         bimodal = bool(cap.get("bimodal"))
         s = ns.get("summary") or {}
+        extra_bits: list[str] = []
+        if s.get("cupti_graph_while_overhead_ms") and float(s["cupti_graph_while_overhead_ms"]) > 0.0:
+            extra_bits.append(
+                f"eff_idle_pct={s.get('effective_gpu_idle_pct')}% (cupti_while_overhead={s.get('cupti_graph_while_overhead_ms')}ms)"
+            )
+        if s.get("graph_trace_mode") == "graph":
+            extra_bits.append("graph_trace_mode=graph")
+        extra_s = (" " + " ".join(extra_bits)) if extra_bits else ""
         _add_gate(
             "nsys_gpu_autonomy",
             aut_ok and not bimodal,
             True,
             nsys_path,
-            f"window_ms={s.get('window_ms')} idle_pct={s.get('gpu_idle_pct')}% autonomous_pass={aut_ok} bimodal={bimodal}",
+            f"window_ms={s.get('window_ms')} idle_pct={s.get('gpu_idle_pct')}%{extra_s} autonomous_pass={aut_ok} bimodal={bimodal}",
             "nsys_gpu_autonomy: GPU autonomy violations or bimodal capture regime detected",
         )
     else:

@@ -1,10 +1,12 @@
 """Exhaustive NSYS (.nsys-rep / .sqlite) trace analyzer."""
 from __future__ import annotations
 
+import bisect
 import glob
 import re
 import shutil
 import sqlite3
+import statistics
 import subprocess
 import tempfile
 from collections import defaultdict
@@ -129,32 +131,83 @@ def analyze_nsys(
             for sid, val in conn.execute("SELECT id, value FROM StringIds"):
                 str_map[sid] = val
 
-        # 2. Load all GPU kernels
-        if not _table_exists(conn, "CUPTI_ACTIVITY_KIND_KERNEL"):
-            raise RuntimeError(f"No CUPTI_ACTIVITY_KIND_KERNEL table in {sql_path}")
+        # 2. Load all GPU kernels + optional coarse CUPTI_ACTIVITY_KIND_GRAPH_TRACE intervals
+        has_kernel_tbl = _table_exists(conn, "CUPTI_ACTIVITY_KIND_KERNEL")
+        has_graph_trace_tbl = _table_exists(conn, "CUPTI_ACTIVITY_KIND_GRAPH_TRACE")
+        if not has_kernel_tbl and not has_graph_trace_tbl:
+            raise RuntimeError(f"No CUPTI_ACTIVITY_KIND_KERNEL or CUPTI_ACTIVITY_KIND_GRAPH_TRACE table in {sql_path}")
 
-        kcols = _table_cols(conn, "CUPTI_ACTIVITY_KIND_KERNEL")
-        has_graph = "graphId" in kcols or "graphNodeId" in kcols
-        graph_expr = (
-            "COALESCE(graphId, 0) AS graphId, COALESCE(graphNodeId, 0) AS graphNodeId"
-            if ("graphId" in kcols and "graphNodeId" in kcols)
-            else "0 AS graphId, 0 AS graphNodeId"
-        )
-        local_expr = "COALESCE(localMemoryPerThread, 0) AS localMem" if "localMemoryPerThread" in kcols else "0 AS localMem"
+        raw_kernels: list[dict[str, Any]] = []
+        has_graph = False
+        if has_kernel_tbl:
+            kcols = _table_cols(conn, "CUPTI_ACTIVITY_KIND_KERNEL")
+            has_graph = "graphId" in kcols or "graphNodeId" in kcols
+            graph_expr = (
+                "COALESCE(graphId, 0) AS graphId, COALESCE(graphNodeId, 0) AS graphNodeId"
+                if ("graphId" in kcols and "graphNodeId" in kcols)
+                else "0 AS graphId, 0 AS graphNodeId"
+            )
+            local_expr = "COALESCE(localMemoryPerThread, 0) AS localMem" if "localMemoryPerThread" in kcols else "0 AS localMem"
+            for r in conn.execute(
+                f"""
+                SELECT start, end, shortName, demangledName, correlationId,
+                       gridX, gridY, gridZ, blockX, blockY, blockZ,
+                       registersPerThread, staticSharedMemory, dynamicSharedMemory,
+                       {local_expr}, {graph_expr}
+                FROM CUPTI_ACTIVITY_KIND_KERNEL
+                ORDER BY start ASC
+                """
+            ).fetchall():
+                d_row = dict(r)
+                d_row["_coarse_graph"] = False
+                d_row["_synth_name"] = ""
+                raw_kernels.append(d_row)
 
-        raw_kernels = conn.execute(
-            f"""
-            SELECT start, end, shortName, demangledName, correlationId,
-                   gridX, gridY, gridZ, blockX, blockY, blockZ,
-                   registersPerThread, staticSharedMemory, dynamicSharedMemory,
-                   {local_expr}, {graph_expr}
-            FROM CUPTI_ACTIVITY_KIND_KERNEL
-            ORDER BY start ASC
-            """
-        ).fetchall()
+        if has_graph_trace_tbl:
+            gcols = _table_cols(conn, "CUPTI_ACTIVITY_KIND_GRAPH_TRACE")
+            gid_expr = "COALESCE(graphId, 0) AS graphId" if "graphId" in gcols else "0 AS graphId"
+            gexec_expr = "COALESCE(graphExecId, 0) AS graphExecId" if "graphExecId" in gcols else "0 AS graphExecId"
+            corr_expr = "COALESCE(correlationId, 0) AS correlationId" if "correlationId" in gcols else "0 AS correlationId"
+            covered_gids = {int(r["graphId"] or 0) for r in raw_kernels if int(r["graphId"] or 0) != 0}
+            added_coarse = False
+            for gr in conn.execute(
+                f"SELECT start, end, {corr_expr}, {gid_expr}, {gexec_expr} "
+                "FROM CUPTI_ACTIVITY_KIND_GRAPH_TRACE ORDER BY start ASC"
+            ).fetchall():
+                gid = int(gr["graphId"] or 0)
+                if gid != 0 and gid in covered_gids:
+                    continue
+                gexec = int(gr["graphExecId"] or 0)
+                gname = f"cudaGraphExec[graphId={gid}]" if gid else f"cudaGraphExec[execId={gexec}]"
+                raw_kernels.append({
+                    "start": int(gr["start"]),
+                    "end": int(gr["end"]),
+                    "shortName": -1,
+                    "demangledName": -1,
+                    "correlationId": int(gr["correlationId"] or 0),
+                    "gridX": 0, "gridY": 0, "gridZ": 0,
+                    "blockX": 0, "blockY": 0, "blockZ": 0,
+                    "registersPerThread": 0,
+                    "staticSharedMemory": 0,
+                    "dynamicSharedMemory": 0,
+                    "localMem": 0,
+                    "graphId": gid,
+                    "graphNodeId": 0,
+                    "_coarse_graph": True,
+                    "_synth_name": gname,
+                })
+                added_coarse = True
+            if added_coarse:
+                has_graph = True
+                raw_kernels.sort(key=lambda r: r["start"])
 
         if not raw_kernels:
-            raise RuntimeError(f"0 kernel launches recorded in {sql_path}")
+            raise RuntimeError(f"0 kernel or graph trace launches recorded in {sql_path}")
+
+        def _row_dem_name(r: dict[str, Any]) -> str:
+            if r["_coarse_graph"]:
+                return str(r["_synth_name"])
+            return str_map.get(r["demangledName"], "") or str_map.get(r["shortName"], "unknown")
 
         t0_global = raw_kernels[0]["start"]
         t1_global = max(r["end"] for r in raw_kernels)
@@ -166,7 +219,7 @@ def analyze_nsys(
         detected_init_kernel: str | None = None
         init_re = re.compile(r"(?:^|_)(?:repack|unpack_weights|init_weights|load_weights|quantize_weights)", re.I)
         for r in raw_kernels:
-            nm = str_map.get(r["demangledName"], "") or str_map.get(r["shortName"], "")
+            nm = _row_dem_name(r)
             if init_re.search(short_kernel_name(nm)):
                 detected_init_kernel = short_kernel_name(nm)
 
@@ -179,7 +232,7 @@ def analyze_nsys(
             matched_end = None
             matched_name = None
             for r in raw_kernels:
-                nm = str_map.get(r["demangledName"], "") or str_map.get(r["shortName"], "")
+                nm = _row_dem_name(r)
                 if pat.search(nm):
                     matched_end = r["end"]
                     matched_name = short_kernel_name(nm)
@@ -271,15 +324,23 @@ def analyze_nsys(
         sm_count = gpu_info["sm_count"]
 
         k_agg: dict[str, dict[str, Any]] = {}
-        gpu_events: list[tuple[int, int, str]] = []
-        for r in kernels:
-            dem = str_map.get(r["demangledName"], "") or str_map.get(r["shortName"], "unknown")
-            sname = short_kernel_name(dem)
+        # (start, end, sname, graphId, graphNodeId, correlationId, is_coarse_graph)
+        gpu_events: list[tuple[int, int, str, int, int, int, bool]] = []
+        node_first_idx: dict[tuple[int, int, int], int] = {}
+        for k_idx, r in enumerate(kernels):
+            dem = _row_dem_name(r)
+            sname = dem if r["_coarse_graph"] else short_kernel_name(dem)
             dur_ns = max(0, r["end"] - r["start"])
             grid = int(r["gridX"] * r["gridY"] * r["gridZ"])
             block = int(r["blockX"] * r["blockY"] * r["blockZ"])
-            is_graph = (r["graphId"] != 0) or (r["graphNodeId"] != 0)
-            gpu_events.append((r["start"], r["end"], sname))
+            is_coarse = bool(r["_coarse_graph"])
+            gid = int(r["graphId"] or 0)
+            nid = int(r["graphNodeId"] or 0)
+            corr = int(r["correlationId"] or 0)
+            is_graph_node = (not is_coarse) and ((gid != 0) or (nid != 0))
+            if is_graph_node and gid > 0 and nid > 0:
+                node_first_idx.setdefault((gid, corr, nid), k_idx)
+            gpu_events.append((r["start"], r["end"], sname, gid, nid, corr, is_coarse))
 
             ent = k_agg.get(dem)
             if ent is None:
@@ -298,6 +359,7 @@ def analyze_nsys(
                     "dyn_smem_max": int(r["dynamicSharedMemory"] or 0),
                     "local_mem_max": int(r["localMem"] or 0),
                     "graph_calls": 0,
+                    "coarse_graph_calls": 0,
                     "host_calls": 0,
                 }
                 k_agg[dem] = ent
@@ -315,7 +377,9 @@ def analyze_nsys(
                 ent["dyn_smem_max"] = int(r["dynamicSharedMemory"])
             if r["localMem"] > ent["local_mem_max"]:
                 ent["local_mem_max"] = int(r["localMem"])
-            if is_graph:
+            if is_coarse:
+                ent["coarse_graph_calls"] += 1
+            elif is_graph_node:
                 ent["graph_calls"] += 1
             else:
                 ent["host_calls"] += 1
@@ -360,14 +424,18 @@ def analyze_nsys(
         # Build event lookup for gap endpoints
         gpu_events.sort(key=lambda x: x[0])
         ev_starts = [e[0] for e in gpu_events]
-
-        import bisect
         rt_starts = [c[0] for c in runtime_calls]
 
         gap_thresh_ns = int(gap_us * 1e3)
-        gap_chains: dict[tuple[str, str], dict[str, Any]] = {}
         total_flagged_gap_ns = 0
         flagged_gap_count = 0
+
+        # Two-pass gap classification so repeated single-launch conditional-WHILE back-edges
+        # (`same graphId > 0`, `same correlationId`, cycle `first_idx[next] <= first_idx[prev]`,
+        # zero overlapping host runtime APIs, `>= 3` repeats, median <= 400 us) are accurately
+        # attributed to CUPTI `--cuda-graph-trace=node` instrumentation rather than CPU bubbles.
+        raw_gap_records: list[dict[str, Any]] = []
+        backedge_candidates: dict[tuple[int, int, int, int], list[int]] = defaultdict(list)
 
         for idx in range(len(merged) - 1):
             gs = merged[idx][1]
@@ -380,8 +448,26 @@ def analyze_nsys(
 
             # Next kernel starting at/near ge
             pos_next = bisect.bisect_left(ev_starts, ge - 1000)
-            next_k = gpu_events[pos_next][2] if pos_next < len(gpu_events) else "end_of_trace"
-            prev_k = gpu_events[pos_next - 1][2] if pos_next > 0 else "start_of_trace"
+            next_ev = gpu_events[pos_next] if pos_next < len(gpu_events) else None
+            next_k = next_ev[2] if next_ev is not None else "end_of_trace"
+            # Find the kernel ending closest to gs (handle overlapping concurrent streams)
+            prev_ev = None
+            scan = min(pos_next - 1, len(gpu_events) - 1)
+            best_end_diff = 10_000_000
+            checked = 0
+            while scan >= 0 and checked < 16:
+                cand = gpu_events[scan]
+                diff_end = abs(cand[1] - gs)
+                if diff_end < best_end_diff:
+                    best_end_diff = diff_end
+                    prev_ev = cand
+                    if diff_end <= 1000:
+                        break
+                scan -= 1
+                checked += 1
+            if prev_ev is None and pos_next > 0:
+                prev_ev = gpu_events[pos_next - 1]
+            prev_k = prev_ev[2] if prev_ev is not None else "start_of_trace"
 
             # Find overlapping runtime APIs inside [gs - 20us, ge + 5us]
             rt_i = bisect.bisect_left(rt_starts, gs - 20_000)
@@ -392,22 +478,73 @@ def analyze_nsys(
                     if api_nm not in apis_seen:
                         apis_seen.append(api_nm)
                 rt_i += 1
-            cause = "+".join(apis_seen[:2]) if apis_seen else "CPU_OR_LAUNCH_GAP"
-            key = (cause, next_k)
+
+            ekey: tuple[int, int, int, int] | None = None
+            if (
+                not apis_seen
+                and prev_ev is not None
+                and next_ev is not None
+                and not prev_ev[6]
+                and not next_ev[6]
+                and abs(prev_ev[1] - gs) <= 1000
+                and abs(next_ev[0] - ge) <= 1000
+                and prev_ev[3] > 0
+                and prev_ev[3] == next_ev[3]
+                and prev_ev[5] == next_ev[5]
+                and prev_ev[4] > 0
+                and next_ev[4] > 0
+            ):
+                p_first = node_first_idx.get((prev_ev[3], prev_ev[5], prev_ev[4]))
+                n_first = node_first_idx.get((next_ev[3], next_ev[5], next_ev[4]))
+                if p_first is not None and n_first is not None and n_first <= p_first:
+                    ekey = (prev_ev[3], prev_ev[5], prev_ev[4], next_ev[4])
+                    backedge_candidates[ekey].append(gdur)
+
+            raw_gap_records.append({
+                "gdur": gdur,
+                "apis_seen": apis_seen,
+                "next_k": next_k,
+                "prev_k": prev_k,
+                "ekey": ekey,
+            })
+
+        verified_while_backedges: set[tuple[int, int, int, int]] = set()
+        for ekey, durs_ns in backedge_candidates.items():
+            if len(durs_ns) >= 3 and (statistics.median(durs_ns) / 1e3) <= 400.0:
+                verified_while_backedges.add(ekey)
+
+        cupti_while_overhead_ns = 0
+        cupti_while_backedge_count = 0
+        gap_chains: dict[tuple[str, str], dict[str, Any]] = {}
+        for rec in raw_gap_records:
+            gdur = rec["gdur"]
+            is_while_cupti = rec["ekey"] is not None and rec["ekey"] in verified_while_backedges
+            if is_while_cupti:
+                cupti_while_overhead_ns += gdur
+                cupti_while_backedge_count += 1
+                cause = "CUPTI_GRAPH_WHILE_REENTRY"
+            else:
+                cause = "+".join(rec["apis_seen"][:2]) if rec["apis_seen"] else "CPU_OR_LAUNCH_GAP"
+            key = (cause, rec["next_k"])
             ent = gap_chains.get(key)
             if ent is None:
                 ent = {
                     "cause_api": cause,
-                    "next_kernel": next_k,
-                    "sample_prev_kernel": prev_k,
+                    "next_kernel": rec["next_k"],
+                    "sample_prev_kernel": rec["prev_k"],
                     "count": 0,
                     "total_ms": 0.0,
                     "max_us": 0.0,
+                    "cupti_overhead": is_while_cupti,
                 }
                 gap_chains[key] = ent
             ent["count"] += 1
             ent["total_ms"] += gdur / 1e6
             ent["max_us"] = max(ent["max_us"], gdur / 1e3)
+
+        effective_idle_ns = max(0, idle_ns - cupti_while_overhead_ns)
+        effective_window_ns = max(1, window_ns - cupti_while_overhead_ns)
+        effective_idle_pct = round(100.0 * effective_idle_ns / effective_window_ns, 2)
 
         # Format sorted kernel list with flags
         total_kern_ns = max(1, sum(e["total_ns"] for e in k_agg.values()))
@@ -430,7 +567,9 @@ def analyze_nsys(
             if ban_re and ban_re.search(e["demangled_name"]):
                 flags.append("BANNED_PATTERN")
             avg_us_val = (e["total_ns"] / max(1, e["calls"])) / 1e3
-            if has_graph and e["host_calls"] > 0 and e["graph_calls"] == 0 and e["calls"] >= 5:
+            if e["coarse_graph_calls"] > 0:
+                flags.append("COARSE_GRAPH_TRACE")
+            if has_graph and e["host_calls"] > 0 and e["graph_calls"] == 0 and e["coarse_graph_calls"] == 0 and e["calls"] >= 5:
                 flags.append("UNGRAPHED_HOST_LAUNCH")
             if e["grid_max"] >= 2048 and e["calls"] >= 20 and avg_us_val < 25.0:
                 flags.append(f"LARGE_GRID_LAUNCH_BOUNDARY(grid={e['grid_max']},avg={avg_us_val:.1f}us)")
@@ -507,12 +646,25 @@ def analyze_nsys(
                         nsys_rules_out[rule] = {"count": len(arr), "sample": arr[:5]}
 
         total_graph_kernel_calls = sum(e["graph_calls"] for e in k_agg.values())
+        total_coarse_graph_calls = sum(e["coarse_graph_calls"] for e in k_agg.values())
+        graph_trace_mode = (
+            "graph"
+            if total_coarse_graph_calls > 0 and total_graph_kernel_calls == 0
+            else ("node" if total_graph_kernel_calls > 0 else ("mixed" if total_coarse_graph_calls > 0 else "none"))
+        )
         trace_warnings: list[str] = []
-        if graph_launch_api_calls > 0 and total_graph_kernel_calls == 0:
-            trace_warnings.append(
-                f"GRAPH_KERNELS_HIDDEN_IN_NSYS: {graph_launch_api_calls} cudaGraphLaunch API calls detected but 0 graph kernel nodes recorded. "
-                "Re-profile with `--cuda-graph-trace=node` (or graph disabled) so inner kernels are visible."
-            )
+        if (graph_launch_api_calls > 0 or total_coarse_graph_calls > 0) and total_graph_kernel_calls == 0:
+            if total_coarse_graph_calls > 0:
+                trace_warnings.append(
+                    f"GRAPH_KERNELS_HIDDEN_IN_NSYS: coarse graph trace recorded "
+                    f"({total_coarse_graph_calls} CUPTI_ACTIVITY_KIND_GRAPH_TRACE interval(s), {graph_launch_api_calls} in-window cudaGraphLaunch API call(s), 0 inner kernel nodes). "
+                    "Wall-time and GPU autonomy are exact; re-profile with `--cuda-graph-trace=node` for per-kernel breakdown."
+                )
+            else:
+                trace_warnings.append(
+                    f"GRAPH_KERNELS_HIDDEN_IN_NSYS: {graph_launch_api_calls} cudaGraphLaunch API calls detected but 0 graph kernel nodes recorded. "
+                    "Re-profile with `--cuda-graph-trace=node` (or graph disabled) so inner kernels are visible."
+                )
         if alloc_free_api_calls > 0:
             init_hint = (
                 f" Hint: detected init/repack kernel `{detected_init_kernel}` — re-run with `--auto-decode` or `--after-kernel {detected_init_kernel}` to isolate steady-state decode."
@@ -549,7 +701,7 @@ def analyze_nsys(
             )
         tiny_entries = [
             e for e in k_agg.values()
-            if e["grid_max"] <= 128 and ((e["total_ns"] / max(1, e["calls"])) / 1e3) < 15.0
+            if e["coarse_graph_calls"] == 0 and e["grid_max"] <= 128 and ((e["total_ns"] / max(1, e["calls"])) / 1e3) < 15.0
         ]
         tiny_launches = sum(e["calls"] for e in tiny_entries)
         tiny_ms = sum(e["total_ns"] for e in tiny_entries) / 1e6
@@ -589,8 +741,15 @@ def analyze_nsys(
             autonomy_violations.append(f"MULTI_D2H_IN_WINDOW({s_d2h})")
         if alloc_free_api_calls > 0:
             autonomy_violations.append(f"ALLOC_FREE_IN_WINDOW({alloc_free_api_calls})")
-        if (100.0 * idle_ns / window_ns) > 2.0:
-            autonomy_violations.append(f"GPU_IDLE_GT_2PCT({100.0 * idle_ns / window_ns:.2f}%)")
+        raw_idle_pct = 100.0 * idle_ns / window_ns
+        checked_idle_pct = effective_idle_pct if cupti_while_overhead_ns > 0 else raw_idle_pct
+        if checked_idle_pct > 2.0:
+            if cupti_while_overhead_ns > 0:
+                autonomy_violations.append(
+                    f"GPU_IDLE_GT_2PCT(eff={effective_idle_pct:.2f}%,raw={raw_idle_pct:.2f}%)"
+                )
+            else:
+                autonomy_violations.append(f"GPU_IDLE_GT_2PCT({raw_idle_pct:.2f}%)")
         if graph_launch_api_calls > 10:
             autonomy_violations.append(f"HOST_PER_STEP_GRAPH_LAUNCH({graph_launch_api_calls}x)")
         sync_calls_cnt = sum(v["calls"] for k, v in sync_summary.items() if "Synchronize" in k)
@@ -602,7 +761,12 @@ def analyze_nsys(
             "window_wall_ms": round(window_ns / 1e6, 3),
             "gpu_busy_ms": round(busy_ns / 1e6, 3),
             "gpu_idle_ms": round(idle_ns / 1e6, 3),
-            "gpu_idle_pct": round(100.0 * idle_ns / window_ns, 2),
+            "gpu_idle_pct": round(raw_idle_pct, 2),
+            "effective_gpu_idle_ms": round(effective_idle_ns / 1e6, 3),
+            "effective_gpu_idle_pct": effective_idle_pct,
+            "cupti_graph_while_overhead_ms": round(cupti_while_overhead_ns / 1e6, 3),
+            "cupti_graph_while_backedges": cupti_while_backedge_count,
+            "graph_trace_mode": graph_trace_mode,
             "startup_gap_ms": round(startup_gap_ns / 1e6, 3),
             "steady_state_idle_pct": round(100.0 * steady_idle_ns / window_ns, 2),
             "sum_kernel_ms": round(sum_kernel_ns / 1e6, 3),
@@ -614,6 +778,7 @@ def analyze_nsys(
             "distinct_kernels": len(k_agg),
             "graph_launch_api_calls": graph_launch_api_calls,
             "graph_kernel_calls": total_graph_kernel_calls,
+            "coarse_graph_trace_calls": total_coarse_graph_calls,
             "alloc_free_api_calls": alloc_free_api_calls,
             "flagged_gaps_count": flagged_gap_count,
             "flagged_gaps_ms": round(total_flagged_gap_ns / 1e6, 3),
@@ -629,15 +794,21 @@ def analyze_nsys(
             summary_obj["busy_ms_per_round"] = round((busy_ns / 1e6) / rounds, 3)
             summary_obj["idle_ms_per_round"] = round((idle_ns / 1e6) / rounds, 3)
 
+        autonomy_obj: dict[str, Any] = {
+            "autonomous_pass": len(autonomy_violations) == 0,
+            "violations": autonomy_violations,
+        }
+        if cupti_while_overhead_ns > 0:
+            autonomy_obj["cupti_while_overhead_adjusted"] = True
+            autonomy_obj["cupti_while_overhead_ms"] = round(cupti_while_overhead_ns / 1e6, 3)
+            autonomy_obj["effective_gpu_idle_pct"] = effective_idle_pct
+
         result = {
             "kind": "nsys",
             "source": str(input_path),
             "gpu": gpu_info,
             "warnings": trace_warnings,
-            "gpu_autonomy": {
-                "autonomous_pass": len(autonomy_violations) == 0,
-                "violations": autonomy_violations,
-            },
+            "gpu_autonomy": autonomy_obj,
             "summary": summary_obj,
             "kernels": kernels_out,
             "idle_gap_chains": sorted_gaps[:40],

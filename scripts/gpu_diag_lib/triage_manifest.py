@@ -77,7 +77,10 @@ def build_manifest(
                 f"PCIe traffic in window: H2D={s.get('h2d_calls', 0)}, D2H={s.get('d2h_calls', 0)}, pageable={s.get('pageable_memcpy_calls', 0)}",
                 {"memcpy_summary": nsys_data.get("memcpy_summary", [])[:8]},
             )
-        raw_gaps = [g for g in nsys_data.get("idle_gap_chains", []) if g["total_ms"] >= min_gap_ms]
+        raw_gaps = [
+            g for g in nsys_data.get("idle_gap_chains", [])
+            if g["total_ms"] >= min_gap_ms and not g.get("cupti_overhead")
+        ]
         if group_similar and raw_gaps:
             by_cause: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for g in raw_gaps:
