@@ -145,7 +145,7 @@ gpu-profile-triage/
 ├── assets/             # Header banner & workflow diagram (SVG)
 ├── docker/             # Faial + CUDA 12.4 / 13.4 Dockerfiles & shims
 ├── references/         # 367 recipes, index, diagnosis matrix & lever tables
-└── scripts/            # gpu_diag.py, agy_triage_guard.py, gpu_diag_lib/, 82-test suite
+└── scripts/            # gpu_diag.py, agy_triage_guard.py, gpu_diag_lib/, tests/ (99-test suite)
 ```
 
 </details>

@@ -1,0 +1,1222 @@
+"""Domain test module: NsysNcuDiffTests."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+
+from tests.helpers import (
+    DIAG,
+    GpuDiagTestCase,
+    _detect_local_gpu_arch,
+    run_diag,
+)
+
+
+class NsysNcuDiffTests(GpuDiagTestCase):
+    # 1. env-check
+    def test_01_env_check_live(self) -> None:
+        res = run_diag("env-check")
+        data = json.loads(res.stdout)
+        self.assertEqual(data["kind"], "env_check")
+        self.assertIn("quiet_box_ok", data)
+        self.assertIsInstance(data["gpus"], list)
+        self.assertIn("thp_enabled", data)
+        self.assertIn("perf_event_paranoid", data)
+        if _detect_local_gpu_arch() is not None:
+            self.assertGreaterEqual(len(data["gpus"]), 1)
+            self.assertIn("name", data["gpus"][0])
+
+    # 5. NCU CSV parsing (wide raw + long details + localized commas + multi-file + all classifiers)
+    def test_05_ncu_csv_formats_and_all_classifiers(self) -> None:
+        # Wide-format (--page raw --csv) triggering multiple classifiers
+        raw_csv = self.td / "raw.csv"
+        cols = [
+            "ID", "Kernel Name", "Grid Size", "Block Size", "CC",
+            "gpu__time_duration.sum",
+            "sm__throughput.avg.pct_of_peak_sustained_elapsed",
+            "gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed",
+            "gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed",
+            "sm__pipe_tensor_cycles_active_v2.avg.pct_of_peak_sustained_active",
+            "sm__inst_executed_pipe_fma.avg.pct_of_peak_sustained_active",
+            "sm__pipe_fp64_cycles_active.avg.pct_of_peak_sustained_active",
+            "lts__t_sector_hit_rate.pct",
+            "l1tex__t_sector_hit_rate.pct",
+            "launch__waves_per_multiprocessor",
+            "device__attribute_multiprocessor_count",
+            "sm__maximum_warps_per_active_cycle_pct",
+            "sm__warps_active.avg.pct_of_peak_sustained_active",
+            "smsp__sass_inst_executed_op_local_ld.sum",
+            "smsp__sass_inst_executed_op_local_st.sum",
+            "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum",
+            "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum",
+            "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum",
+            "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum",
+            "smsp__sass_average_data_bytes_per_sector_mem_global_op_st.ratio",
+            "smsp__average_warps_issue_stalled_mio_throttle_per_issue_active.ratio",
+            "smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio",
+            "smsp__average_warps_issue_stalled_short_scoreboard_per_issue_active.ratio",
+            "smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio",
+            "pmsampling:sm__inst_executed_pipe_xu_realtime.avg.pct_of_peak_sustained_elapsed",
+            "launch__registers_per_thread",
+        ]
+        units = [
+            "", "", "", "", "", "us", "%", "%", "%", "%", "%", "%", "%", "%",
+            "", "", "%", "%", "inst", "inst", "", "", "sector", "", "byte/sector",
+            "inst", "inst", "inst", "inst", "%", "register/thread",
+        ]
+        row1 = [
+            "0", "void k_kitchen_sink<128>(int*)", "(16, 1, 1)", "(256, 1, 1)", "8.9",
+            "123,45", "18,5", "12,0", "14,0", "2,0", "45,0", "1,5", "20,0", "15,0",
+            "0,25", "34", "75,0", "20,0", "50", "10", "25000", "5000", "2400", "100", "8,0",
+            "2,4", "8,5", "3,2", "2,8", "30,0", "136",
+        ]
+        raw_csv.write_text(
+            ",".join(f'"{c}"' for c in cols) + "\n"
+            + ",".join(f'"{u}"' for u in units) + "\n"
+            + ",".join(f'"{v}"' for v in row1) + "\n",
+            encoding="utf-8",
+        )
+
+        # Long-format (--page details --csv) with Gbyte/s Memory Throughput (must NOT trigger L2_REUSE_DOMINANT falsely!)
+        det_csv = self.td / "details.csv"
+        det_csv.write_text(
+            '"ID","Kernel Name","Grid Size","Block Size","CC","Metric Name","Metric Unit","Metric Value","Rule Name","Rule Type","Rule Description","Estimated Speedup"\n'
+            '"0","void k_bw_clean(int*)","(128, 1, 1)","(256, 1, 1)","8.9","Duration","us","250,0","","","",\n'
+            '"0","void k_bw_clean(int*)","(128, 1, 1)","(256, 1, 1)","8.9","DRAM Throughput","%","85,5","","","",\n'
+            '"0","void k_bw_clean(int*)","(128, 1, 1)","(256, 1, 1)","8.9","Memory Throughput","Gbyte/s","240,0","","","",\n'
+            '"0","void k_bw_clean(int*)","(128, 1, 1)","(256, 1, 1)","8.9","L2 Hit Rate","%","70,0","","","",\n'
+            '"0","void k_bw_clean(int*)","(128, 1, 1)","(256, 1, 1)","8.9","Achieved Occupancy","%","62,5","","","",\n'
+            '"0","void k_bw_clean(int*)","(128, 1, 1)","(256, 1, 1)","8.9","Theoretical Occupancy","%","75,0","","","",\n'
+            '"0","void k_bw_clean(int*)","(128, 1, 1)","(256, 1, 1)","8.9","Registers Per Thread","register/thread","48","","","",\n'
+            '"0","void k_bw_clean(int*)","(128, 1, 1)","(256, 1, 1)","8.9","","","","SOLBottleneck","OPT","Memory bound kernel","15,2"\n',
+            encoding="utf-8",
+        )
+
+        ncu_out = self.td / "diag_ncu_merged.json"
+        res = run_diag("ncu", str(raw_csv), str(det_csv), "--out", str(ncu_out))
+        data = json.loads(ncu_out.read_text(encoding="utf-8"))
+        self.assertEqual(data["kernel_count"], 2)
+        by_name = {k["short_name"]: k for k in data["kernels"]}
+
+        # Check all classifiers fired on k_kitchen_sink
+        ks = by_name["k_kitchen_sink<128>"]
+        pats = {d["pattern"] for d in ks["diagnoses"]}
+        for expected in (
+            "SPILL_BOUND", "SM_STARVED", "TILE_QUANTIZATION_SUSPECT", "SMEM_BANK_CONFLICTS",
+            "MIO_THROTTLED", "MEMORY_LATENCY_BOUND", "UNCOALESCED_GLOBAL_LD", "SPARSE_GLOBAL_ST",
+            "BARRIER_BOUND", "SFU_OR_EPILOGUE_BOUND", "FP_PIPELINE_VIOLATION", "OCCUPANCY_GAP_STALL_OR_TAIL",
+        ):
+            self.assertIn(expected, pats, f"Missing classifier {expected} in {pats}")
+        self.assertAlmostEqual(ks["headline"]["duration_us"], 123.45, places=2)
+        self.assertEqual(ks["headline"]["regs_per_thread"], 136)
+        self.assertAlmostEqual(ks["headline"]["achieved_occ_pct"], 20.0, places=1)
+        self.assertAlmostEqual(ks["headline"]["theoretical_occ_pct"], 75.0, places=1)
+
+        # Check k_bw_clean did NOT misread Memory Throughput (240 Gbyte/s) as 240%
+        kbw = by_name["k_bw_clean"]
+        self.assertIsNone(kbw["headline"]["mem_pct"])
+        self.assertNotIn("L2_REUSE_DOMINANT", {d["pattern"] for d in kbw["diagnoses"]})
+        self.assertIn("MEMORY_BW_BOUND", {d["pattern"] for d in kbw["diagnoses"]})
+        self.assertEqual(len(kbw["ncu_rules"]), 1)
+        self.assertIn("occ=62.5/75.0% regs=48", res.stdout)
+
+        # Check --kernel filter
+        res_filt = run_diag("ncu", str(raw_csv), str(det_csv), "--kernel", "k_bw_clean")
+        self.assertIn("1 kernels", res_filt.stdout)
+        self.assertNotIn("k_kitchen_sink", res_filt.stdout)
+
+    # 6. Full LIVE GPU silicon test: nvcc + nsys + ncu -> manifest -> headroom -> advise -> scaffold -> check-coverage -> show
+    @unittest.skipUnless(
+        shutil.which("nvcc") and shutil.which("nsys") and shutil.which("ncu"),
+        "Requires nvcc, nsys, and ncu on GPU host",
+    )
+    def test_06_live_silicon_nsys_ncu_full_pipeline(self) -> None:
+        gpu_arch = _detect_local_gpu_arch()
+        if not gpu_arch:
+            self.skipTest("No live NVIDIA GPU detected")
+        src_dir = self.td / "live_src"
+        src_dir.mkdir()
+        cu_path = src_dir / "bench.cu"
+        cu_path.write_text(
+            "#include <cuda_runtime.h>\n"
+            "__global__ void k_vec_int(int32_t* a, int n) {\n"
+            "    int i = blockIdx.x * blockDim.x + threadIdx.x;\n"
+            "    if (i < n) a[i] = a[i] * 3 + 7;\n"
+            "}\n"
+            "int main() {\n"
+            "    const int N = 1 << 16;\n"
+            "    int32_t *d_a = nullptr;\n"
+            "    int32_t h_out = 0;\n"
+            "    cudaMalloc(&d_a, N * sizeof(int32_t));\n"
+            "    cudaStream_t st; cudaStreamCreate(&st);\n"
+            "    cudaGraph_t g; cudaGraphExec_t ge;\n"
+            "    cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal);\n"
+            "    for (int r = 0; r < 4; ++r) k_vec_int<<<256, 256, 0, st>>>(d_a, N);\n"
+            "    cudaStreamEndCapture(st, &g);\n"
+            "    cudaGraphInstantiate(&ge, g, 0);\n"
+            "    for (int i = 0; i < 4; ++i) cudaGraphLaunch(ge, st);\n"
+            "    cudaMemcpyAsync(&h_out, d_a, sizeof(int32_t), cudaMemcpyDeviceToHost, st);\n"
+            "    cudaStreamSynchronize(st);\n"
+            "    cudaGraphExecDestroy(ge); cudaGraphDestroy(g); cudaStreamDestroy(st); cudaFree(d_a);\n"
+            "    return h_out & 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        exe = self.td / "bench"
+        subprocess.check_call(["nvcc", f"-arch={gpu_arch}", "-lineinfo", str(cu_path), "-o", str(exe)])
+
+        env = os.environ.copy()
+        env["LC_ALL"] = "C"
+
+        # 6a. Real NSYS capture with --cuda-graph-trace=node
+        nsys_base = self.td / "trace"
+        subprocess.check_call(
+            ["nsys", "profile", "--trace=cuda,nvtx,osrt", "--cuda-graph-trace=node",
+             "--force-overwrite=true", "-o", str(nsys_base), str(exe)],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        nsys_rep = nsys_base.with_suffix(".nsys-rep")
+        self.assertTrue(nsys_rep.is_file())
+        diag_nsys = self.td / "diag_nsys.json"
+        res_ns = run_diag("nsys", str(nsys_rep), "--rounds", "4", "--out", str(diag_nsys))
+        ns_data = json.loads(diag_nsys.read_text(encoding="utf-8"))
+        self.assertEqual(ns_data["kind"], "nsys")
+        self.assertGreater(ns_data["summary"]["window_ms"], 0.0)
+        self.assertEqual(ns_data["summary"]["window_wall_ms"], ns_data["summary"]["window_ms"])
+        self.assertEqual(ns_data["summary"]["rounds"], 4)
+        self.assertIn("ms_per_round", ns_data["summary"])
+        self.assertGreaterEqual(ns_data["summary"]["total_kernel_launches"], 16)
+        self.assertIn("k_vec_int", res_ns.stdout)
+
+        # 6b. Real NCU capture via passwordless sudo -n ncu
+        sys.path.insert(0, str(DIAG.parent))
+        from gpu_diag_lib.common import find_nvidia_bin_optional
+        ncu_bin = find_nvidia_bin_optional("ncu")
+        if not ncu_bin:
+            self.skipTest("ncu not installed")
+        ncu_base = self.td / "ncu_rep"
+        ncu_proc = subprocess.run(
+            ["sudo", "-n", ncu_bin, "--set", "full", "--apply-rules", "yes",
+             "--graph-profiling", "node", "-c", "1", "-o", str(ncu_base), str(exe)],
+            env=env, capture_output=True, text=True,
+        )
+        if ncu_proc.returncode != 0:
+            self.skipTest(f"sudo -n {ncu_bin} unavailable: {ncu_proc.stderr[:200]}")
+
+        # Pass unexpanded glob ending in .ncu-rep (testing bash-fallback glob + .ncu-rep -> .ncu-repz resolution!)
+        diag_ncu = self.td / "diag_ncu.json"
+        res_ncu = run_diag("ncu", str(self.td / "ncu_*.ncu-rep"), "--out", str(diag_ncu))
+        ncu_data = json.loads(diag_ncu.read_text(encoding="utf-8"))
+        self.assertEqual(ncu_data["kernel_count"], 1)
+        k0 = ncu_data["kernels"][0]
+        self.assertEqual(k0["short_name"], "k_vec_int")
+        self.assertGreater(k0["headline"]["duration_us"], 0.0)
+        self.assertIsNotNone(k0["headline"]["dram_pct"])
+        self.assertIsNotNone(k0["headline"]["achieved_occ_pct"])
+        self.assertIsNotNone(k0["headline"]["regs_per_thread"])
+        self.assertGreaterEqual(len(k0["ncu_rules"]), 2)
+        self.assertIn("occ=", res_ncu.stdout)
+
+        # 6c. Real audit on binary + source
+        diag_audit = self.td / "diag_audit.json"
+        run_diag("audit", "--binary", str(exe), "--src-dir", str(src_dir), "--strict-int", "--out", str(diag_audit))
+
+        # 6d. Manifest (grouped + --raw)
+        diag_mf = self.td / "diag_manifest.json"
+        run_diag("manifest", "--nsys", str(diag_nsys), "--ncu", str(diag_ncu), "--audit", str(diag_audit), "--out", str(diag_mf))
+        mf = json.loads(diag_mf.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(mf["finding_count"], 1)
+        self.assertTrue(mf["manifest_sha256"])
+
+        diag_mf_raw = self.td / "diag_manifest_raw.json"
+        run_diag("manifest", "--nsys", str(diag_nsys), "--ncu", str(diag_ncu), "--raw", "--out", str(diag_mf_raw))
+        self.assertGreaterEqual(json.loads(diag_mf_raw.read_text())["finding_count"], mf["finding_count"])
+
+        # 6e. Headroom 4-bucket conservation check
+        diag_hr = self.td / "diag_headroom.json"
+        run_diag(
+            "headroom", "--nsys", str(diag_nsys), "--ncu", str(diag_ncu),
+            "--bytes-per-round", "0.002", "--bw-gb-s", "250.0", "--out", str(diag_hr),
+        )
+        hr = json.loads(diag_hr.read_text(encoding="utf-8"))
+        total_4b = hr["physical_floor_ms"] + hr["kernel_excess_ms"] + hr["idle_overhead_ms"] + hr["unattributed_ms"]
+        self.assertAlmostEqual(total_4b, hr["reference_ms"], delta=0.05)
+
+        # 6f. Advise across all 4 input kinds (manifest, nsys, ncu, audit)
+        diag_adv = self.td / "diag_advice.json"
+        res_adv = run_diag("advise", str(diag_mf), "--backend", "cuda", "--headroom", str(diag_hr), "--out", str(diag_adv))
+        self.assertIn("recipes --read", res_adv.stdout)
+        adv = json.loads(diag_adv.read_text(encoding="utf-8"))
+        self.assertIn(adv["decision"], ("CONTINUE", "DIAGNOSE", "PIVOT", "STOP"))
+        for extra_in in (diag_nsys, diag_ncu, diag_audit):
+            r_x = run_diag("advise", str(extra_in), "--backend", "cuda")
+            self.assertIn("Decision:", r_x.stdout)
+
+        # 6g. scaffold-response -> check-coverage (fail on TODO_FILL, fail on tampered SHA, pass when filled)
+        resp_path = self.td / "diag_response.json"
+        run_diag("scaffold-response", str(diag_mf), "--out", str(resp_path))
+        r_fail_todo = run_diag("check-coverage", str(diag_mf), str(resp_path), check=False)
+        self.assertEqual(r_fail_todo.returncode, 1)
+        self.assertFalse(json.loads(r_fail_todo.stdout)["passed"])
+
+        resp = json.loads(resp_path.read_text(encoding="utf-8"))
+        resp["floor_formula"] = "bytes / 250 GB/s = 0.008 ms/round"
+        for d in resp["dispositions"]:
+            d["verdict"] = "FIX_NOW"
+            d["root_cause"] = "Verified from live silicon trace and NCU counters"
+            d["plan_item"] = "Step 1: fuse loop and eliminate launch gap"
+            d["evidence"] = f"Measured in {d['id']} on live GPU"
+        resp_path.write_text(json.dumps(resp, indent=2), encoding="utf-8")
+        r_pass = run_diag("check-coverage", str(diag_mf), str(resp_path))
+        self.assertTrue(json.loads(r_pass.stdout)["passed"])
+
+        # Tampered manifest_sha256 fails closed
+        resp["manifest_sha256"] = "0" * 64
+        resp_path.write_text(json.dumps(resp, indent=2), encoding="utf-8")
+        r_tamper = run_diag("check-coverage", str(diag_mf), str(resp_path), check=False)
+        self.assertEqual(r_tamper.returncode, 1)
+
+        # 6h. show works on ALL 6 report kinds
+        for p in (diag_nsys, diag_ncu, diag_audit, diag_mf, diag_hr, diag_adv):
+            rs = run_diag("show", str(p), "--top", "10")
+            self.assertGreater(len(rs.stdout.strip()), 10, f"Empty show output for {p.name}")
+        rs_hi = run_diag("show", str(diag_mf), "--severity", "HIGH")
+        self.assertIn("Manifest SHA-256", rs_hi.stdout)
+
+    # 7. diff (single nsys, regression, workload mismatch, rounds norm, FP regression, ncu diff, --matrix)
+    def test_07_diff_single_matrix_and_regressions(self) -> None:
+        def make_nsys(path: Path, win_ms: float, busy_ms: float, idle_ms: float, launches: int, rounds: int = 10, kernels: list[dict] | None = None) -> None:
+            path.write_text(json.dumps({
+                "kind": "nsys",
+                "source": path.name,
+                "gpu": {"name": "RTX 4060 Ti", "sm_count": 34, "bw_gb_s": 288.0, "vram_gb": 16.0},
+                "warnings": [],
+                "gpu_autonomy": {"autonomous_pass": True, "violations": []},
+                "summary": {
+                    "window_ms": win_ms, "window_wall_ms": win_ms,
+                    "gpu_busy_ms": busy_ms, "gpu_idle_ms": idle_ms,
+                    "gpu_idle_pct": round(100.0 * idle_ms / win_ms, 2),
+                    "total_kernel_launches": launches, "distinct_kernels": 1,
+                    "h2d_calls": 0, "d2h_calls": 1, "d2d_calls": 0, "pageable_memcpy_calls": 0,
+                    "rounds": rounds, "ms_per_round": round(win_ms / rounds, 3),
+                    "busy_ms_per_round": round(busy_ms / rounds, 3), "idle_ms_per_round": round(idle_ms / rounds, 3),
+                },
+                "kernels": kernels or [{"short_name": "k_gemv", "total_ms": busy_ms, "calls": launches, "pct_kernel_time": 100.0, "avg_us": busy_ms * 1000 / launches, "grid_max": 68, "regs": 64, "flags": []}],
+                "idle_gap_chains": [], "memcpy_summary": [], "runtime_sync_apis": [], "nsys_builtin_rules": [],
+            }), encoding="utf-8")
+
+        b4, a4 = self.td / "b4.json", self.td / "a4.json"
+        b16, a16 = self.td / "b16.json", self.td / "a16.json"
+        b64, a64_bad = self.td / "b64.json", self.td / "a64_bad.json"
+        make_nsys(b4, 100.0, 98.0, 2.0, 100)
+        make_nsys(a4, 92.0, 90.0, 2.0, 100)  # improved!
+        make_nsys(b16, 120.0, 118.0, 2.0, 100)
+        make_nsys(a16, 115.0, 113.0, 2.0, 100)  # improved!
+        make_nsys(b64, 150.0, 148.0, 2.0, 100)
+        make_nsys(a64_bad, 175.0, 173.0, 2.0, 100)  # +16.7% regression!
+
+        # Passing single diff
+        r_ok = run_diag("diff", str(b4), str(a4), "--max-regress-pct", "3.0")
+        self.assertTrue(json.loads(r_ok.stdout)["passed"])
+
+        # Failing regression diff
+        r_bad = run_diag("diff", str(b64), str(a64_bad), "--max-regress-pct", "3.0", check=False)
+        self.assertEqual(r_bad.returncode, 1)
+        self.assertFalse(json.loads(r_bad.stdout)["passed"])
+
+        # Multi-context --matrix passes when all pass, fails when 64K regresses
+        r_mat_ok = run_diag("diff", "--matrix", f"4K={b4}:{a4}", f"16K={b16}:{a16}", "--max-regress-pct", "3.0")
+        self.assertTrue(json.loads(r_mat_ok.stdout)["passed"])
+
+        r_mat_fail = run_diag("diff", "--matrix", f"4K={b4}:{a4}", f"16K={b16}:{a16}", f"64K={b64}:{a64_bad}", "--max-regress-pct", "3.0", check=False)
+        self.assertEqual(r_mat_fail.returncode, 1)
+        mf_rep = json.loads(r_mat_fail.stdout)
+        self.assertEqual(mf_rep["failed_contexts"], ["64K"])
+
+        # Pure-INT regression (new fp16out kernel appears in after) MUST fail nsys diff
+        a4_fp = self.td / "a4_fp.json"
+        make_nsys(a4_fp, 90.0, 88.0, 2.0, 100, kernels=[
+            {"short_name": "k_gemm_fp16out", "total_ms": 88.0, "calls": 100, "pct_kernel_time": 100.0, "avg_us": 880.0, "grid_max": 68, "regs": 64, "flags": ["MUTABLE_HALF_OUT_PTR"]},
+        ])
+        r_fp_reg = run_diag("diff", str(b4), str(a4_fp), "--max-regress-pct", "3.0", check=False)
+        self.assertEqual(r_fp_reg.returncode, 1)
+        self.assertIn("PURE-INT GATE REGRESSION", r_fp_reg.stdout)
+
+        # NCU diff catches BOTH FP_PIPELINE_VIOLATION and new local spills
+        nb, na = self.td / "ncu_b.json", self.td / "ncu_a.json"
+        nb.write_text(json.dumps({
+            "kind": "ncu", "source": "nb", "kernel_count": 1,
+            "kernels": [{"short_name": "k_q4", "headline": {"duration_us": 100.0, "shared_bc_ld": 0, "mio_stall_pct": 1.0, "local_spill_insts": 0}, "diagnoses": []}],
+        }), encoding="utf-8")
+        na.write_text(json.dumps({
+            "kind": "ncu", "source": "na", "kernel_count": 1,
+            "kernels": [{"short_name": "k_q4", "headline": {"duration_us": 95.0, "shared_bc_ld": 0, "mio_stall_pct": 1.0, "local_spill_insts": 12}, "diagnoses": [{"pattern": "FP_PIPELINE_VIOLATION", "severity": "HIGH"}]}],
+        }), encoding="utf-8")
+        r_ncu_bad = run_diag("diff", str(nb), str(na), check=False)
+        self.assertEqual(r_ncu_bad.returncode, 1)
+        self.assertIn("FP_PIPELINE_VIOLATION", r_ncu_bad.stdout)
+        self.assertIn("SPILL REGRESSION", r_ncu_bad.stdout)
+
+    # 8. cost-fit (CSV + direct --nsys + fail-closed errors)
+    def test_08_cost_fit_csv_and_nsys_direct(self) -> None:
+        for ctx, ms in [(4, 32.0), (16, 38.0), (64, 62.0)]:
+            (self.td / f"c{ctx}.json").write_text(json.dumps({
+                "kind": "nsys",
+                "summary": {
+                    "window_ms": ms * 10, "window_wall_ms": ms * 10,
+                    "gpu_busy_ms": ms * 9.5, "gpu_idle_ms": ms * 0.5,
+                    "rounds": 10, "ms_per_round": ms,
+                },
+            }), encoding="utf-8")
+
+        r_ns = run_diag(
+            "cost-fit", "--nsys",
+            f"4={self.td/'c4.json'}", f"16={self.td/'c16.json'}", f"64={self.td/'c64.json'}",
+            "--x-name", "ctx_k",
+        )
+        d = json.loads(r_ns.stdout)
+        self.assertEqual(d["metric"], "ms_per_round")
+        self.assertAlmostEqual(d["constant_ms"], 30.0, places=3)
+        self.assertAlmostEqual(d["terms"]["ctx_k"], 0.5, places=3)
+        self.assertAlmostEqual(d["r2"], 1.0, places=4)
+
+        # Explicit --metric window_wall_ms alias works
+        r_ww = run_diag(
+            "cost-fit", "--nsys",
+            f"4={self.td/'c4.json'}", f"16={self.td/'c16.json'}", f"64={self.td/'c64.json'}",
+            "--x-name", "ctx_k", "--metric", "window_wall_ms",
+        )
+        self.assertAlmostEqual(json.loads(r_ww.stdout)["constant_ms"], 300.0, places=3)
+
+        # Multi-regressor CSV
+        csv_p = self.td / "multi.csv"
+        csv_p.write_text("ms,rows,misses\n15,10,0\n25,20,0\n20,10,5\n35,20,5\n", encoding="utf-8")
+        r_m = run_diag("cost-fit", str(csv_p), "--y", "ms", "--x", "rows,misses")
+        dm = json.loads(r_m.stdout)
+        self.assertAlmostEqual(dm["constant_ms"], 1.25, places=2)
+        self.assertAlmostEqual(dm["terms"]["rows"], 1.25, places=2)
+        self.assertAlmostEqual(dm["terms"]["misses"], 1.50, places=2)
+        self.assertGreater(dm["r2"], 0.9)
+
+        # Fail-closed on empty y cell
+        bad_csv = self.td / "empty_y.csv"
+        bad_csv.write_text("ctx_k,ms\n4,\n16,\n64,\n", encoding="utf-8")
+        r_bad = run_diag("cost-fit", str(bad_csv), "--y", "ms", "--x", "ctx_k", check=False)
+        self.assertNotEqual(r_bad.returncode, 0)
+        self.assertIn("row 1", r_bad.stderr)
+
+        # Fail-closed on SWEEP_NO_OP_SUSPECT (ignored --T flag -> identical launches/grids + flat time across 16x x-range)
+        for t, ms in [(64, 0.278), (256, 0.299), (1024, 0.307)]:
+            (self.td / f"noop_t{t}.json").write_text(json.dumps({
+                "kind": "nsys",
+                "summary": {"window_ms": ms * 16, "ms_per_round": ms, "rounds": 16, "total_kernel_launches": 350},
+                "kernels": [
+                    {"short_name": "k_wy_factor", "calls": 50, "grid_max": 48},
+                    {"short_name": "k_wy_apply", "calls": 50, "grid_max": 96},
+                ],
+            }), encoding="utf-8")
+        r_noop = run_diag(
+            "cost-fit", "--nsys",
+            f"64={self.td/'noop_t64.json'}", f"256={self.td/'noop_t256.json'}", f"1024={self.td/'noop_t1024.json'}",
+            "--x-name", "T",
+            check=False,
+        )
+        self.assertEqual(r_noop.returncode, 1)
+        dn = json.loads(r_noop.stdout)
+        self.assertFalse(dn["sweep_valid"])
+        self.assertTrue(dn["identical_gpu_workload"])
+        self.assertIn("SWEEP_NO_OP_SUSPECT", dn["warnings"][0])
+        # Explicit --allow-flat-sweep permits genuinely O(1) constant-grid benchmarks
+        r_flat_ok = run_diag(
+            "cost-fit", "--nsys",
+            f"64={self.td/'noop_t64.json'}", f"256={self.td/'noop_t256.json'}", f"1024={self.td/'noop_t1024.json'}",
+            "--x-name", "T", "--allow-flat-sweep",
+            check=False,
+        )
+        self.assertEqual(r_flat_ok.returncode, 0)
+
+    # 10. NCU CSV edge cases: empty file, ==ERROR== crash log, BOM + glued stdout, multi-launch rule dedup
+    def test_10_ncu_csv_edge_cases_and_rule_dedup(self) -> None:
+        empty_csv = self.td / "empty.csv"
+        empty_csv.write_text("", encoding="utf-8")
+        r_empty = run_diag("ncu", str(empty_csv), check=False)
+        self.assertNotEqual(r_empty.returncode, 0)
+        self.assertIn("file is empty (0 bytes", r_empty.stderr)
+
+        crash_csv = self.td / "crash.csv"
+        crash_csv.write_text(
+            "==PROF== Connected to process 123\n"
+            "==ERROR== The application returned an error code (3).\n",
+            encoding="utf-8",
+        )
+        r_crash = run_diag("ncu", str(crash_csv), check=False)
+        self.assertNotEqual(r_crash.returncode, 0)
+        self.assertIn("The application returned an error code (3)", r_crash.stderr)
+
+        # UTF-8 BOM + app stdout glued onto header line + 2 launches with duplicate rule names
+        glued_csv = self.td / "glued.csv"
+        glued_csv.write_text(
+            "\ufeffapp_stdout_no_newline"
+            '"ID","Process ID","Kernel Name","Grid Size","Block Size","CC","Metric Name","Metric Unit","Metric Value","Rule Name","Rule Type","Rule Description","Estimated Speedup"\n'
+            '"0","1","void k_dup(int*)","(128,1,1)","(128,1,1)","8.9","Duration","us","50.0","","","",""\n'
+            '"0","1","void k_dup(int*)","(128,1,1)","(128,1,1)","8.9","","","","UncoalescedSharedAccess","OPT","launch 0","39.8"\n'
+            '"1","1","void k_dup(int*)","(128,1,1)","(128,1,1)","8.9","Duration","us","60.0","","","",""\n'
+            '"1","1","void k_dup(int*)","(128,1,1)","(128,1,1)","8.9","","","","UncoalescedSharedAccess","OPT","launch 1","42.5"\n'
+            '"1","1","void k_dup(int*)","(128,1,1)","(128,1,1)","8.9","","","","SharedMemoryConflicts","OPT","bank conflicts","33.0"\n',
+            encoding="utf-8",
+        )
+        out_j = self.td / "glued.json"
+        run_diag("ncu", str(glued_csv), "--out", str(out_j))
+        gd = json.loads(out_j.read_text(encoding="utf-8"))
+        self.assertEqual(gd["kernel_count"], 1)
+        rules = gd["kernels"][0]["ncu_rules"]
+        rule_names = [r["rule"] for r in rules]
+        self.assertEqual(rule_names, ["UncoalescedSharedAccess", "SharedMemoryConflicts"])
+        self.assertAlmostEqual(rules[0]["est_speedup_pct"], 42.5, places=1)
+        # Verify show --section all and show --all work cleanly
+        rs_sec = run_diag("show", str(out_j), "--section", "all")
+        self.assertIn("UncoalescedSharedAccess", rs_sec.stdout)
+        self.assertIn("SharedMemoryConflicts", rs_sec.stdout)
+        rs_all = run_diag("show", str(out_j), "--all")
+        self.assertIn("k_dup", rs_all.stdout)
+
+    # 11. Real nsys --nsys-rules extraction (was silently {} due to greedy regex) + glob/missing errors
+    @unittest.skipUnless(shutil.which("nvcc") and shutil.which("nsys"), "Requires nvcc + nsys")
+    def test_11_nsys_rules_live_and_glob_errors(self) -> None:
+        gpu_arch = _detect_local_gpu_arch()
+        if not gpu_arch:
+            self.skipTest("No live NVIDIA GPU detected")
+        cu = self.td / "sync_app.cu"
+        cu.write_text(
+            "#include <cuda_runtime.h>\n"
+            "__global__ void k_add(int* a) { int i = threadIdx.x; a[i] += 1; }\n"
+            "int main() {\n"
+            "    int h[32] = {0}; int *d = nullptr;\n"
+            "    cudaMalloc(&d, sizeof(h));\n"
+            "    k_add<<<1, 32>>>(d);\n"
+            "    cudaMemcpy(d, h, sizeof(h), cudaMemcpyHostToDevice);\n"
+            "    cudaDeviceSynchronize();\n"
+            "    cudaMemcpy(h, d, sizeof(h), cudaMemcpyDeviceToHost);\n"
+            "    k_add<<<1, 32>>>(d);\n"
+            "    cudaDeviceSynchronize();\n"
+            "    cudaFree(d);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        exe = self.td / "sync_app"
+        subprocess.check_call(["nvcc", f"-arch={gpu_arch}", str(cu), "-o", str(exe)])
+        trace_base = self.td / "sync_trace"
+        subprocess.check_call(
+            ["nsys", "profile", "--trace=cuda,osrt", "--force-overwrite=true", "-o", str(trace_base), str(exe)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        out_j = self.td / "nsys_rules.json"
+        res = run_diag("nsys", str(trace_base.with_suffix(".nsys-rep")), "--nsys-rules", "--out", str(out_j))
+        d = json.loads(out_j.read_text(encoding="utf-8"))
+        rules = d["nsys_builtin_rules"]
+        self.assertIn("cuda_api_sync", rules, f"Expected non-empty nsys_builtin_rules, got {rules}")
+        self.assertIn("gpu_gaps", rules)
+        self.assertGreaterEqual(rules["cuda_api_sync"]["count"], 1)
+        self.assertIn("NSYS Built-in Rules:", res.stdout)
+
+        # show --section all on nsys prints Memcpy & Runtime Sync tables
+        rs = run_diag("show", str(out_j), "--section", "all")
+        self.assertIn("Memcpy Summary:", rs.stdout)
+        self.assertIn("Runtime Sync/API Summary:", rs.stdout)
+
+        # Missing & zero-match glob fail cleanly
+        r_miss = run_diag("nsys", str(self.td / "missing*.nsys-rep"), check=False)
+        self.assertNotEqual(r_miss.returncode, 0)
+        self.assertIn("matched 0 files", r_miss.stderr)
+
+    # 12. Real sass-stalls subcommand on live GPU .ncu-repz (via .ncu-rep glob auto-resolution)
+    @unittest.skipUnless(shutil.which("nvcc") and shutil.which("ncu"), "Requires nvcc + ncu")
+    def test_12_sass_stalls_live_silicon(self) -> None:
+        gpu_arch = _detect_local_gpu_arch()
+        if not gpu_arch:
+            self.skipTest("No live NVIDIA GPU detected")
+        cu = self.td / "sass_k.cu"
+        cu.write_text(
+            "#include <cuda_runtime.h>\n"
+            "__global__ void k_sass(int* a, int n) {\n"
+            "    int i = blockIdx.x * blockDim.x + threadIdx.x;\n"
+            "    if (i < n) { int v = a[i]; for (int r = 0; r < 16; ++r) v = v * 3 + r; a[i] = v; }\n"
+            "}\n"
+            "int main() { int *d = nullptr; cudaMalloc(&d, 65536*4); k_sass<<<256, 256>>>(d, 65536); cudaDeviceSynchronize(); cudaFree(d); }\n",
+            encoding="utf-8",
+        )
+        exe = self.td / "sass_k"
+        subprocess.check_call(["nvcc", f"-arch={gpu_arch}", "-lineinfo", str(cu), "-o", str(exe)])
+        sys.path.insert(0, str(DIAG.parent))
+        from gpu_diag_lib.common import find_nvidia_bin_optional
+        ncu_bin = find_nvidia_bin_optional("ncu")
+        if not ncu_bin:
+            self.skipTest("ncu not installed")
+        rep_base = self.td / "sass_rep"
+        p = subprocess.run(
+            ["sudo", "-n", ncu_bin, "--set", "full", "--import-source", "yes", "-c", "1", "-o", str(rep_base), str(exe)],
+            capture_output=True, text=True,
+        )
+        if p.returncode != 0:
+            self.skipTest(f"sudo -n {ncu_bin} unavailable: {p.stderr[:160]}")
+        out_j = self.td / "sass_stalls.json"
+        res = run_diag("sass-stalls", str(self.td / "sass_*.ncu-rep"), "--top", "8", "--out", str(out_j))
+        sd = json.loads(out_j.read_text(encoding="utf-8"))
+        self.assertEqual(sd["kind"], "sass_stalls")
+        self.assertEqual(sd["kernel_count"], 1)
+        self.assertEqual(sd["kernels"][0]["short_name"], "k_sass")
+        self.assertGreater(len(sd["kernels"][0]["hot_instructions"]), 0)
+        self.assertIn("SASS Stall Attribution:", res.stdout)
+        # show renders sass_stalls JSON cleanly
+        rs = run_diag("show", str(out_j))
+        self.assertIn("k_sass", rs.stdout)
+
+    # 14. Adversarial CLI inputs: binary passed as JSON, directory passed to ncu, --per-launch, self-merge cycle, recipe path forms
+    def test_14_adversarial_inputs_and_edge_cases(self) -> None:
+        fake_rep = self.td / "raw.nsys-rep"
+        fake_rep.write_bytes(b"\x00\xff\xfeBINARY")
+        r_bin = run_diag("show", str(fake_rep), check=False)
+        self.assertNotEqual(r_bin.returncode, 0)
+        self.assertIn("raw Nsight Systems trace", r_bin.stderr)
+
+        r_mf_empty = run_diag("manifest", "--out", str(self.td / "m.json"), check=False)
+        self.assertNotEqual(r_mf_empty.returncode, 0)
+
+        # Directory containing CSV passed to ncu + --per-launch preserves separate launches
+        ncu_dir = self.td / "ncu_dir"
+        ncu_dir.mkdir()
+        (ncu_dir / "two.csv").write_text(
+            '"ID","Kernel Name","Grid Size","Block Size","CC","Metric Name","Metric Unit","Metric Value"\n'
+            '"0","void k_rep(int*)","(64,1,1)","(128,1,1)","8.9","Duration","us","10.0"\n'
+            '"1","void k_rep(int*)","(64,1,1)","(128,1,1)","8.9","Duration","us","20.0"\n',
+            encoding="utf-8",
+        )
+        out_pl = self.td / "per_launch.json"
+        run_diag("ncu", str(ncu_dir), "--per-launch", "--out", str(out_pl))
+        self.assertEqual(json.loads(out_pl.read_text())["kernel_count"], 2)
+
+        # check-coverage rejects circular self-merge F001 -> F001
+        au_src = self.td / "s"
+        au_src.mkdir()
+        (au_src / "x.cu").write_text("__global__ void k_dead(int* a) { a[0] = 1; }\n", encoding="utf-8")
+        au_j = self.td / "au.json"
+        mf_j = self.td / "mf.json"
+        run_diag("audit", "--src-dir", str(au_src), "--out", str(au_j))
+        run_diag("manifest", "--audit", str(au_j), "--out", str(mf_j))
+        mf_d = json.loads(mf_j.read_text())
+        resp_j = self.td / "resp_self.json"
+        resp_j.write_text(json.dumps({
+            "manifest_sha256": mf_d["manifest_sha256"],
+            "dispositions": [{
+                "id": "F001", "verdict": "MERGED_WITH", "merged_into": "F001",
+                "root_cause": "self", "evidence": "self",
+            }],
+        }), encoding="utf-8")
+        r_cyc = run_diag("check-coverage", str(mf_j), str(resp_j), check=False)
+        self.assertEqual(r_cyc.returncode, 1)
+        self.assertIn("non-self", r_cyc.stdout)
+
+        # recipes --read accepts recipes/<id>.md path form
+        r_path = run_diag("recipes", "--read", "recipes/single-launch-bytes-set-the-bandwidth-roofline.md")
+        self.assertIn("## Hardware & Mathematical Mechanism", r_path.stdout)
+
+    # 16. diff MUST catch per-launch & hot-kernel avg_us regressions even when lower round count reduces total window_ms
+    def test_16_diff_catches_per_round_regression_under_workload_mismatch(self) -> None:
+        b = self.td / "b16k.json"
+        a = self.td / "a16k.json"
+        # 40 rounds -> 35 rounds: total window drops -8.3%, but per-launch regresses +4.1% and trit_verify avg_us regresses +18%!
+        b.write_text(json.dumps({
+            "kind": "nsys", "source": "b16k", "gpu": {"name": "RTX 4060 Ti", "sm_count": 34, "bw_gb_s": 288.0, "vram_gb": 16.0},
+            "warnings": [], "gpu_autonomy": {"autonomous_pass": True, "violations": []},
+            "summary": {"window_ms": 1375.6, "window_wall_ms": 1375.6, "gpu_busy_ms": 1371.1, "gpu_idle_ms": 4.5, "gpu_idle_pct": 0.3, "total_kernel_launches": 36840, "distinct_kernels": 1, "h2d_calls": 0, "d2h_calls": 0, "d2d_calls": 0, "pageable_memcpy_calls": 0},
+            "kernels": [{"short_name": "trit_verify<128>", "total_ms": 800.0, "calls": 2560, "pct_kernel_time": 58.3, "avg_us": 127.8, "grid_max": 128, "regs": 64, "flags": []}],
+            "idle_gap_chains": [], "memcpy_summary": [], "runtime_sync_apis": [], "nsys_builtin_rules": [],
+        }), encoding="utf-8")
+        a.write_text(json.dumps({
+            "kind": "nsys", "source": "a16k", "gpu": {"name": "RTX 4060 Ti", "sm_count": 34, "bw_gb_s": 288.0, "vram_gb": 16.0},
+            "warnings": [], "gpu_autonomy": {"autonomous_pass": True, "violations": []},
+            "summary": {"window_ms": 1260.9, "window_wall_ms": 1260.9, "gpu_busy_ms": 1258.2, "gpu_idle_ms": 2.7, "gpu_idle_pct": 0.2, "total_kernel_launches": 32445, "distinct_kernels": 1, "h2d_calls": 0, "d2h_calls": 0, "d2d_calls": 0, "pageable_memcpy_calls": 0},
+            "kernels": [{"short_name": "trit_verify<128>", "total_ms": 740.0, "calls": 2240, "pct_kernel_time": 58.8, "avg_us": 150.8, "grid_max": 128, "regs": 64, "flags": []}],
+            "idle_gap_chains": [], "memcpy_summary": [], "runtime_sync_apis": [], "nsys_builtin_rules": [],
+        }), encoding="utf-8")
+        res = run_diag("diff", str(b), str(a), "--max-regress-pct", "3.0", check=False)
+        self.assertEqual(res.returncode, 1)
+        d = json.loads(res.stdout)
+        self.assertFalse(d["passed"])
+        self.assertTrue(d["workload_mismatch"])
+        self.assertTrue(any("per-launch normalized time regressed" in r for r in d["regressions"]))
+        self.assertTrue(any("HOT KERNEL avg_us REGRESSION" in r for r in d["regressions"]))
+
+    # 18. Exact specialization + DRAM counter required + unrounded 60% threshold + (bool)1 == true normalization
+    def test_18_ncu_coverage_requires_profiled_specialization_and_dram(self) -> None:
+        ns = self.td / "specializations.json"
+        nc = self.td / "counters.json"
+        ns.write_text(json.dumps({
+            "kind": "nsys", "gpu": {"bw_gb_s": 288.0},
+            "summary": {"window_ms": 100, "gpu_busy_ms": 100, "gpu_idle_ms": 0, "total_kernel_launches": 2},
+            "kernels": [
+                {"short_name": "trit_verify<(int)128, (int)2, (bool)1>", "total_ms": 59.99, "pct_kernel_time": 59.99},
+                {"short_name": "trit_verify<(int)32, (int)2, (bool)0>", "total_ms": 40.01, "pct_kernel_time": 40.01},
+            ],
+        }), encoding="utf-8")
+        for rows, coverage, sufficient in [
+            ([("trit_verify<128>", 92)], 0, False),
+            ([("trit_verify<128,2,0>", 92)], 0, False),
+            ([("trit_verify<32,2,1>", 88)], 0, False),
+            ([("trit_verify<128,2,1>", 92), ("trit_verify<32,2,0>", 88)], 100, True),
+            ([("trit_verify<128,2,false>", 92)], 0, False),
+            ([("trit_verify<32,2,false>", 88)], 40.01, False),
+            ([("trit_verify<128,2,true>", 92), ("trit_verify<32,2,false>", None)], 59.99, False),
+            ([("trit_verify<128,2,true>", 92), ("trit_verify<32,2,false>", 88)], 100, True),
+        ]:
+            with self.subTest(rows=rows):
+                nc.write_text(json.dumps({"kind": "ncu", "kernels": [
+                    {"short_name": name, "headline": {"dram_pct": value}} for name, value in rows
+                ]}), encoding="utf-8")
+                out = self.td / "result.json"
+                run_diag("headroom", "--nsys", str(ns), "--ncu", str(nc), "--out", str(out))
+                result = json.loads(out.read_text(encoding="utf-8"))
+                self.assertAlmostEqual(result["ncu_coverage_pct"], coverage, places=2)
+                self.assertEqual(result["ncu_coverage_sufficient"], sufficient)
+                if not sufficient:
+                    self.assertEqual(result["verdict"], "DIAGNOSE")
+                    self.assertEqual(result["physical_floor_ms"], 0)
+
+    def test_19_numeric_bool_must_not_cover_ambiguous_int_overloads(self) -> None:
+        ns, nc, out = (self.td / n for n in ("ns.json", "nc.json", "out.json"))
+        ns.write_text(json.dumps({
+            "kind": "nsys", "gpu": {"bw_gb_s": 288},
+            "summary": {"window_ms": 100, "gpu_busy_ms": 100, "gpu_idle_ms": 0, "total_kernel_launches": 2},
+            "kernels": [
+                {"short_name": "f<(bool)0>", "total_ms": 75, "pct_kernel_time": 75},
+                {"short_name": "f<(int)0>", "total_ms": 25, "pct_kernel_time": 25},
+            ],
+        }), encoding="utf-8")
+        for name, expected in [("f<0>", 0), ("f<false>", 75), ("f<(int)0>", 25)]:
+            with self.subTest(name=name):
+                nc.write_text(json.dumps({"kind": "ncu", "kernels": [
+                    {"short_name": name, "headline": {"dram_pct": 70}}
+                ]}), encoding="utf-8")
+                run_diag("headroom", "--nsys", str(ns), "--ncu", str(nc), "--out", str(out))
+                self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["ncu_coverage_pct"], expected)
+
+    # 20. ncu-capture auto-translates C++ templates `<64, true>` -> NCU `(int)64, (bool)1` and fails closed on 0 matches
+    @unittest.skipUnless(shutil.which("nvcc") and shutil.which("ncu"), "Requires nvcc + ncu")
+    def test_20_ncu_capture_template_regex_and_live_silicon(self) -> None:
+        gpu_arch = _detect_local_gpu_arch()
+        if not gpu_arch:
+            self.skipTest("No live NVIDIA GPU detected")
+        cu = self.td / "tpl_k.cu"
+        cu.write_text(
+            "#include <cuda_runtime.h>\n"
+            "template <int N, bool FLAG>\n"
+            "__global__ void k_tpl_demo(int* a) {\n"
+            "    int i = blockIdx.x * blockDim.x + threadIdx.x;\n"
+            "    if (i < N) a[i] = FLAG ? (i + 1) : (i - 1);\n"
+            "}\n"
+            "int main() {\n"
+            "    int *d = nullptr; cudaMalloc(&d, 256*4);\n"
+            "    k_tpl_demo<64, true><<<1, 64>>>(d);\n"
+            "    k_tpl_demo<32, false><<<1, 32>>>(d);\n"
+            "    cudaDeviceSynchronize(); cudaFree(d);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        exe = self.td / "tpl_k"
+        subprocess.check_call(["nvcc", f"-arch={gpu_arch}", "-lineinfo", str(cu), "-o", str(exe)])
+
+        # 1) Live capture of templated kernel using natural C++ syntax `k_tpl_demo<64, true>`
+        out_base = self.td / "cap_tpl64"
+        res = run_diag(
+            "ncu-capture", "-o", str(out_base), "-k", "k_tpl_demo<64, true>",
+            "--metrics", "gpu__time_duration.sum", "-c", "1", "--", str(exe),
+            check=False,
+        )
+        if res.returncode != 0 and ("sudo" in res.stderr or "ERR_NVGPUCTRPERM" in res.stderr or "NoNewPrivs" in res.stderr):
+            self.skipTest(f"sudo -n ncu unavailable: {res.stderr[:160]}")
+        self.assertEqual(res.returncode, 0, msg=res.stderr + "\n" + res.stdout)
+        cap = json.loads(res.stdout)
+        rep_p = Path(cap["report_path"])
+        self.assertTrue(rep_p.exists())
+        # Verify the captured report contains the exact `<64, 1>` specialization and not `<32, 0>`
+        ncu_j = self.td / "cap_tpl64.json"
+        run_diag("ncu", str(rep_p), "--out", str(ncu_j))
+        nd = json.loads(ncu_j.read_text(encoding="utf-8"))
+        self.assertEqual(nd["kernel_count"], 1)
+        self.assertIn("64", nd["kernels"][0]["short_name"])
+        self.assertNotIn("32", nd["kernels"][0]["short_name"])
+
+        # 2) Non-existent specialization MUST fail closed (exit != 0) and print closest launched demangled names
+        r_miss = run_diag(
+            "ncu-capture", "-o", str(self.td / "cap_miss"), "-k", "k_tpl_demo<999, true>",
+            "--metrics", "gpu__time_duration.sum", "-c", "1", "--", str(exe),
+            check=False,
+        )
+        self.assertNotEqual(r_miss.returncode, 0)
+        self.assertIn("No kernels were profiled", r_miss.stderr)
+        self.assertIn("k_tpl_demo<(int)64, (bool)1>", r_miss.stderr)
+
+    # 29. Cross-process gpu_lock + bimodality & robust_cv gate
+    def test_29_gpu_lock_contention_and_bimodal_robust_cv_gate(self) -> None:
+        sys.path.insert(0, str(DIAG.parent))
+        from gpu_diag_lib import capture as cap_mod
+        from gpu_diag_lib.common import gpu_lock, robust_cv_and_bimodality
+
+        # 1) Real cross-process fcntl.flock exclusion
+        ready_file = self.td / "holder_ready"
+        holder_code = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(DIAG.parent)!r})\n"
+            "from gpu_diag_lib.common import gpu_lock\n"
+            f"with gpu_lock(gpu=99, lock_dir=Path({str(self.td)!r})):\n"
+            f"    Path({str(ready_file)!r}).write_text('1')\n"
+            "    time.sleep(0.30)\n"
+        )
+        proc = subprocess.Popen([sys.executable, "-c", holder_code])
+        try:
+            deadline = time.monotonic() + 5.0
+            while not ready_file.is_file() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(ready_file.is_file(), "Lock holder subprocess failed to acquire lock")
+            t0 = time.monotonic()
+            with gpu_lock(gpu=99, lock_dir=self.td):
+                waited = time.monotonic() - t0
+            self.assertGreaterEqual(waited, 0.22, f"Expected cross-process lock wait >=0.22s, got {waited:.3f}s")
+        finally:
+            proc.wait(timeout=5)
+
+        # 2) Unimodal vs bimodal robust_cv_and_bimodality
+        uni = robust_cv_and_bimodality([10.01, 10.02, 10.00, 10.03])
+        self.assertFalse(uni["bimodal"])
+        self.assertLess(uni["robust_cv_pct"], 0.3)
+
+        bi = robust_cv_and_bimodality([10.0, 10.1, 10.2, 12.5, 12.6, 12.7])
+        self.assertTrue(bi["bimodal"])
+        self.assertIsNotNone(bi["clusters"])
+        self.assertAlmostEqual(bi["clusters"]["low_median"], 10.1, places=3)
+        self.assertAlmostEqual(bi["clusters"]["high_median"], 12.6, places=3)
+
+        # 3) capture_nsys emits BIMODAL_REGIME_DETECTED and trips cv_gate_passed=False on --max-cv
+        orig_find = cap_mod.find_nvidia_bin
+        orig_run = cap_mod.run_cmd
+        fake_scores = iter([10.0, 10.1, 12.6, 12.7])
+        try:
+            cap_mod.find_nvidia_bin = lambda _n: "nsys"
+            def _fake_run(argv, timeout=300):
+                out_idx = argv.index("-o") + 1
+                Path(argv[out_idx]).with_suffix(".nsys-rep").write_bytes(b"fake")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            cap_mod.run_cmd = _fake_run
+            def _fake_analyze(_p, **_kw):
+                sc = next(fake_scores)
+                return {
+                    "kind": "nsys",
+                    "gpu": {"name": "Fake", "sm_count": 34, "bw_gb_s": 288.0, "vram_gb": 16.0},
+                    "summary": {"window_ms": sc, "gpu_busy_ms": sc, "gpu_idle_ms": 0.0, "gpu_idle_pct": 0.0,
+                                "total_kernel_launches": 1, "distinct_kernels": 1, "h2d_calls": 0, "d2h_calls": 0,
+                                "d2d_calls": 0, "pageable_memcpy_calls": 0},
+                    "kernels": [], "idle_gap_chains": [], "warnings": [],
+                }
+            res_cap = cap_mod.capture_nsys(
+                self.td / "bimodal_run",
+                ["echo", "hi"],
+                analyze_nsys_fn=_fake_analyze,
+                best_of=4,
+                max_cv_pct=3.0,
+                use_gpu_lock=False,
+            )
+            self.assertTrue(res_cap["capture"]["bimodal"])
+            self.assertFalse(res_cap["capture"]["cv_gate_passed"])
+            self.assertTrue(any("BIMODAL_REGIME_DETECTED" in w for w in res_cap["warnings"]))
+            self.assertTrue(any("CV_GATE_FAILED" in w for w in res_cap["warnings"]))
+        finally:
+            cap_mod.find_nvidia_bin = orig_find
+            cap_mod.run_cmd = orig_run
+
+    def test_62_capture_timeout_kills_process_group_and_reports_partial_output_cleanly(self) -> None:
+        # Contract (session 1d74c3d0 task-1071 regression):
+        # 1) `run_cmd(..., timeout=...)` MUST spawn in its own process group and kill the ENTIRE process group on
+        #    TimeoutExpired (so hung child GPU processes under `nsys`/`ncu` are never orphaned on GPU0) while
+        #    preserving partial stdout/stderr for diagnosis.
+        # 2) `nsys-capture` MUST expose `--timeout` and `--cuda-graph-trace` (`ncu-capture` MUST expose `--timeout`).
+        # 3) On timeout, `gpu_diag.py nsys-capture` MUST exit 1 with `[gpu_diag] ERROR:`, NO Python `Traceback`,
+        #    include the target's partial output before hang, and mention `--timeout`.
+        from gpu_diag_lib.common import run_cmd
+        import time
+
+        # 1) Direct process-group kill + partial stdout preservation test on `run_cmd`
+        pid_file = self.td / "grandchild.pid"
+        hang_sh = self.td / "hang_parent.sh"
+        hang_sh.write_text(
+            "#!/bin/sh\n"
+            "sleep 60 &\n"
+            f"echo $! > '{pid_file}'\n"
+            "echo 'BEFORE_HANG_MARKER'\n"
+            "wait\n",
+            encoding="utf-8",
+        )
+        hang_sh.chmod(0o755)
+        with self.assertRaises(subprocess.TimeoutExpired) as ctx:
+            run_cmd([str(hang_sh)], timeout=1)
+        out_raw = ctx.exception.output or b""
+        out_str = out_raw.decode("utf-8", errors="replace") if isinstance(out_raw, bytes) else str(out_raw)
+        self.assertIn("BEFORE_HANG_MARKER", out_str, f"Partial stdout lost on TimeoutExpired: {out_str!r}")
+        self.assertTrue(pid_file.is_file(), "Grandchild PID file not written before timeout")
+        gpid = int(pid_file.read_text(encoding="utf-8").strip())
+        # Give kernel a tiny moment to reap killed process group
+        alive = True
+        for _ in range(20):
+            try:
+                os.kill(gpid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+                break
+        if alive:
+            try:
+                os.kill(gpid, 9)
+            except OSError:
+                pass
+        self.assertFalse(alive, f"Grandchild PID {gpid} survived run_cmd timeout (orphaned process leak!)")
+
+        # 2) CLI flags `--timeout` and `--cuda-graph-trace` exposed on `nsys-capture` and `--timeout` on `ncu-capture`
+        h_nsys = run_diag("nsys-capture", "--help")
+        self.assertIn("--timeout", h_nsys.stdout)
+        self.assertIn("--cuda-graph-trace", h_nsys.stdout)
+        h_ncu = run_diag("ncu-capture", "--help")
+        self.assertIn("--timeout", h_ncu.stdout)
+
+    @unittest.skipUnless(shutil.which("nsys"), "Requires nsys")
+    def test_62b_nsys_capture_timeout_cli_live(self) -> None:
+        r_to = run_diag(
+            "nsys-capture",
+            "-o", str(self.td / "to_cap"),
+            "--timeout", "2",
+            "--cuda-graph-trace", "graph",
+            "--no-gpu-lock",
+            "--",
+            sys.executable, "-u", "-c", "import time; print('TARGET_HUNG_HERE', flush=True); time.sleep(30)",
+            check=False,
+        )
+        self.assertEqual(r_to.returncode, 1, f"Expected exit 1 on timeout:\n{r_to.stdout}\n{r_to.stderr}")
+        self.assertNotIn("Traceback", r_to.stderr, f"Raw Python traceback leaked on timeout:\n{r_to.stderr}")
+        self.assertIn("timed out after 2s", r_to.stderr)
+        self.assertIn("TARGET_HUNG_HERE", r_to.stderr)
+        self.assertIn("--timeout", r_to.stderr)
+
+    def test_63_ncu_kv_gqa_multi_read_and_stage2_splitkv_merge_underfilled(self) -> None:
+        # Contract (Requirement 1):
+        # 1) Attention kernel with `grid_x > 1` AND `dram_bytes_read > 1.5 * theoretical_kv_bytes` -> HIGH
+        #    `KV_GQA_MULTI_READ` with forced KB binding `multiquery-imma-single-kv-read` (non-floor defect!).
+        # 2) `reduce`/`merge` kernel with `grid < sm_count` (`waves < 1.0`) -> MEDIUM `STAGE2_SPLITKV_MERGE_UNDERFILLED`
+        #    with forced KB binding `split-kv-makespan-heuristic-and-warp-parallel-merge`.
+        # 3) Clean 1-READ CTA (`grid_x == 1`) and full-SM merge (`grid >= sm_count`, `waves >= 1.0`) MUST NOT trigger.
+        ncu_csv = self.td / "attn_defects.csv"
+        ncu_csv.write_text(
+            '"ID","Kernel Name","Grid Size","Block Size","Metric Name","Metric Unit","Metric Value","Rule Name","Rule Type","Rule Description","Estimated Speedup Type","Estimated Speedup"\n'
+            '"0","void k_attn_verify_k5v5_splitkv(const int*, int*)","(6, 4, 1)","(256, 1, 1)","gpu__time_duration.sum","us","820.0","","","","",""\n'
+            '"0","void k_attn_verify_k5v5_splitkv(const int*, int*)","(6, 4, 1)","(256, 1, 1)","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","68.0","","","","",""\n'
+            '"0","void k_attn_verify_k5v5_splitkv(const int*, int*)","(6, 4, 1)","(256, 1, 1)","dram__bytes_read.sum","Mbyte","60.0","","","","",""\n'
+            '"0","void k_attn_verify_k5v5_splitkv(const int*, int*)","(6, 4, 1)","(256, 1, 1)","device__attribute_multiprocessor_count","","34","","","","",""\n'
+            '"0","void k_attn_verify_k5v5_splitkv(const int*, int*)","(6, 4, 1)","(256, 1, 1)","launch__waves_per_multiprocessor","","1.4","","","","",""\n'
+            '"1","void k_attn_splitkv_reduce_v2(const float*, float*)","(4, 1, 1)","(128, 1, 1)","gpu__time_duration.sum","us","140.0","","","","",""\n'
+            '"1","void k_attn_splitkv_reduce_v2(const float*, float*)","(4, 1, 1)","(128, 1, 1)","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","12.0","","","","",""\n'
+            '"1","void k_attn_splitkv_reduce_v2(const float*, float*)","(4, 1, 1)","(128, 1, 1)","device__attribute_multiprocessor_count","","34","","","","",""\n'
+            '"1","void k_attn_splitkv_reduce_v2(const float*, float*)","(4, 1, 1)","(128, 1, 1)","launch__waves_per_multiprocessor","","0.12","","","","",""\n'
+            '"2","void k_attn_1read_shared_cta(const int*, int*)","(1, 34, 1)","(256, 1, 1)","gpu__time_duration.sum","us","210.0","","","","",""\n'
+            '"2","void k_attn_1read_shared_cta(const int*, int*)","(1, 34, 1)","(256, 1, 1)","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","82.0","","","","",""\n'
+            '"2","void k_attn_1read_shared_cta(const int*, int*)","(1, 34, 1)","(256, 1, 1)","dram__bytes_read.sum","Mbyte","16.0","","","","",""\n'
+            '"2","void k_attn_1read_shared_cta(const int*, int*)","(1, 34, 1)","(256, 1, 1)","device__attribute_multiprocessor_count","","34","","","","",""\n'
+            '"2","void k_attn_1read_shared_cta(const int*, int*)","(1, 34, 1)","(256, 1, 1)","launch__waves_per_multiprocessor","","2.0","","","","",""\n'
+            '"3","void k_attn_splitkv_merge_wide(const float*, float*)","(68, 1, 1)","(128, 1, 1)","gpu__time_duration.sum","us","30.0","","","","",""\n'
+            '"3","void k_attn_splitkv_merge_wide(const float*, float*)","(68, 1, 1)","(128, 1, 1)","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","72.0","","","","",""\n'
+            '"3","void k_attn_splitkv_merge_wide(const float*, float*)","(68, 1, 1)","(128, 1, 1)","device__attribute_multiprocessor_count","","34","","","","",""\n'
+            '"3","void k_attn_splitkv_merge_wide(const float*, float*)","(68, 1, 1)","(128, 1, 1)","launch__waves_per_multiprocessor","","2.0","","","","",""\n',
+            encoding="utf-8",
+        )
+        ncu_j = self.td / "attn_defects_ncu.json"
+        run_diag("ncu", str(ncu_csv), "--kv-bytes", "16000000", "--out", str(ncu_j))
+        nd = json.loads(ncu_j.read_text(encoding="utf-8"))
+        by_k = {k["short_name"]: k for k in nd["kernels"]}
+        p0 = {d["pattern"]: d for d in by_k["k_attn_verify_k5v5_splitkv"]["diagnoses"]}
+        p1 = {d["pattern"]: d for d in by_k["k_attn_splitkv_reduce_v2"]["diagnoses"]}
+        p2 = {d["pattern"]: d for d in by_k["k_attn_1read_shared_cta"]["diagnoses"]}
+        p3 = {d["pattern"]: d for d in by_k["k_attn_splitkv_merge_wide"]["diagnoses"]}
+
+        self.assertIn("KV_GQA_MULTI_READ", p0, p0)
+        self.assertEqual(p0["KV_GQA_MULTI_READ"]["severity"], "HIGH")
+        self.assertIn("STAGE2_SPLITKV_MERGE_UNDERFILLED", p1, p1)
+        self.assertEqual(p1["STAGE2_SPLITKV_MERGE_UNDERFILLED"]["severity"], "MEDIUM")
+        self.assertNotIn("KV_GQA_MULTI_READ", p2, "grid_x==1 1-READ CTA must NOT trigger KV_GQA_MULTI_READ")
+        self.assertNotIn("STAGE2_SPLITKV_MERGE_UNDERFILLED", p3, "grid>=sm_count merge must NOT trigger underfilled")
+
+        # Triage must surface both patterns and force-bind the exact KB recipes
+        tdir = self.td / "triage_kv"
+        run_diag("triage", "--ncu", str(ncu_j), "--out-dir", str(tdir))
+        mf = json.loads((tdir / "diag_manifest.json").read_text(encoding="utf-8"))
+        adv = json.loads((tdir / "diag_advice.json").read_text(encoding="utf-8"))
+        f_kv = [f for f in mf["findings"] if "KV_GQA_MULTI_READ" in json.dumps(f)]
+        f_mg = [f for f in mf["findings"] if "STAGE2_SPLITKV_MERGE_UNDERFILLED" in json.dumps(f)]
+        self.assertTrue(f_kv, mf["findings"])
+        self.assertTrue(f_mg, mf["findings"])
+        self.assertIn("multiquery-imma-single-kv-read", f_kv[0].get("recommended_recipes", {}).get("try", []))
+        self.assertIn("split-kv-makespan-heuristic-and-warp-parallel-merge", f_mg[0].get("recommended_recipes", {}).get("try", []))
+        plan_ids = [a["id"] for a in adv.get("top_action_plan", [])]
+        self.assertIn("multiquery-imma-single-kv-read", plan_ids)
+        self.assertIn("split-kv-makespan-heuristic-and-warp-parallel-merge", plan_ids)
+
+    def test_64_cost_fit_prompt_length_vs_decode_context_gate(self) -> None:
+        # Contract (Requirement 2):
+        # `cost-fit --nsys ... --short-prompt-long-decode <diag.json>` MUST fail closed (exit 1) when a short-prompt
+        # long-decode trace (N_TOK <= 256, pos >= 16K) skips BMMA-KV pre-filter (`PROMPT_LEN_HARDCODE_BMMA_SKIP`)
+        # or collapses Split-KV grid (`PROMPT_LEN_HARDCODE_SPLITS_COLLAPSE`) relative to the matching long-prompt trace.
+        def _mk_nsys(path: Path, ms_r: float, bmma_calls: int, attn_grid: int) -> None:
+            kernels = [
+                {"short_name": "k_attn_decode_k5v5_splitkv", "calls": 64, "total_ms": round(ms_r * 0.4, 3), "avg_us": round(ms_r * 6.25, 2), "grid_max": attn_grid, "block_threads": 256, "regs": 64, "pct_kernel_time": 40.0, "flags": []},
+                {"short_name": "k_gemm_trit_s8_imma", "calls": 192, "total_ms": round(ms_r * 0.5, 3), "avg_us": 20.0, "grid_max": 128, "block_threads": 256, "regs": 96, "pct_kernel_time": 50.0, "flags": []},
+            ]
+            if bmma_calls > 0:
+                kernels.append({"short_name": "k_27b_bmma_kv_score_pages", "calls": bmma_calls, "total_ms": 0.4, "avg_us": 12.0, "grid_max": 32, "block_threads": 128, "regs": 48, "pct_kernel_time": 4.0, "flags": []})
+            payload = {
+                "kind": "nsys",
+                "source": str(path),
+                "gpu": {"name": "RTX 4060 Ti", "sm_count": 34, "bw_gb_s": 288.0, "vram_gb": 16.0},
+                "summary": {"window_ms": ms_r * 10, "gpu_busy_ms": ms_r * 9.8, "gpu_idle_ms": ms_r * 0.2, "gpu_idle_pct": 2.0, "rounds": 10, "ms_per_round": ms_r, "total_kernel_launches": 256 + bmma_calls, "distinct_kernels": len(kernels), "h2d_calls": 0, "d2h_calls": 0, "d2d_calls": 0, "pageable_memcpy_calls": 0},
+                "kernels": kernels,
+                "idle_gap_chains": [],
+                "warnings": [],
+            }
+            path.write_text(json.dumps(payload), encoding="utf-8")
+
+        d4 = self.td / "cf_4k.json"
+        d16 = self.td / "cf_16k.json"
+        d64 = self.td / "cf_64k.json"
+        d_bad_short = self.td / "cf_short_16k_bug.json"
+        d_good_short = self.td / "cf_short_16k_ok.json"
+        _mk_nsys(d4, 12.0, bmma_calls=0, attn_grid=32)
+        _mk_nsys(d16, 18.0, bmma_calls=32, attn_grid=64)
+        _mk_nsys(d64, 34.0, bmma_calls=32, attn_grid=128)
+        # Buggy short prompt (138 + 16K decode): N_TOK guard skipped BMMA (0 calls) and collapsed grid 64 -> 16!
+        _mk_nsys(d_bad_short, 28.0, bmma_calls=0, attn_grid=16)
+        # Fixed short prompt: BMMA active (32 calls) and grid_max=64 matching 16K long-prompt!
+        _mk_nsys(d_good_short, 18.4, bmma_calls=32, attn_grid=64)
+
+        r_bad = run_diag(
+            "cost-fit", "--nsys", f"4={d4}", f"16={d16}", f"64={d64}",
+            "--x-name", "ctx_k",
+            "--short-prompt-long-decode", str(d_bad_short),
+            "--decode-pos", "16",
+            check=False,
+        )
+        self.assertEqual(r_bad.returncode, 1, f"Expected fail-closed exit 1 on short-prompt bug:\n{r_bad.stdout}")
+        rep_bad = json.loads(r_bad.stdout)
+        self.assertFalse(rep_bad["sweep_valid"])
+        self.assertEqual(rep_bad["prompt_vs_decode_gate"], "FAIL")
+        self.assertTrue(any("PROMPT_LEN_HARDCODE_BMMA_SKIP" in w for w in rep_bad.get("warnings", [])), rep_bad)
+        self.assertTrue(any("PROMPT_LEN_HARDCODE_SPLITS_COLLAPSE" in w for w in rep_bad.get("warnings", [])), rep_bad)
+
+        r_ok = run_diag(
+            "cost-fit", "--nsys", f"4={d4}", f"16={d16}", f"64={d64}",
+            "--x-name", "ctx_k",
+            "--short-prompt-long-decode", str(d_good_short),
+            "--decode-pos", "16",
+            check=False,
+        )
+        self.assertEqual(r_ok.returncode, 0, f"Expected PASS on healthy short-prompt long-decode:\n{r_ok.stdout}")
+        rep_ok = json.loads(r_ok.stdout)
+        self.assertTrue(rep_ok["sweep_valid"])
+        self.assertEqual(rep_ok["prompt_vs_decode_gate"], "PASS")
+
+        # Without `--short-prompt-long-decode` on a context sweep, emits advisory NOT_VERIFIED without breaking rc=0
+        r_nv = run_diag("cost-fit", "--nsys", f"4={d4}", f"16={d16}", f"64={d64}", "--x-name", "ctx_k")
+        rep_nv = json.loads(r_nv.stdout)
+        self.assertEqual(rep_nv.get("prompt_vs_decode_gate"), "NOT_VERIFIED")
+
+    # 79. NCU 2025/2026 derived warp-stall pct from 18 per_issue_active ratios + pcsamp + partial-metrics guard
+    def test_79_ncu_derived_stall_pct_from_issue_active_ratios_and_partial_guard(self) -> None:
+        reasons = [
+            "barrier", "branch_resolving", "dispatch_stall", "drain", "imc_miss",
+            "lg_throttle", "long_scoreboard", "math_pipe_throttle", "membar",
+            "mio_throttle", "misc", "no_instruction", "not_selected", "selected",
+            "short_scoreboard", "sleeping", "tex_throttle", "wait",
+        ]
+        # Case 1: Real NCU 2026 --set full distribution (no legacy *_per_warp_active.pct)
+        # mio_throttle=0.287369 / 21.578807 = 1.33%, pcsamp=180 / 7312 = 2.46%
+        full_ratios = {
+            "barrier": 1.498366, "branch_resolving": 0.221571, "dispatch_stall": 0.052045,
+            "drain": 0.050825, "imc_miss": 0.098097, "lg_throttle": 0.648439,
+            "long_scoreboard": 9.371778, "math_pipe_throttle": 4.604006, "membar": 0.0,
+            "mio_throttle": 0.287369, "misc": 0.000361, "no_instruction": 0.049436,
+            "not_selected": 0.294303, "selected": 0.999999, "short_scoreboard": 0.788138,
+            "sleeping": 0.0, "tex_throttle": 0.0, "wait": 2.614074,
+        }
+        pcs_reasons = [r if r != "no_instruction" else "no_instructions" for r in reasons]
+        full_pcs = {
+            "barrier": 546, "branch_resolving": 65, "dispatch_stall": 16, "drain": 22,
+            "imc_miss": 29, "lg_throttle": 234, "long_scoreboard": 3352,
+            "math_pipe_throttle": 1377, "membar": 0, "mio_throttle": 180, "misc": 1,
+            "no_instructions": 25, "not_selected": 94, "selected": 330,
+            "short_scoreboard": 230, "sleeping": 0, "tex_throttle": 0, "wait": 811,
+        }
+        cols = (
+            ["ID", "Kernel Name", "Grid Size", "Block Size", "CC", "gpu__time_duration.sum"]
+            + [f"smsp__average_warps_issue_stalled_{r}_per_issue_active.ratio" for r in reasons]
+            + [f"smsp__pcsamp_warps_issue_stalled_{r}" for r in pcs_reasons]
+            + [f"smsp__pcsamp_warps_issue_stalled_{r}_not_issued" for r in pcs_reasons]
+        )
+        units = ["", "", "", "", "", "us"] + ["inst"] * len(reasons) + ["warp"] * (2 * len(pcs_reasons))
+        # Row 0: low MIO (1.33%), Row 1: high MIO (3.0/20.0 = 15.0%), Row 2: high ratio 1.6 but low pct (1.6/32.0 = 5.0% -> must NOT false-fire MIO_THROTTLED!)
+        r0 = (
+            ["0", "void k_low_mio(int*)", "(64, 1, 1)", "(256, 1, 1)", "8.9", "100.0"]
+            + [str(full_ratios[r]) for r in reasons]
+            + [str(full_pcs[r]) for r in pcs_reasons]
+            + [str(full_pcs[r]) for r in pcs_reasons]
+        )
+        hi_ratios = {r: 0.0 for r in reasons}
+        hi_ratios.update({"selected": 1.0, "mio_throttle": 3.0, "long_scoreboard": 10.0, "wait": 6.0})
+        r1 = (
+            ["1", "void k_high_mio(int*)", "(64, 1, 1)", "(256, 1, 1)", "8.9", "120.0"]
+            + [str(hi_ratios[r]) for r in reasons]
+            + ["0"] * (2 * len(pcs_reasons))
+        )
+        hi_warps_ratios = {r: 0.0 for r in reasons}
+        hi_warps_ratios.update({"selected": 1.0, "mio_throttle": 1.6, "long_scoreboard": 20.0, "wait": 9.4})
+        r2 = (
+            ["2", "void k_many_warps_ok_mio(int*)", "(64, 1, 1)", "(256, 1, 1)", "8.9", "130.0"]
+            + [str(hi_warps_ratios[r]) for r in reasons]
+            + ["0"] * (2 * len(pcs_reasons))
+        )
+        csv_full = self.td / "ncu_2026_full_79.csv"
+        csv_full.write_text(
+            "\n".join(",".join(f'"{x}"' for x in row) for row in (cols, units, r0, r1, r2)) + "\n",
+            encoding="utf-8",
+        )
+        out_j = self.td / "ncu_2026_full_79.json"
+        res = run_diag("ncu", str(csv_full), "--full", "--out", str(out_j))
+        by_name = {k["short_name"]: k for k in json.loads(out_j.read_text(encoding="utf-8"))["kernels"]}
+
+        kl = by_name["k_low_mio"]
+        self.assertAlmostEqual(kl["headline"]["mio_stall_pct"], 1.33, places=2)
+        self.assertAlmostEqual(kl["headline"]["mio_pcsamp_pct"], 2.46, places=2)
+        self.assertAlmostEqual(kl["headline"]["long_sb_pct"], 43.43, places=2)
+        self.assertAlmostEqual(kl["headline"]["short_sb_pct"], 3.65, places=2)
+        self.assertAlmostEqual(kl["headline"]["barrier_pct"], 6.94, places=2)
+        self.assertNotIn("MIO_THROTTLED", {d["pattern"] for d in kl["diagnoses"]})
+        self.assertIn("MIO=1.3%(0.29x)", res.stdout)
+        self.assertIn("Stalls: long_scoreboard=43.4%", res.stdout)
+        self.assertIn("mio_pcsamp=2.46%", res.stdout)
+
+        kh = by_name["k_high_mio"]
+        self.assertAlmostEqual(kh["headline"]["mio_stall_pct"], 15.0, places=2)
+        self.assertIn("MIO_THROTTLED", {d["pattern"] for d in kh["diagnoses"]})
+
+        kw = by_name["k_many_warps_ok_mio"]
+        self.assertAlmostEqual(kw["headline"]["mio_stall_pct"], 5.0, places=2)
+        self.assertNotIn("MIO_THROTTLED", {d["pattern"] for d in kw["diagnoses"]})
+
+        # Case 2 (anti-false-positive guard): partial --metrics CSV with ONLY mio_throttle ratio must NOT derive 100.0%!
+        csv_part = self.td / "ncu_partial_79.csv"
+        csv_part.write_text(
+            '"ID","Kernel Name","Grid Size","Block Size","CC","gpu__time_duration.sum","smsp__average_warps_issue_stalled_mio_throttle_per_issue_active.ratio"\n'
+            '"","","","","","us","inst"\n'
+            '"0","void k_partial(int*)","(64, 1, 1)","(256, 1, 1)","8.9","50.0","0.29"\n',
+            encoding="utf-8",
+        )
+        out_p = self.td / "ncu_partial_79.json"
+        res_p = run_diag("ncu", str(csv_part), "--out", str(out_p))
+        kp = json.loads(out_p.read_text(encoding="utf-8"))["kernels"][0]
+        self.assertIsNone(kp["headline"]["mio_stall_pct"])
+        self.assertAlmostEqual(kp["headline"]["mio_stall_ratio"], 0.29, places=2)
+        self.assertNotIn("MIO_THROTTLED", {d["pattern"] for d in kp["diagnoses"]})
+        self.assertIn("MIO=0.29x", res_p.stdout)
+
+        # Case 3: NCU demangler collapsing `<<unnamed>::` into `<unnamed>::` MUST NOT truncate short_name to `2>`
+        import gpu_diag as gd
+        self.assertEqual(
+            gd.short_kernel_name("void k_plain8_imma_u8s8_rung<unnamed>::R2bAdaTag, 1, 3, 2>(const signed char *, int)"),
+            "k_plain8_imma_u8s8_rung<<unnamed>::R2bAdaTag, 1, 3, 2>",
+        )
+        self.assertEqual(
+            gd.short_kernel_name("void <unnamed>::k_anon_ns<1, 2>(int *)"),
+            "<unnamed>::k_anon_ns<1, 2>",
+        )
+
+    def test_90_sass_conflicts_live_silicon_and_fail_closed(self) -> None:
+        """Contract (SKILL.md Step 1c): `gpu_diag.py sass-conflicts` MUST pinpoint per-line N-way SMEM bank conflicts
+        (even when warp stall samples == 0), distinguish 32-way conflict vs 0-conflict kernels on live silicon,
+        and fail closed on non-.ncu-rep* inputs."""
+        # 1) Negative / fail-closed: passing .csv instead of .ncu-rep* must exit non-zero
+        bad_csv = self.td / "not_a_rep.csv"
+        bad_csv.write_text("col\n1\n", encoding="utf-8")
+        r_bad = run_diag("sass-conflicts", str(bad_csv), check=False)
+        self.assertNotEqual(r_bad.returncode, 0)
+        self.assertIn(".ncu-rep", r_bad.stderr)
+
+        # 2) Live silicon: 32-way SMEM bank-conflict kernel vs clean 0-conflict kernel
+        gpu_arch = _detect_local_gpu_arch()
+        if not (gpu_arch and shutil.which("nvcc") and shutil.which("ncu")):
+            self.skipTest("Requires live NVIDIA GPU + nvcc + ncu")
+        cu = self.td / "smem_bc_live.cu"
+        cu.write_text(
+            "#include <cuda_runtime.h>\n"
+            "__global__ void k_smem_bc32(int* out) {\n"
+            "    __shared__ int sm[32][32];\n"
+            "    int t = threadIdx.x;\n"
+            "    sm[t][0] = t;\n"
+            "    __syncthreads();\n"
+            "    int acc = 0;\n"
+            "    for (int r = 0; r < 16; ++r) acc += sm[(t + r) & 31][0];\n"
+            "    out[blockIdx.x * 32 + t] = acc;\n"
+            "}\n"
+            "__global__ void k_smem_clean(int* out) {\n"
+            "    __shared__ int sm[32];\n"
+            "    int t = threadIdx.x;\n"
+            "    sm[t] = t;\n"
+            "    __syncthreads();\n"
+            "    int acc = 0;\n"
+            "    for (int r = 0; r < 16; ++r) acc += sm[(t + r) & 31];\n"
+            "    out[blockIdx.x * 32 + t] = acc;\n"
+            "}\n"
+            "int main() {\n"
+            "    int *d = nullptr; cudaMalloc(&d, 4096 * sizeof(int));\n"
+            "    k_smem_bc32<<<64, 32>>>(d);\n"
+            "    k_smem_clean<<<64, 32>>>(d);\n"
+            "    cudaDeviceSynchronize(); cudaFree(d);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        exe = self.td / "smem_bc_live"
+        subprocess.check_call(["nvcc", "-O3", f"-arch={gpu_arch}", "-lineinfo", str(cu), "-o", str(exe)])
+        cap_dir = self.td / "ncu_bc_cap"
+        r_cap = run_diag("ncu-capture", "-o", str(cap_dir), "-k", "k_smem_bc32", "-k", "k_smem_clean", "-c", "1", "--", str(exe), check=False)
+        if r_cap.returncode != 0 and ("ERR_NVGPUCTRPERM" in (r_cap.stdout + r_cap.stderr) or "permission" in (r_cap.stdout + r_cap.stderr).lower()):
+            self.skipTest("NCU hardware counters require elevated permissions")
+        self.assertEqual(r_cap.returncode, 0, r_cap.stdout + r_cap.stderr)
+        reps = sorted(cap_dir.glob("*.ncu-rep*"))
+        self.assertEqual(len(reps), 2, f"Expected 2 captured .ncu-rep* files, got {reps}")
+
+        out_sc = self.td / "sass_conflicts_90.json"
+        r_sc = run_diag("sass-conflicts", *[str(p) for p in reps], "--out", str(out_sc))
+        self.assertEqual(r_sc.returncode, 0, r_sc.stdout + r_sc.stderr)
+        sc = json.loads(out_sc.read_text(encoding="utf-8"))
+        self.assertEqual(sc["kind"], "sass_conflicts")
+        self.assertEqual(sc["sort"], "conflicts")
+        by_k = {k["short_name"]: k for k in sc["kernels"]}
+        self.assertIn("k_smem_bc32", by_k, by_k)
+        self.assertIn("k_smem_clean", by_k, by_k)
+        self.assertGreater(by_k["k_smem_bc32"]["total_shared_wf_excessive"], 0, by_k["k_smem_bc32"])
+        self.assertTrue(
+            any(h["shared_wf_excessive"] > 0 and h["shared_nway"] >= 16 for h in by_k["k_smem_bc32"]["hot_instructions"]),
+            by_k["k_smem_bc32"]["hot_instructions"],
+        )
+        self.assertEqual(by_k["k_smem_clean"]["total_shared_wf_excessive"], 0, by_k["k_smem_clean"])
+        self.assertEqual(by_k["k_smem_clean"]["hot_instructions"], [], by_k["k_smem_clean"])
+
+
