@@ -1486,5 +1486,59 @@ template __global__ void k_tmpl_demo<32, true>(int*);
         self.assertEqual(classify_kernel_op("k_r3_wgmma_plain8"), "gemm.quant")
         self.assertEqual(classify_kernel_op("k_r4_tcgen05_plain8"), "gemm.quant")
         self.assertEqual(classify_kernel_op("k_moe_grouped_imma_b128"), "moe.grouped")
+        self.assertEqual(classify_kernel_op("k_syrk_add_sym_f32"), "gemm.quant")
+        self.assertEqual(classify_kernel_op("k_syrk_tf32"), "gemm.quant")
+
+        # 4) Converter/BLAS/optimizer production kernels & tests/ harnesses must NOT spam NAMING-03,
+        #    while plan/phase/stage/task/KB-optimized jargon in dirs/files/kernels/comments MUST trigger NAMING-04
+        #    (and legitimate `Stage 1` / `phase 0` / `fp8` / `p1_2b` MUST NOT false-positive!).
+        conv_ok = self.td / "conv_clean"
+        (conv_ok / "tests").mkdir(parents=True)
+        (conv_ok / "hout_triu.cuh").write_text(
+            "// Stage-2 merge & next-stage 16 B prefetch (mbarrier phase 0 -> phase 1, fp8 input)\n"
+            "__global__ void k_syrk_add_sym_f32(const float* a, float* b) { int i = threadIdx.x; b[i] = a[i]; }\n"
+            "__global__ void k_plain_ldlq_block_reg_f32(const float* a, float* b) { int i = threadIdx.x; b[i] = a[i]; }\n"
+            "__global__ void k_fisher_eb_shrink_f32(const float* a, float* b) { int i = threadIdx.x; b[i] = a[i]; }\n"
+            "__global__ void k_srow_adamw_step_f32(const float* a, float* b) { int i = threadIdx.x; b[i] = a[i]; }\n"
+            "__global__ void k_while_step_i32(const int* a, int* b) { int i = threadIdx.x; b[i] = a[i]; }\n",
+            encoding="utf-8",
+        )
+        (conv_ok / "tests" / "bench_all_custom.cu").write_text(
+            "__global__ void k_stress_dram_thrash(const int* a, int* b) { int i = threadIdx.x; b[i] = a[i]; }\n"
+            "__global__ void k_test_exact_fdiv_rn(const float* a, float* b) { int i = threadIdx.x; b[i] = a[i]; }\n"
+            "__global__ void k_decode_parity_57(const int* a, int* b) { int i = threadIdx.x; b[i] = a[i]; }\n",
+            encoding="utf-8",
+        )
+        out_co = self.td / "hyg_conv_ok_93.json"
+        r_co = run_diag("hygiene", str(conv_ok), "--strict", "--no-dup-check", "--no-dead-helpers", "--out", str(out_co))
+        self.assertEqual(r_co.returncode, 0, r_co.stdout + r_co.stderr)
+        dco = json.loads(out_co.read_text(encoding="utf-8"))
+        self.assertEqual(dco["naming_recommendations"]["count"], 0, dco["naming_recommendations"])
+
+        jargon_root = self.td / "jargon_src" / "p8_gpu"
+        jargon_root.mkdir(parents=True)
+        (jargon_root / "conv_p8_fisher.cuh").write_text(
+            "// Plan 8 Phase 1: KB-optimized Fisher probe for Task 0a\n"
+            "__global__ void k_p8_fisher_row_acc(const float* a, float* b) { int i = threadIdx.x; b[i] = a[i]; }\n",
+            encoding="utf-8",
+        )
+        (jargon_root / "bench_plan8_gpu.cu").write_text(
+            "// Stage-7 benchmark harness\n"
+            "__global__ void k_test_smoke(const int* a, int* b) { int i = threadIdx.x; b[i] = a[i]; }\n",
+            encoding="utf-8",
+        )
+        out_jg = self.td / "hyg_jargon_93.json"
+        r_jg = run_diag("hygiene", str(jargon_root), "--strict", "--no-dup-check", "--no-dead-helpers", "--out", str(out_jg))
+        self.assertEqual(r_jg.returncode, 0, "NAMING-04 advisory must stay non-blocking!")
+        djg = json.loads(out_jg.read_text(encoding="utf-8"))
+        jg_rules = {(it["rule"], it["symbol"]) for it in djg["naming_recommendations"]["items"]}
+        self.assertIn(("NAMING-04_WORKFLOW_JARGON", "p8_gpu"), jg_rules)
+        self.assertIn(("NAMING-04_WORKFLOW_JARGON", "conv_p8_fisher.cuh"), jg_rules)
+        self.assertIn(("NAMING-04_WORKFLOW_JARGON", "k_p8_fisher_row_acc"), jg_rules)
+        self.assertIn(("NAMING-04_WORKFLOW_JARGON", "bench_plan8_gpu.cu"), jg_rules)
+        self.assertTrue(any(r == "NAMING-04_WORKFLOW_JARGON_COMMENT" for r, _ in jg_rules), jg_rules)
+        # Ensure CLI output does NOT truncate the concise advice
+        self.assertIn("ask user before renaming", r_jg.stdout)
+        self.assertNotIn("NAMING-03_OP_MATCHER_TOKEN", r_jg.stdout)
 
 

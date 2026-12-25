@@ -264,7 +264,7 @@ def classify_kernel_op(kernel_name: str) -> str | None:
         return "ssm.gdn"
     if re.search(r"(?:^|[\W_])(?:moe|expert|router|routed)(?:$|[\W_])", s):
         return "moe.grouped"
-    if re.search(r"gemm|gemv|imma|hmma|qmma|bmma|wgmma|tcgen05|omma|ozaki|dp4a|q4_k|q6_k|q8_0|w8a8|w4a8|mxfp4|nvfp4|ffn|mlp|proj|linear|matmul|quant", s):
+    if re.search(r"gemm|gemv|syrk|trsm|blas|imma|hmma|qmma|bmma|wgmma|tcgen05|omma|ozaki|dp4a|q4_k|q6_k|q8_0|w8a8|w4a8|mxfp4|nvfp4|ffn|mlp|proj|linear|matmul|quant", s):
         return "gemm.quant"
     return None
 

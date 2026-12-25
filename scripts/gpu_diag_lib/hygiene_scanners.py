@@ -869,30 +869,110 @@ _SNAKE_CASE_STEM_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _RUNG_FILE_STEM_RE = re.compile(r"^(?:r\d+[a-z]?_[a-z0-9_]+|arch_[a-z0-9_]+)$")
 _GENERIC_FILE_STEM_RE = re.compile(r"^(?:kernels?|misc|utils?\d*|helpers?\d*|common_kernels?|tmp[a-z0-9_]*|foo[a-z0-9_]*|bar[a-z0-9_]*)$")
 _HARNESS_FILE_STEM_RE = re.compile(r"^(?:test|bench|probe|check|main)(?:_|$)")
+_HARNESS_DIR_NAMES = frozenset({"test", "tests", "bench", "benches", "benchmarks", "examples"})
+_HARNESS_KERNEL_PREFIX_RE = re.compile(r"^k_(?:test|bench|stress|probe|check|dummy|mock|verify|parity)_")
 _RUNG_STEM_PREFIX_RE = re.compile(r"^(r\d+[a-z]?)_")
+_WORKFLOW_JARGON_IDENT_RE = re.compile(
+    r"(?:^|_)(?:"
+    r"plan\d+|phase\d+|stage\d+|task\d+[a-z]?|step\d+|sprint\d+|ticket\d+|wave\d+|"
+    r"wip|scratch|kb_?opt(?:imized)?|"
+    r"p(?:[3-9]|\d{2,})"
+    r")(?:_|$)",
+    re.I,
+)
+_WORKFLOW_JARGON_COMMENT_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"plan\s*[-#]?\s*\d+|"
+    r"task\s*[-#]?\s*\d+[a-z]?|"
+    r"sprint\s*[-#]?\s*\d+|"
+    r"ticket\s*[-#]?\s*\d+|"
+    r"stage\s*[-#]?\s*(?:[5-9]|\d{2,})(?!\s*(?:[bB]\b|bytes?\b|bits?\b|elems?\b|int|uint|float|half|warps?\b|ctas?\b|rows?\b|cols?\b|tiles?\b|vecs?\b|words?\b|lanes?\b|kib\b|mib\b|kb\b|mb\b))|"
+    r"phase\s*[-#]?\s*(?:[4-9]|\d{2,})\b|"
+    r"kb[-_\s]+opt(?:imized|imization)?\b"
+    r")",
+    re.I,
+)
 _CANONICAL_OP_TOKEN_RE = re.compile(
     r"(?:^|_)(?:"
     r"attn|attention|kv|sdpa|flash|split_?kv|"
-    r"gemm|gemv|imma|hmma|qmma|bmma|dp4a|wgmma|tcgen05|omma|ozaki\d*|matmul|proj|linear|ffn|mlp|"
+    r"gemm|gemv|syrk|trsm|trmm|blas|imma|hmma|qmma|bmma|dp4a|wgmma|tcgen05|omma|ozaki\d*|matmul|proj|linear|ffn|mlp|"
     r"moe|expert|router|route|"
     r"gdn|ssm|mamba|conv1d|wy|recur|delta|"
-    r"epi|epilogue|rmsnorm|layernorm|norm|rope|swiglu|geglu|silu|gelu|argmax|lm_head|unembed|embed|vocab|logits?|"
-    r"graph|act|fwht|hadamard|splitk|reduce|merge|gather|scatter|quant|dequant|repack|unpack|pack|copy|fill|zero|init|shadow|"
+    r"epi|epilogue|rmsnorm|layernorm|norm|rope|swiglu|geglu|silu|gelu|softmax|argmax|topk|lm_head|unembed|embed|vocab|logits?|"
+    r"chol|cholesky|qr|svd|triu|tril|sym|transpose|permute|"
+    r"ldlq|gptq|hessian|fisher|adamw?|sgd|optim|heal|calib|scale|rescale|smooth|clip|clamp|round|cast|cvt|"
+    r"graph|while|cond|dispatch|act|fwht|hadamard|splitk|reduce|merge|gather|scatter|sort|scan|prefix|hist|histogram|"
+    r"quant|dequant|repack|unpack|pack|bitpack|bitunpack|copy|fill|zero|init|shadow|crc|hash|rng|rand|"
     r"r\d+[a-z]?"
     r")(?:_|$)"
 )
 
 
+def _is_harness_path(f: Path) -> bool:
+    if _HARNESS_FILE_STEM_RE.match(f.stem.lower()):
+        return True
+    return any(part.lower() in _HARNESS_DIR_NAMES for part in f.parts[:-1])
+
+
+def _extract_comment_spans(txt: str) -> list[tuple[int, str]]:
+    """Return `(line_no, comment_text)` tuples for all `//` and `/* ... */` comments."""
+    spans: list[tuple[int, str]] = []
+    i = 0
+    n = len(txt)
+    line_no = 1
+    while i < n:
+        ch = txt[i]
+        if ch == "\n":
+            line_no += 1
+            i += 1
+        elif ch in ('"', "'"):
+            q = ch
+            i += 1
+            while i < n:
+                if txt[i] == "\\" and i + 1 < n:
+                    if txt[i + 1] == "\n":
+                        line_no += 1
+                    i += 2
+                    continue
+                if txt[i] == "\n":
+                    line_no += 1
+                if txt[i] == q:
+                    i += 1
+                    break
+                i += 1
+        elif ch == "/" and i + 1 < n and txt[i + 1] == "/":
+            start_ln = line_no
+            j = txt.find("\n", i + 2)
+            if j == -1:
+                j = n
+            spans.append((start_ln, txt[i + 2 : j]))
+            i = j
+        elif ch == "/" and i + 1 < n and txt[i + 1] == "*":
+            start_ln = line_no
+            j = txt.find("*/", i + 2)
+            if j == -1:
+                j = n
+            seg = txt[i + 2 : j]
+            spans.append((start_ln, seg))
+            line_no += seg.count("\n")
+            i = j + 2 if j < n else n
+        else:
+            i += 1
+    return spans
+
+
 def _scan_naming_recommendations(files: list[Path]) -> list[dict[str, Any]]:
-    """Advisory-only rung & op-domain naming scanner (NEVER blocks hygiene/strict).
+    """Advisory-only rung, op-domain & workflow-jargon naming scanner (NEVER blocks hygiene/strict).
 
     Recommended portable scheme (keeps `gpu_diag.py` op/KB matchers deterministic):
       - Dirs: `arch/` (`arch_common.cuh`, `arch_ops.cuh`, `r<N>[a-z]?_<arch>_ops.cuh`),
               `rungs/` (`r<N>[a-z]?_<arch>.cu`), and op dirs (`attn/`, `gemm/`, `ssm/`, `epilogue/`, `gather/`, `core/`).
       - Kernels: `k_[<rung>_]<op_domain>_<mechanism_or_stage>[_<variant>]` (lowercase snake_case).
+      - Zero plan/phase/stage/task/agent workflow jargon (`plan8`, `p8_`, `Task 0a`, `KB-optimized`) in paths, symbols, or comments.
     Agents MUST ask the user before renaming existing files or kernels.
     """
     recs: list[dict[str, Any]] = []
+    seen_jargon_dirs: set[Path] = set()
     for f in files:
         if f.suffix not in (".cu", ".cuh"):
             continue
@@ -900,12 +980,68 @@ def _scan_naming_recommendations(files: list[Path]) -> list[dict[str, Any]]:
         orig_lines = txt.splitlines()
         stem = f.stem
         parent_name = f.parent.name.lower()
-        is_harness = bool(_HARNESS_FILE_STEM_RE.match(stem.lower()))
+        is_harness = _is_harness_path(f)
         first_code_idx = next(
             (i for i, ln in enumerate(orig_lines) if ln.strip() and not ln.strip().startswith(("//", "/*", "*", "#pragma", "#include"))),
             len(orig_lines),
         )
         file_opt_out = bool(_NAMING_OK_RE.search("\n".join(orig_lines[:first_code_idx])))
+
+        # NAMING-04 (dir / filename): catch plan/phase/stage/task/wip jargon even in test/bench files
+        if not file_opt_out:
+            if f.parent not in seen_jargon_dirs:
+                dm = _WORKFLOW_JARGON_IDENT_RE.search(parent_name)
+                if dm:
+                    seen_jargon_dirs.add(f.parent)
+                    tok = dm.group(0).strip("_")
+                    recs.append({
+                        "rule": "NAMING-04_WORKFLOW_JARGON",
+                        "severity": "ADVISORY",
+                        "file": str(f.parent),
+                        "line": 1,
+                        "symbol": f.parent.name,
+                        "snippet": (
+                            f"Directory `{f.parent.name}/` contains plan/workflow token `{tok}` — "
+                            "name directories by domain/architecture (ask user before renaming)."
+                        ),
+                    })
+            fm = _WORKFLOW_JARGON_IDENT_RE.search(stem.lower())
+            if fm:
+                tok = fm.group(0).strip("_")
+                recs.append({
+                    "rule": "NAMING-04_WORKFLOW_JARGON",
+                    "severity": "ADVISORY",
+                    "file": str(f),
+                    "line": 1,
+                    "symbol": f.name,
+                    "snippet": (
+                        f"File `{f.name}` contains plan/workflow token `{tok}` — "
+                        "name files by algorithm/domain, not plan/phase/task (ask user before renaming)."
+                    ),
+                })
+
+            # NAMING-04 (comments): summarize workflow/plan/task/KB-optimized jargon once per file
+            c_hits: list[tuple[int, str]] = []
+            for cln, ctxt in _extract_comment_spans(txt):
+                for cm in _WORKFLOW_JARGON_COMMENT_RE.finditer(ctxt):
+                    c_hits.append((cln, cm.group(0).strip()))
+            if c_hits:
+                uniq_toks = list(dict.fromkeys(tok for _, tok in c_hits))[:4]
+                uniq_lns = list(dict.fromkeys(ln for ln, _ in c_hits))[:4]
+                tok_s = ", ".join(f"`{t}`" for t in uniq_toks)
+                ln_s = ", ".join(f"L{ln}" for ln in uniq_lns)
+                more = f" (+{len(c_hits) - len(uniq_lns)} more)" if len(c_hits) > len(uniq_lns) else ""
+                recs.append({
+                    "rule": "NAMING-04_WORKFLOW_JARGON_COMMENT",
+                    "severity": "ADVISORY",
+                    "file": str(f),
+                    "line": c_hits[0][0],
+                    "symbol": uniq_toks[0],
+                    "snippet": (
+                        f"Comments contain plan/task jargon ({tok_s} at {ln_s}{more}) — "
+                        "document algorithm/contract instead of plan/task IDs."
+                    ),
+                })
 
         # NAMING-01: File stem / rung-directory conventions (skip test/bench harness files or header opt-out)
         if not is_harness and not file_opt_out:
@@ -917,8 +1053,7 @@ def _scan_naming_recommendations(files: list[Path]) -> list[dict[str, Any]]:
                     "line": 1,
                     "symbol": f.name,
                     "snippet": (
-                        f"File `{f.name}` is not lowercase snake_case; recommended layout: "
-                        "`rungs/r<N>_<arch>.cu`, `arch/r<N>_<arch>_ops.cuh`, or `<op_domain>/<name>.cuh` "
+                        f"File `{f.name}` is not lowercase snake_case; use `rungs/r<N>_<arch>.cu` or `<op_domain>/<name>.cuh` "
                         "(ask user before renaming)."
                     ),
                 })
@@ -930,8 +1065,7 @@ def _scan_naming_recommendations(files: list[Path]) -> list[dict[str, Any]]:
                     "line": 1,
                     "symbol": f.name,
                     "snippet": (
-                        f"Generic filename `{f.name}`; recommended domain/rung name such as "
-                        "`attn/kv_<fmt>.cuh`, `gemm/gemm_<isa>.cuh`, `epilogue/epilogue_<dtype>.cuh`, or `rungs/r<N>_<arch>.cu` "
+                        f"Generic filename `{f.name}`; use domain/rung name (`attn/kv_*.cuh`, `gemm/gemm_*.cuh`, `rungs/r<N>_<arch>.cu`) "
                         "(ask user before renaming)."
                     ),
                 })
@@ -943,12 +1077,12 @@ def _scan_naming_recommendations(files: list[Path]) -> list[dict[str, Any]]:
                     "line": 1,
                     "symbol": f.name,
                     "snippet": (
-                        f"File `{parent_name}/{f.name}` does not follow rung naming (`r<N>[a-z]?_<arch>.cu` / "
-                        "`r<N>[a-z]?_<arch>_ops.cuh` / `arch_<role>.cuh`) (ask user before renaming)."
+                        f"File `{parent_name}/{f.name}` deviates from rung naming (`r<N>[a-z]?_<arch>.cu` / `arch_<role>.cuh`) "
+                        "(ask user before renaming)."
                     ),
                 })
 
-        # NAMING-02 & NAMING-03: __global__ kernel naming & op-matcher token visibility
+        # NAMING-02, NAMING-03 & NAMING-04: __global__ kernel naming, op-matcher token & workflow jargon
         clean_txt = _strip_block_comments_preserve_lines(txt)
         rung_from_file = None
         if parent_name == "rungs":
@@ -978,7 +1112,7 @@ def _scan_naming_recommendations(files: list[Path]) -> list[dict[str, Any]]:
                     "symbol": kname,
                     "snippet": (
                         f"Kernel `{kname}` deviates from lowercase `{suggested_prefix}<op_domain>_<stage>[_<variant>]` "
-                        "(recommendation only — ask user before renaming)."
+                        "(ask user before renaming)."
                     ),
                 })
             elif rung_from_file and not kname.startswith(f"k_{rung_from_file}_"):
@@ -990,10 +1124,24 @@ def _scan_naming_recommendations(files: list[Path]) -> list[dict[str, Any]]:
                     "symbol": kname,
                     "snippet": (
                         f"Rung file `rungs/{f.name}` defines `{kname}` without rung prefix `k_{rung_from_file}_` "
-                        "(recommendation only — ask user before renaming)."
+                        "(ask user before renaming)."
                     ),
                 })
-            if not _CANONICAL_OP_TOKEN_RE.search(k_low):
+            km_jargon = _WORKFLOW_JARGON_IDENT_RE.search(k_low)
+            if km_jargon:
+                tok = km_jargon.group(0).strip("_")
+                recs.append({
+                    "rule": "NAMING-04_WORKFLOW_JARGON",
+                    "severity": "ADVISORY",
+                    "file": str(f),
+                    "line": line_no,
+                    "symbol": kname,
+                    "snippet": (
+                        f"Kernel `{kname}` embeds plan/workflow token `{tok}` — "
+                        "name kernels by op/algorithm, not plan/phase/task (ask user before renaming)."
+                    ),
+                })
+            if not is_harness and not _HARNESS_KERNEL_PREFIX_RE.match(k_low) and not _CANONICAL_OP_TOKEN_RE.search(k_low):
                 recs.append({
                     "rule": "NAMING-03_OP_MATCHER_TOKEN",
                     "severity": "ADVISORY",
@@ -1001,9 +1149,8 @@ def _scan_naming_recommendations(files: list[Path]) -> list[dict[str, Any]]:
                     "line": line_no,
                     "symbol": kname,
                     "snippet": (
-                        f"Kernel `{kname}` has no canonical op token (`attn`/`kv`/`gemm`/`gemv`/`imma`/`dp4a`/`moe`/`gdn`/`ssm`/"
-                        "`epi`/`rmsnorm`/`argmax`/`gather`/`splitk_reduce`/`graph`/`r<N>_`), so `gpu_diag` op matchers & KB checklists "
-                        "cannot auto-bind it (ask user before renaming)."
+                        f"Kernel `{kname}` has no recognized op token -> `gpu_diag` KB matchers cannot auto-bind it "
+                        "(ask user before renaming)."
                     ),
                 })
     return recs

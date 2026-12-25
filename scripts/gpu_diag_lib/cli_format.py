@@ -680,9 +680,13 @@ def _print_hygiene(data: dict[str, Any], full: bool = False) -> None:
         )
         scheme = nrec.get("recommended_scheme") or {}
         if scheme.get("kernels"):
-            print(f"  Scheme: {scheme['kernels']} | dirs: arch/, rungs/r<N>_<arch>.cu, attn/, gemm/, ssm/, epilogue/, gather/, core/")
+            print(
+                f"  Scheme: {scheme['kernels']} | dirs: arch/, rungs/r<N>_<arch>.cu, attn/, gemm/, ssm/, epilogue/, gather/, core/ "
+                "| op tokens: attn/kv/gemm/gemv/syrk/imma/dp4a/moe/gdn/ssm/epi/rmsnorm/argmax/ldlq/fisher/adamw/quant/gather/graph"
+            )
         for it in n_items[:lim_n]:
-            print(f"  [ADV   ] {it['rule']} {it['file']}:{it['line']} | {it['snippet'][:130]}")
+            snip = it["snippet"] if full else it["snippet"][:180]
+            print(f"  [ADV   ] {it['rule']} {it['file']}:{it['line']} | {snip}")
         if not full and len(n_items) > lim_n:
             print(f"  ... (+{len(n_items) - lim_n} more advisory naming item(s); pass --full)")
 
