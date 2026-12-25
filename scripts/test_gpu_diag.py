@@ -4470,6 +4470,7 @@ static inline void host_prof_wrap() {
             self.skipTest("ruff binary unavailable")
         py_targets = [
             str(DIAG),
+            str(DIAG.parent / "agy_triage_guard.py"),
             str(Path(__file__).resolve()),
             str(DIAG.parent / "gpu_diag_lib"),
         ]
@@ -6230,6 +6231,118 @@ static inline void host_prof_wrap() {
         self.assertGreaterEqual(d_ar["summary"]["imad_wide_hi_warning_count"], 1)
         row_ar = next(r for r in d_ar["sass_pipe_audit"] if "k_arith_div_and_i64" in r["symbol"])
         self.assertGreaterEqual(row_ar["imad_wide_hi_ops"], 12, row_ar)
+
+    # 81. Antigravity lifecycle hook (agy_triage_guard.py): PreToolUse coverage & 2-edit stop-loss + Stop anti-inaction gates
+    def test_81_agy_triage_guard_antigravity_hooks(self) -> None:
+        guard = DIAG.parent / "agy_triage_guard.py"
+        self.assertTrue(guard.is_file(), f"Missing guard hook script: {guard}")
+        art_dir = self.td / "agy_art"
+        art_dir.mkdir()
+        transcript = self.td / "transcript.jsonl"
+        transcript.write_text("", encoding="utf-8")
+
+        def run_hook(payload: dict[str, object], extra_env: dict[str, str] | None = None) -> dict[str, object]:
+            p = dict(payload)
+            p.setdefault("artifactDirectoryPath", str(art_dir))
+            p.setdefault("transcriptPath", str(transcript))
+            env = os.environ.copy()
+            if extra_env:
+                env.update(extra_env)
+            res = subprocess.run(
+                [sys.executable, str(guard)],
+                input=json.dumps(p),
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return json.loads(res.stdout.strip())
+
+        def append_transcript(step_idx: int, content: str, typ: str = "GENERIC") -> None:
+            with transcript.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step_index": step_idx, "type": typ, "content": content}) + "\n")
+
+        # 1) Clean state: Stop allows termination ({})
+        self.assertEqual(run_hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True}), {})
+
+        # 2) Pending triage manifest blocks CUDA edits until check-coverage passes
+        mf = self.td / "diag_manifest.json"
+        mf.write_text(json.dumps({"kind": "manifest", "findings": []}), encoding="utf-8")
+        run_hook({
+            "hookEventName": "PostToolUse",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} manifest --out {mf}"}},
+        })
+        cu = self.td / "kernel_demo.cu"
+        cu.write_text(
+            "__global__ void k(int* a) { __shared__ int s[32]; s[threadIdx.x] = a[threadIdx.x]; __syncthreads(); a[threadIdx.x] = s[threadIdx.x]; }\n",
+            encoding="utf-8",
+        )
+        d_cov = run_hook({
+            "hookEventName": "PreToolUse",
+            "toolCall": {"name": "edit_file", "args": {"Path": str(cu), "Replacement": "// edit"}},
+        })
+        self.assertEqual(d_cov.get("decision"), "deny", d_cov)
+        self.assertIn("check-coverage", str(d_cov.get("reason")))
+
+        # Passing check-coverage unblocks edits
+        run_hook({
+            "hookEventName": "PostToolUse",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} check-coverage {mf} resp.json"}},
+        })
+        d_ok = run_hook({
+            "hookEventName": "PreToolUse",
+            "toolCall": {"name": "edit_file", "args": {"Path": str(cu), "Replacement": "// edit 1"}},
+        })
+        self.assertEqual(d_ok.get("decision"), "allow", d_ok)
+
+        # 3) 2-Edit blind-loop stop-loss blocks 3rd consecutive edit until inspection runs
+        for _ in range(2):
+            run_hook({
+                "hookEventName": "PostToolUse",
+                "toolCall": {"name": "edit_file", "args": {"Path": str(cu)}},
+            })
+        d_loop = run_hook({
+            "hookEventName": "PreToolUse",
+            "toolCall": {"name": "edit_file", "args": {"Path": str(cu), "Replacement": "// edit 3"}},
+        })
+        self.assertEqual(d_loop.get("decision"), "deny", d_loop)
+        self.assertIn("2-Edit Stop-Loss", str(d_loop.get("reason")))
+
+        # 4) Stop MUST block (decision="continue") while CUDA edit is dirty + __shared__/__syncthreads() lacks faial DRF
+        s_blk = run_hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True})
+        self.assertEqual(s_blk.get("decision"), "continue", s_blk)
+        self.assertIn("Unverified CUDA edit", str(s_blk.get("reason")))
+        self.assertIn("Unverified __shared__ + __syncthreads()", str(s_blk.get("reason")))
+
+        # Stop MUST yield ({}) when background tasks are still active (fullyIdle=False)
+        self.assertEqual(run_hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": False}), {})
+
+        # 5) Audit EXIT 2 [AUDIT_WARNINGS] blocks Stop even after passing faial
+        append_transcript(10, "Faial (all): kernel_demo.cu | PASS | kernels=1")
+        run_hook({
+            "hookEventName": "PostToolUse",
+            "stepIdx": 10,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} faial {cu} --mode all -b 128"}},
+        })
+        append_transcript(11, "EXIT 2 [AUDIT_WARNINGS]: imad_wide_hi=1, mufu_offload=2 (HIGH=1)")
+        run_hook({
+            "hookEventName": "PostToolUse",
+            "stepIdx": 11,
+            "error": "exit status 2",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} audit --binary ./a.out"}},
+        })
+        s_aw = run_hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True})
+        self.assertEqual(s_aw.get("decision"), "continue", s_aw)
+        self.assertIn("AUDIT_WARNINGS", str(s_aw.get("reason")))
+
+        # Clean audit (exit 0 without --allow-warnings) clears Stop gate completely
+        append_transcript(12, "AUDIT: clean")
+        run_hook({
+            "hookEventName": "PostToolUse",
+            "stepIdx": 12,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} audit --binary ./a.out"}},
+        })
+        self.assertEqual(run_hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True}), {})
 
 
 if __name__ == "__main__":

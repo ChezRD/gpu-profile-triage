@@ -1,0 +1,498 @@
+#!/usr/bin/env python3
+"""Portable Antigravity lifecycle hook enforcing gpu-profile-triage anti-inaction gates.
+
+Handles PreToolUse, PostToolUse, PreInvocation, and Stop events via Antigravity's
+strict camelCase protojson stdin/stdout contract. Zero external dependencies.
+
+Configuration (environment variables, all optional):
+  GPU_TRIAGE_MAX_BLIND_EDITS    Consecutive edits to one .cu/.cuh without SASS/profiler check (default: 2; 0 disables)
+  GPU_TRIAGE_MAX_STOP_BLOCKS    Max Stop continuations per turn before allowing stop (default: 3)
+  GPU_TRIAGE_PURE_INT_GUARD     Set to "1" to block unannotated half/fp16out intermediate buffers on PreToolUse (default: 0)
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shlex
+import sys
+from pathlib import Path
+from typing import Any
+
+SKILL_ROOT = Path(__file__).resolve().parent.parent
+SKILL_MD = SKILL_ROOT / "SKILL.md"
+GPU_DIAG_PY = Path(__file__).resolve().parent / "gpu_diag.py"
+
+CUDA_EXTS = (".cu", ".cuh", ".cu.in")
+MAX_BLIND_EDITS = int(os.environ.get("GPU_TRIAGE_MAX_BLIND_EDITS", "2"))
+MAX_STOP_BLOCKS = int(os.environ.get("GPU_TRIAGE_MAX_STOP_BLOCKS", "3"))
+PURE_INT_GUARD = os.environ.get("GPU_TRIAGE_PURE_INT_GUARD", "0") == "1"
+
+VERIFY_CMD_RE = re.compile(
+    r"\b(?:gpu_diag\.py|cuobjdump|nvdisasm|ncu|nsys|compute-sanitizer|faial-drf|faial-cost|nvcc|pytest|unittest|ctest)\b"
+)
+INSPECT_CMD_RE = re.compile(
+    r"\b(?:gpu_diag\.py|cuobjdump|nvdisasm|ncu|nsys|compute-sanitizer|faial-drf|faial-cost)\b"
+)
+SHARED_MEM_RE = re.compile(r"\b__shared__\b")
+SYNC_BAR_RE = re.compile(r"\b(?:__syncthreads|__syncwarp|bar\.sync)\b")
+FAIAL_FAIL_RE = re.compile(r"\bFAIAL_[A-Z_]+|\bDRF:\s*RACE\b|\bFAIL\s*\(\d+\s+failure")
+FAIAL_WARN_RE = re.compile(r"(?:^|\n)\s*(?:\[FAIL\]\s*FAIAL_\w+:\s*)?WARNING:[^\n]+")
+AUDIT_WARN_RE = re.compile(r"EXIT\s+2\s+\[AUDIT_WARNINGS\][^\n]*")
+PURE_INT_BAN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bcudaMalloc\s*\([^;\n]*sizeof\s*\(\s*(?:__)?half\b"), "cudaMalloc(..., sizeof(half)) intermediate"),
+    (re.compile(r"\b__shared__\s+(?:__)?(?:half|nv_bfloat16|bfloat16)\b"), "__shared__ FP16/BF16 tile"),
+)
+
+
+def _emit(obj: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def _file_sha16(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    except OSError:
+        return ""
+
+
+def _ledger_path(art_dir: Path) -> Path:
+    d = art_dir / "scratch"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / ".gpu_triage_guard_state.json"
+
+
+def _load_ledger(art_dir: Path) -> dict[str, Any]:
+    p = _ledger_path(art_dir)
+    base: dict[str, Any] = {
+        "triage_active": False,
+        "skill_read_epoch": -2,
+        "skill_read_sha": "",
+        "pending_manifest": "",
+        "dirty_after_edit": False,
+        "last_edit_path": "",
+        "cuda_edit_streak": {},
+        "unverified_faial_cuda": [],
+        "faial_parse_failed": False,
+        "faial_warnings": [],
+        "audit_warnings": [],
+        "stop_blocks_this_turn": 0,
+        "last_notified_cp": -1,
+    }
+    if not p.is_file():
+        return base
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            base.update(data)
+    except (OSError, json.JSONDecodeError):
+        pass
+    return base
+
+
+def _save_ledger(art_dir: Path, ledger: dict[str, Any]) -> None:
+    p = _ledger_path(art_dir)
+    tmp = p.with_suffix(".tmp")
+    try:
+        tmp.write_text(json.dumps(ledger, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def _latest_compaction_step(transcript_path: str) -> int:
+    if not transcript_path:
+        return -1
+    p = Path(transcript_path)
+    if not p.is_file():
+        return -1
+    cp = -1
+    try:
+        with p.open("r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if '"CHECKPOINT"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if obj.get("type") == "CHECKPOINT":
+                    si = obj.get("step_index")
+                    if isinstance(si, int):
+                        cp = max(cp, si)
+    except OSError:
+        pass
+    return cp
+
+
+def _extract_tool_call(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    tc = payload.get("toolCall")
+    if isinstance(tc, dict):
+        name = str(tc.get("name") or "")
+        args = tc.get("args")
+        return name, args if isinstance(args, dict) else {}
+    return "", {}
+
+
+def _is_cuda_path(path_str: str) -> bool:
+    return path_str.endswith(CUDA_EXTS)
+
+
+def _file_has_shared_and_sync(path_str: str) -> bool:
+    try:
+        txt = Path(path_str).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return bool(SHARED_MEM_RE.search(txt) and SYNC_BAR_RE.search(txt))
+
+
+def _is_valid_manifest(path_str: str) -> bool:
+    p = Path(path_str)
+    if not p.is_file():
+        return False
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        return isinstance(doc, dict) and doc.get("kind") == "manifest"
+    except (OSError, json.JSONDecodeError):
+        return False
+
+
+def _prune_deleted(ledger: dict[str, Any]) -> None:
+    unv = ledger.get("unverified_faial_cuda")
+    if isinstance(unv, list):
+        ledger["unverified_faial_cuda"] = [p for p in unv if Path(p).is_file()]
+    last_edit = str(ledger.get("last_edit_path") or "")
+    if last_edit and not Path(last_edit).is_file():
+        ledger["dirty_after_edit"] = False
+        ledger["last_edit_path"] = ""
+    mf = str(ledger.get("pending_manifest") or "")
+    if mf and not _is_valid_manifest(mf):
+        ledger["pending_manifest"] = ""
+
+
+def _parse_gpu_diag_invocations(cmd: str) -> list[tuple[str, str | None]]:
+    """Extract (subcommand, out_path_or_dir) pairs for `gpu_diag.py` calls in a shell command."""
+    results: list[tuple[str, str | None]] = []
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = cmd.split()
+    for i, tok in enumerate(tokens):
+        if Path(tok).name != "gpu_diag.py":
+            continue
+        if i + 1 >= len(tokens):
+            continue
+        subcmd = tokens[i + 1]
+        out_path: str | None = None
+        for j in range(i + 2, len(tokens)):
+            t = tokens[j]
+            if t in ("&&", "||", ";", "|"):
+                break
+            if t in ("--out", "--out-dir") and j + 1 < len(tokens):
+                out_path = tokens[j + 1]
+            elif t.startswith("--out="):
+                out_path = t.split("=", 1)[1]
+            elif t.startswith("--out-dir="):
+                out_path = t.split("=", 1)[1]
+        results.append((subcmd, out_path))
+    return results
+
+
+def _read_recent_cmd_output(transcript_path: str, step_idx: int) -> str:
+    if not transcript_path:
+        return ""
+    p = Path(transcript_path)
+    if not p.is_file():
+        return ""
+    exact: list[str] = []
+    tail: list[str] = []
+    try:
+        lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+        for raw in lines[-12:]:
+            try:
+                obj = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            c = obj.get("content")
+            if not isinstance(c, str) or not c:
+                continue
+            si = obj.get("step_index")
+            if step_idx >= 0 and isinstance(si, int):
+                if si == step_idx:
+                    exact.append(c)
+                elif si > step_idx:
+                    tail.append(c)
+            else:
+                tail.append(c)
+    except OSError:
+        return ""
+    if exact:
+        return "\n".join(exact)
+    return "\n".join(tail[-2:]) if step_idx < 0 else "\n".join(tail)
+
+
+def _handle_pre_tool_use(payload: dict[str, Any], ledger: dict[str, Any]) -> dict[str, Any]:
+    tname, args = _extract_tool_call(payload)
+    if tname not in ("edit_file", "write_file"):
+        return {"decision": "allow"}
+
+    path_str = str(args.get("Path") or "")
+    if not _is_cuda_path(path_str):
+        return {"decision": "allow"}
+
+    # 1. Post-compaction SKILL.md re-read gate (only once triage is active in this session)
+    cp_step = _latest_compaction_step(str(payload.get("transcriptPath") or ""))
+    if ledger.get("triage_active") and cp_step >= 0 and SKILL_MD.is_file():
+        cur_sha = _file_sha16(SKILL_MD)
+        if int(ledger.get("skill_read_epoch", -2)) != cp_step or ledger.get("skill_read_sha") != cur_sha:
+            return {
+                "decision": "deny",
+                "reason": (
+                    "GPU Profile Triage Gate (post-compaction): context compacted since your last read. "
+                    f"Call `read_file` on `{SKILL_MD}` IN FULL before editing `{path_str}`."
+                ),
+            }
+
+    # 2. 100% check-coverage gate before editing CUDA code after triage/manifest
+    pending_mf = str(ledger.get("pending_manifest") or "").strip()
+    if pending_mf and _is_valid_manifest(pending_mf):
+        return {
+            "decision": "deny",
+            "reason": (
+                f"GPU Profile Triage Gate (100% coverage): manifest `{pending_mf}` has not passed "
+                "`gpu_diag.py check-coverage` yet. Fill every finding disposition and pass "
+                f"`gpu_diag.py check-coverage` before editing `{path_str}`."
+            ),
+        }
+
+    # 3. 2-Edit Blind-Loop Stop-Loss Gate
+    if MAX_BLIND_EDITS > 0:
+        streaks = ledger.get("cuda_edit_streak") or {}
+        key = str(Path(path_str).resolve())
+        cnt = int(streaks.get(key, 0))
+        if cnt >= MAX_BLIND_EDITS:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"2-Edit Stop-Loss Gate: `{path_str}` was edited {cnt} times in a row without "
+                    "profiler/SASS/DRF inspection. Run `gpu_diag.py` (`audit`, `ptxas-matrix`, `faial`, "
+                    "`ncu-capture`, `sanitize`) or `cuobjdump`/`nvdisasm` before editing again."
+                ),
+            }
+
+    # 4. Optional Pure-INT Materialization Gate
+    if PURE_INT_GUARD:
+        chunks: list[str] = []
+        if tname == "write_file":
+            chunks.append(str(args.get("Content") or ""))
+        else:
+            if args.get("Replacement") is not None:
+                chunks.append(str(args["Replacement"]))
+            for ed in args.get("Edits") or []:
+                if isinstance(ed, dict) and ed.get("Replacement") is not None:
+                    chunks.append(str(ed["Replacement"]))
+        text = "\n".join(chunks)
+        for pat, label in PURE_INT_BAN_PATTERNS:
+            m = pat.search(text)
+            if m:
+                return {
+                    "decision": "deny",
+                    "reason": f"Pure-INT Materialization Gate: forbidden {label} in `{path_str}` near `{m.group(0)}`.",
+                }
+
+    return {"decision": "allow"}
+
+
+def _handle_post_tool_use(payload: dict[str, Any], art_dir: Path, ledger: dict[str, Any]) -> dict[str, Any]:
+    tname, args = _extract_tool_call(payload)
+    err_str = str(payload.get("error") or "")
+    cp_step = _latest_compaction_step(str(payload.get("transcriptPath") or ""))
+
+    if tname == "read_file":
+        p_raw = str(args.get("Path") or "")
+        if p_raw and Path(p_raw).resolve() == SKILL_MD.resolve():
+            ledger["skill_read_epoch"] = cp_step
+            ledger["skill_read_sha"] = _file_sha16(SKILL_MD)
+            ledger["triage_active"] = True
+            _save_ledger(art_dir, ledger)
+        return {}
+
+    if tname in ("edit_file", "write_file") and not err_str:
+        path_str = str(args.get("Path") or "")
+        if _is_cuda_path(path_str):
+            norm = str(Path(path_str).resolve())
+            ledger["dirty_after_edit"] = True
+            ledger["last_edit_path"] = norm
+            streaks = dict(ledger.get("cuda_edit_streak") or {})
+            streaks[norm] = int(streaks.get(norm, 0)) + 1
+            ledger["cuda_edit_streak"] = streaks
+            if _file_has_shared_and_sync(norm):
+                unv = list(ledger.get("unverified_faial_cuda") or [])
+                if norm not in unv:
+                    unv.append(norm)
+                ledger["unverified_faial_cuda"] = unv
+            _save_ledger(art_dir, ledger)
+        return {}
+
+    if tname == "run_command":
+        cmd = str(args.get("CommandLine") or "")
+        step_idx = int(payload.get("stepIdx", -1)) if isinstance(payload.get("stepIdx"), int) else -1
+        out_text = _read_recent_cmd_output(str(payload.get("transcriptPath") or ""), step_idx)
+        failed = bool(err_str)
+
+        if INSPECT_CMD_RE.search(cmd):
+            ledger["cuda_edit_streak"] = {}
+        if VERIFY_CMD_RE.search(cmd) and not failed:
+            ledger["dirty_after_edit"] = False
+
+        invocations = _parse_gpu_diag_invocations(cmd)
+        if invocations:
+            ledger["triage_active"] = True
+
+        for subcmd, out_path in invocations:
+            if subcmd == "triage" and out_path and not failed:
+                mf = Path(out_path) / "diag_manifest.json"
+                if _is_valid_manifest(str(mf)):
+                    ledger["pending_manifest"] = str(mf)
+            elif subcmd == "manifest" and out_path and not failed:
+                if _is_valid_manifest(out_path):
+                    ledger["pending_manifest"] = out_path
+            elif subcmd == "check-coverage" and not failed:
+                ledger["pending_manifest"] = ""
+                ledger["audit_warnings"] = []
+            elif subcmd == "audit":
+                if AUDIT_WARN_RE.search(out_text) or "exit status 2" in err_str.lower():
+                    m_aw = AUDIT_WARN_RE.search(out_text)
+                    ledger["audit_warnings"] = [m_aw.group(0).strip() if m_aw else "EXIT 2 [AUDIT_WARNINGS]"]
+                elif not failed and "--allow-warnings" not in cmd:
+                    ledger["audit_warnings"] = []
+            elif subcmd == "faial":
+                warns = [m.group(0).strip() for m in FAIAL_WARN_RE.finditer(out_text)]
+                faial_bad = failed or bool(FAIAL_FAIL_RE.search(out_text)) or bool(warns)
+                if faial_bad:
+                    ledger["faial_parse_failed"] = True
+                    if warns:
+                        ledger["faial_warnings"] = warns[:5]
+                else:
+                    unv = list(ledger.get("unverified_faial_cuda") or [])
+                    remaining = [p for p in unv if Path(p).name not in cmd and p not in cmd]
+                    ledger["unverified_faial_cuda"] = remaining
+                    ledger["faial_warnings"] = []
+                    if not remaining:
+                        ledger["faial_parse_failed"] = False
+            elif subcmd == "sanitize" and not failed:
+                # 4/4 compute-sanitizer pass serves as runtime DRF fallback if faial could not parse
+                if ledger.get("faial_parse_failed") or ledger.get("faial_warnings"):
+                    ledger["unverified_faial_cuda"] = []
+                    ledger["faial_parse_failed"] = False
+                    ledger["faial_warnings"] = []
+
+        _save_ledger(art_dir, ledger)
+    return {}
+
+
+def _handle_pre_invocation(payload: dict[str, Any], art_dir: Path, ledger: dict[str, Any]) -> dict[str, Any]:
+    cp_step = _latest_compaction_step(str(payload.get("transcriptPath") or ""))
+    if ledger.get("triage_active") and cp_step >= 0 and cp_step != int(ledger.get("last_notified_cp", -1)):
+        ledger["last_notified_cp"] = cp_step
+        _save_ledger(art_dir, ledger)
+        return {
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": (
+                            f"[GPU-PROFILE-TRIAGE COMPACTION RECOVERY] Re-read `{SKILL_MD}` before editing CUDA code. "
+                            "Do not skip check-coverage, faial DRF, ptxas-matrix, or EXIT 2 [AUDIT_WARNINGS]."
+                        )
+                    }
+                }
+            ]
+        }
+    return {}
+
+
+def _handle_stop(payload: dict[str, Any], art_dir: Path, ledger: dict[str, Any]) -> dict[str, Any]:
+    if str(payload.get("terminationReason", "NO_TOOL_CALL")) != "NO_TOOL_CALL":
+        return {}
+    if payload.get("fullyIdle") is False:
+        return {}
+
+    cont_active = bool(payload.get("continuationActive", False))
+    if not cont_active:
+        if ledger.get("stop_blocks_this_turn", 0) != 0:
+            ledger["stop_blocks_this_turn"] = 0
+            _save_ledger(art_dir, ledger)
+    elif int(ledger.get("stop_blocks_this_turn", 0)) >= MAX_STOP_BLOCKS:
+        return {}
+
+    _prune_deleted(ledger)
+    reasons: list[str] = []
+
+    if ledger.get("dirty_after_edit"):
+        reasons.append(
+            f"Unverified CUDA edit: `{ledger.get('last_edit_path')}` was modified after the last passing "
+            f"verification command. Run `python3 {GPU_DIAG_PY}` (`hygiene`/`audit`/`ptxas-matrix`/`sanitize`) or tests before stopping."
+        )
+
+    unv_faial = ledger.get("unverified_faial_cuda") or []
+    if unv_faial:
+        first = unv_faial[0]
+        hint = (
+            f"Unverified __shared__ + __syncthreads() CUDA file(s): {', '.join(unv_faial[:3])}. "
+            f"Run `python3 {GPU_DIAG_PY} faial {first} --mode all -b 128` (or 4/4 `sanitize` if faial cannot parse)."
+        )
+        reasons.append(hint)
+
+    faial_warns = ledger.get("faial_warnings") or []
+    if faial_warns:
+        reasons.append(
+            "Unresolved `faial` WARNING(s) — fix root cause (or verify with 4/4 `sanitize` + `sass-conflicts`): "
+            + " | ".join(faial_warns[:3])
+        )
+
+    audit_warns = ledger.get("audit_warnings") or []
+    if audit_warns:
+        reasons.append(
+            "Unresolved `EXIT 2 [AUDIT_WARNINGS]` — inspect with `audit --full` and fix SASS, OR wire into "
+            "`triage` + pass `check-coverage` with NCU/ablation proof: " + " | ".join(audit_warns[:2])
+        )
+
+    if not reasons:
+        return {}
+
+    ledger["stop_blocks_this_turn"] = int(ledger.get("stop_blocks_this_turn", 0)) + 1
+    _save_ledger(art_dir, ledger)
+    return {"decision": "continue", "reason": "\n".join(reasons)}
+
+
+def main() -> int:
+    event = ""
+    try:
+        payload = json.load(sys.stdin)
+        if not isinstance(payload, dict):
+            _emit({})
+            return 0
+        event = str(payload.get("hookEventName") or "")
+        art_dir = Path(str(payload.get("artifactDirectoryPath") or "/tmp/agy_gpu_triage_guard"))
+        ledger = _load_ledger(art_dir)
+        if event == "PreToolUse":
+            _emit(_handle_pre_tool_use(payload, ledger))
+        elif event == "PostToolUse":
+            _emit(_handle_post_tool_use(payload, art_dir, ledger))
+        elif event == "PreInvocation":
+            _emit(_handle_pre_invocation(payload, art_dir, ledger))
+        elif event == "Stop":
+            _emit(_handle_stop(payload, art_dir, ledger))
+        else:
+            _emit({})
+        return 0
+    except Exception:
+        _emit({"decision": "allow"} if event == "PreToolUse" else {})
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

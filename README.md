@@ -11,7 +11,7 @@
 [![Target: sm_89 Ada](https://img.shields.io/badge/Target-sm__89%20Ada%20%C2%B7%20IMMA%2FINT-76B900?style=flat-square&logo=nvidia&logoColor=white)](#target-scope--limitations)
 [![KB: 348 Recipes](https://img.shields.io/badge/KB-348%20Recipes-1f2937?style=flat-square)](references/recipes-index.md)
 
-[Install](#install-for-ai-agents) · [Workflow](#how-it-works) · [Dependencies](#dependencies) · [Limitations](#target-scope--limitations) · [CLI Reference](#cli--layout)
+[Install](#install-for-ai-agents) · [Antigravity Hooks (Wiki)](wiki/Antigravity-Integration.md) · [Workflow](#how-it-works) · [Dependencies](#dependencies) · [Limitations](#target-scope--limitations)
 
 </div>
 
@@ -81,6 +81,9 @@ python3 "$DIAG" docker ensure faial cuda-legacy
 python3 .agents/skills/gpu-profile-triage/scripts/test_gpu_diag.py
 ```
 
+> [!TIP]
+> **Using Google Antigravity?** See the **[Antigravity Integration & Anti-Inaction Hooks Wiki](wiki/Antigravity-Integration.md)** to wire [`scripts/agy_triage_guard.py`](scripts/agy_triage_guard.py) into `hooks.json` so the agent cannot skip `check-coverage`, loop blindly on `.cu` edits, or ignore `faial`/`audit` warnings (includes a 1-click copy-paste setup prompt for your agent).
+
 <details>
 <summary><b>Standalone install, live profiling permissions &amp; Docker cleanup</b></summary>
 
@@ -140,9 +143,10 @@ gpu-profile-triage/
 ├── README.md           # Project overview & setup
 ├── LICENSE             # MIT License
 ├── assets/             # Header banner & workflow diagram (SVG)
+├── wiki/               # Antigravity integration & anti-inaction hooks guide
 ├── docker/             # Faial + CUDA 12.4 / 13.4 Dockerfiles & shims
 ├── references/         # 348 recipes, index, diagnosis matrix & lever tables
-└── scripts/            # gpu_diag.py, gpu_diag_lib/, 81-test suite
+└── scripts/            # gpu_diag.py, agy_triage_guard.py, gpu_diag_lib/, 82-test suite
 ```
 
 </details>
