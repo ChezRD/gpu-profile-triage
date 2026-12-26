@@ -688,6 +688,7 @@ def fold_cu_to_json_ast(
             smem_bytes: set[int] = set()
             smem_decl_count = 0
             has_narrow_ptr_cast = False
+            wide_ptr_cast_bytes: set[int] = set()
             global_bytes: set[int] = set()
             mut_loop_vars: set[str] = set()
 
@@ -729,6 +730,8 @@ def fold_cu_to_json_ast(
                             global_bytes.add(eb)
                             if eb <= 4:
                                 has_narrow_ptr_cast = True
+                            elif eb in (8, 16):
+                                wide_ptr_cast_bytes.add(eb)
                 elif k in ("BinaryOperator", "CompoundAssignOperator") and loop_depth > 0:
                     op = str(nd.get("opcode") or "")
                     if op in ("=", "^=", "+=", "-=", "&=", "|="):
@@ -769,11 +772,13 @@ def fold_cu_to_json_ast(
                     smem_bytes.update(prev["smem_bytes"])
                     smem_decl_count = max(smem_decl_count, prev["smem_decl_count"])
                     has_narrow_ptr_cast = has_narrow_ptr_cast or prev["has_narrow_ptr_cast"]
+                    wide_ptr_cast_bytes.update(prev.get("wide_ptr_cast_bytes") or [])
                     global_bytes.update(prev["global_bytes"])
                 kernel_mem_widths[kn] = {
                     "smem_bytes": sorted(smem_bytes),
                     "smem_decl_count": smem_decl_count,
                     "has_narrow_ptr_cast": has_narrow_ptr_cast,
+                    "wide_ptr_cast_bytes": sorted(wide_ptr_cast_bytes),
                     "global_bytes": sorted(global_bytes),
                     "global_max_bytes": max(global_bytes) if global_bytes else 4,
                 }

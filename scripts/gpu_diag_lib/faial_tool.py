@@ -748,6 +748,7 @@ def run_faial(
                                 continue
                             km = _lookup_kmeta(k_widths_tbl, kc["kernel"]) or {}
                             sbytes = km.get("smem_bytes") or []
+                            wcasts = km.get("wide_ptr_cast_bytes") or []
                             narrow_cast = bool(km.get("has_narrow_ptr_cast"))
                             if sbytes == [16] and not narrow_cast:
                                 need_ws.setdefault(8, []).append(kc)
@@ -755,6 +756,9 @@ def run_faial(
                                 need_ws.setdefault(16, []).append(kc)
                             elif (16 in sbytes or 8 in sbytes) and (len(sbytes) > 1 or narrow_cast):
                                 ws_p = 8 if 16 in sbytes else 16
+                                mixed_probe.append((ws_p, kc))
+                            elif sbytes and (16 in wcasts or 8 in wcasts):
+                                ws_p = 8 if 16 in wcasts else 16
                                 mixed_probe.append((ws_p, kc))
 
                         ws_cache: dict[int, dict[str, dict[str, Any]]] = {}

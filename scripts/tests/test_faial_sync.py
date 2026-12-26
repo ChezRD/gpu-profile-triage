@@ -1133,4 +1133,45 @@ static inline void host_prof_wrap() {
         self.assertEqual(r_race.returncode, 1, f"Real race inside fmaxf MUST fail closed!\n{r_race.stdout}")
         self.assertIn("FAIAL_DRF_RACE", r_race.stdout)
 
+    def test_96_faial_mixed_uint4_cast_smem_subwarp_probe(self) -> None:
+        """A kernel declaring `__shared__ uint32_t` and writing via `reinterpret_cast<uint4*>`
+        must populate `wide_ptr_cast_bytes=[16]`, trigger the `--warp-size 8` sub-warp probe
+        (`subwarp_probe_cost == '0'`), emit the mixed 16B/4B diagnostic note, and STILL keep
+        fail-closed `EXIT 2 [FAIAL_COST_WARNINGS]` until verified by NCU `sass-conflicts`."""
+        from gpu_diag_lib.docker_tool import docker_daemon_ready  # noqa: PLC0415
+        if not docker_daemon_ready()[0]:
+            self.skipTest("Docker daemon unavailable")
+
+        cu = self.td / "k_u4_cast_smem.cu"
+        cu.write_text(
+            "#include <cuda_runtime.h>\n"
+            "#include <stdint.h>\n"
+            "__global__ void k_u4_cast_stride12(const uint4* __restrict__ in, uint32_t* __restrict__ out) {\n"
+            "    __shared__ __align__(16) uint32_t sm[4 * 48];\n"
+            "    int lane = threadIdx.x & 31;\n"
+            "    uint4* s4 = reinterpret_cast<uint4*>(sm);\n"
+            "    int t_i = lane >> 3;\n"
+            "    int in_t = lane & 7;\n"
+            "    s4[t_i * 12 + in_t] = in[lane];\n"
+            "    __syncwarp();\n"
+            "    out[lane] = sm[lane];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        out_j = self.td / "faial_96.json"
+        r = run_diag(
+            "faial", str(cu), "--mode", "bc", "-b", "32", "--kernel", "k_u4_cast_stride12",
+            "--out", str(out_j), check=False,
+        )
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        d = json.loads(out_j.read_text(encoding="utf-8"))
+        km = d["ast_meta"]["kernel_mem_widths"]["k_u4_cast_stride12"]
+        self.assertEqual(km["smem_bytes"], [4])
+        self.assertEqual(km["wide_ptr_cast_bytes"], [16])
+        kc = d["cost"]["bc"]["kernels"][0]
+        self.assertEqual(kc.get("subwarp_probe_cost"), "0", kc)
+        self.assertTrue(any("--warp-size 8 gives 0" in n for n in d["notes"]), d["notes"])
+        self.assertIn("FAIAL_COST_BC_NONZERO", r.stdout)
+
+
 

@@ -1545,6 +1545,83 @@ class NsysNcuDiffTests(GpuDiagTestCase):
         self.assertEqual(d_c4["summary"]["cupti_graph_while_overhead_ms"], 0.0)
         self.assertFalse(d_c4["gpu_autonomy"]["autonomous_pass"], d_c4["gpu_autonomy"])
 
+    def test_96_ncu_shared_bc_st_and_sass_conflicts_128b_baseline(self) -> None:
+        """Verify `shared_bc_st` is exported in NCU headline/CLI (`BC=ld/st`) and `sass-conflicts`
+        excludes conflict-free 64b (`N-Way=2, Excessive=0`) & 128b (`N-Way=4, Excessive=0`) SMEM ops
+        while still flagging real 128b (`N-Way=8, Excessive>0`) and 32b (`N-Way=2, Excessive>0`) conflicts."""
+        # 1) NCU wide CSV: verify shared_bc_ld=0, shared_bc_st=5000 -> headline + CLI `BC=0/5000`
+        ncu_csv = self.td / "ncu_bc_st.csv"
+        cols = [
+            "ID", "Kernel Name", "Grid Size", "Block Size", "CC",
+            "gpu__time_duration.sum",
+            "gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed",
+            "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum",
+            "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum",
+        ]
+        units = ["", "", "", "", "", "us", "%", "", ""]
+        row = ["0", "void k_st_check(int*)", "(128, 1, 1)", "(128, 1, 1)", "8.9", "40.0", "77.0", "0", "5000"]
+        ncu_csv.write_text(
+            ",".join(f'"{c}"' for c in cols) + "\n"
+            + ",".join(f'"{u}"' for u in units) + "\n"
+            + ",".join(f'"{v}"' for v in row) + "\n",
+            encoding="utf-8",
+        )
+        out_ncu = self.td / "diag_ncu_96.json"
+        r_ncu = run_diag("ncu", str(ncu_csv), "--out", str(out_ncu))
+        h0 = json.loads(out_ncu.read_text(encoding="utf-8"))["kernels"][0]["headline"]
+        self.assertEqual(h0["shared_bc_ld"], 0)
+        self.assertEqual(h0["shared_bc_st"], 5000)
+        self.assertIn("BC=0/5000", r_ncu.stdout)
+
+        # 2) Unit-test `analyze_sass_stalls(..., sort_by="conflicts")` with NCU source CSV rows
+        sys.path.insert(0, str(DIAG.parent))
+        from unittest import mock
+        from gpu_diag_lib.ncu_analyzer import analyze_sass_stalls
+
+        src_csv = (
+            '"Kernel Name","void k_smem_mix(int*)"\n'
+            '"Address","Source","Warp Stall Sampling (All Samples)","Warp Stall Sampling (Not-issued Samples)",'
+            '"Address Space","Access Operation","Access Size","L1 Conflicts Shared N-Way",'
+            '"L1 Wavefronts Shared Excessive","L1 Wavefronts Shared","L1 Wavefronts Shared Ideal",'
+            '"L2 Theoretical Sectors Global Excessive","L2 Theoretical Sectors Global","L2 Theoretical Sectors Global Ideal",'
+            '"Thread Instructions Executed","Predicated-On Thread Instructions Executed","stall_long_sb","stall_mio"\n'
+            # Clean STS.128 (4 baseline quarter-warp wavefronts, 0 excessive) -> MUST NOT be flagged!
+            '"0x100","STS.128 [R2], R4","120","115","Shared","Store","128","4","0","32768","32768","0","0","0","262144","262144","115","1"\n'
+            # Clean LDS.64 (2 baseline half-warp wavefronts, 0 excessive) -> MUST NOT be flagged!
+            '"0x110","LDS.64 R4, [R2]","10","8","Shared","Load","64","2","0","16384","16384","0","0","0","262144","262144","0","8"\n'
+            # Real conflicting STS.128 (8w = 2x baseline 4w, 32768 excessive) -> MUST be flagged!
+            '"0x120","STS.128 [R6], R8","40","38","Shared","Store","128","8","32768","65536","32768","0","0","0","262144","262144","0","38"\n'
+            # Real conflicting LDS.32 (2w = 2x baseline 1w, 8192 excessive) -> MUST be flagged!
+            '"0x130","LDS R10, [R2]","25","20","Shared","Load","32","2","8192","16384","8192","0","0","0","262144","262144","0","20"\n'
+        )
+        fake_rep = self.td / "fake_96.ncu-rep"
+        fake_rep.write_bytes(b"fake")
+        fake_proc_src = mock.Mock(returncode=0, stdout=src_csv, stderr="")
+        fake_proc_raw = mock.Mock(returncode=0, stdout='"ID","Kernel Name"\n"",""\n"0","void k_smem_mix(int*)"\n', stderr="")
+
+        def _fake_run(cmd, **_kw):
+            if "--page" in cmd and "source" in cmd:
+                return fake_proc_src
+            return fake_proc_raw
+
+        with mock.patch("gpu_diag_lib.ncu_analyzer.find_nvidia_bin", return_value="/usr/bin/ncu"), \
+             mock.patch("gpu_diag_lib.ncu_analyzer.subprocess.run", side_effect=_fake_run):
+            res = analyze_sass_stalls([fake_rep], sort_by="conflicts", top=20)
+        hot = res["kernels"][0]["hot_instructions"]
+        addrs = [h["address"] for h in hot]
+        self.assertNotIn("0x100", addrs, f"Clean STS.128 (4w, exc=0) must NOT be flagged as conflict: {hot}")
+        self.assertNotIn("0x110", addrs, f"Clean LDS.64 (2w, exc=0) must NOT be flagged as conflict: {hot}")
+        self.assertIn("0x120", addrs, hot)
+        self.assertIn("0x130", addrs, hot)
+        by_addr = {h["address"]: h for h in hot}
+        self.assertEqual(by_addr["0x120"]["access_bits"], 128)
+        self.assertEqual(by_addr["0x120"]["access_bytes"], 16)
+        self.assertEqual(by_addr["0x120"]["shared_base_wf"], 4)
+        self.assertAlmostEqual(by_addr["0x120"]["shared_conflict_factor"], 2.0, places=2)
+        self.assertEqual(by_addr["0x130"]["access_bytes"], 4)
+        self.assertAlmostEqual(by_addr["0x130"]["shared_conflict_factor"], 2.0, places=2)
+
+
 
 
 

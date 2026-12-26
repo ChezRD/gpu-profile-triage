@@ -103,7 +103,7 @@ def _print_sass_stalls(data: dict[str, Any], top: int = 5, full: bool = False, k
             extras = []
             if ins["shared_wf_excessive"]:
                 extras.append(f"sh_exc={ins['shared_wf_excessive']}({ins['shared_nway']}w)")
-            elif ins.get("shared_nway") and float(ins["shared_nway"]) >= 2:
+            elif ins.get("shared_nway") and float(ins.get("shared_conflict_factor") or ins["shared_nway"]) > 1.05:
                 extras.append(f"nway={ins['shared_nway']}w")
             if ins["global_sec_excessive"]:
                 extras.append(f"gl_exc={ins['global_sec_excessive']}")
@@ -147,11 +147,16 @@ def _print_ncu_summary(data: dict[str, Any], top: int = 25, show_all: bool = Fal
         else:
             mio_s = "n/a"
         kn = k["short_name"] if show_all else _compact_kname(k["short_name"], 64)
+        bc_s = (
+            f"{h['shared_bc_ld']}/{h['shared_bc_st']}"
+            if h.get("shared_bc_st") is not None
+            else str(h["shared_bc_ld"])
+        )
         print(
             f"  [{k['launch_id']}] {kn} | {h['duration_us']}us"
             f" SM={_fmt_pct(h.get('sm_pct'))} DRAM={_fmt_pct(h.get('dram_pct'))}"
             f" TC={_fmt_pct(h.get('tensor_pct'))} L2={_fmt_pct(h.get('l2_hit_pct'))}"
-            f" occ={occ_s} regs={regs_s} waves={waves_s} MIO={mio_s} BC={h['shared_bc_ld']}"
+            f" occ={occ_s} regs={regs_s} waves={waves_s} MIO={mio_s} BC={bc_s}"
         )
         if show_all and h.get("stall_top"):
             st_items = " ".join(f"{s['reason']}={float(s['pct']):.1f}%" for s in h["stall_top"])

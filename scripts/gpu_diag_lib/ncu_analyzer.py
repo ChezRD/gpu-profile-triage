@@ -421,6 +421,7 @@ def _classify_ncu_kernel(k: dict[str, Any], *, theoretical_kv_bytes: float | Non
         "barrier_ratio": bar_rat,
         "stall_top": stall_top,
         "shared_bc_ld": int(bc_ld) if bc_ld else 0,
+        "shared_bc_st": int(bc_st) if bc_st else 0,
         "local_spill_insts": int(local_ld + local_st),
         "waves_per_sm": waves,
         "achieved_occ_pct": ach_occ,
@@ -830,6 +831,14 @@ def analyze_sass_stalls(
                 sh_wf = int(parse_locale_float(r.get("L1 Wavefronts Shared", "")) or 0.0)
                 sh_ideal = int(parse_locale_float(r.get("L1 Wavefronts Shared Ideal", "")) or 0.0)
                 sh_nway_num = parse_locale_float(r.get("L1 Conflicts Shared N-Way", "")) or 0.0
+                # NCU `--page source` `Access Size` is reported in bits (32/64/128).
+                # Conflict-free 64-bit (LDS.64/STS.64) and 128-bit (LDS.128/STS.128) SMEM ops
+                # naturally require 2 and 4 sub-wavefronts per warp (`Excessive == 0`, `N-Way == 2/4`).
+                access_bits = int(parse_locale_float(r.get("Access Size", "")) or 0.0)
+                access_bytes = access_bits // 8 if access_bits >= 8 else access_bits
+                base_sh_wf = max(1, access_bits // 32) if access_bits >= 32 else 1
+                sh_conflict_factor = round(sh_nway_num / float(base_sh_wf), 2) if sh_nway_num > 0 else 0.0
+                sh_has_real_conflict = (sh_exc > 0) or (sh_conflict_factor > 1.05)
                 gl_exc = int(parse_locale_float(r.get("L2 Theoretical Sectors Global Excessive", "")) or 0.0)
                 gl_sec = int(parse_locale_float(r.get("L2 Theoretical Sectors Global", "")) or 0.0)
                 gl_ideal = int(parse_locale_float(r.get("L2 Theoretical Sectors Global Ideal", "")) or 0.0)
@@ -842,9 +851,9 @@ def analyze_sass_stalls(
                 tot_gl_exc += gl_exc
 
                 if sort_by == "conflicts":
-                    if sh_exc <= 0 and sh_nway_num < max(2, min_nway) and gl_exc <= 0:
+                    if not sh_has_real_conflict and gl_exc <= 0:
                         continue
-                    if min_nway > 0 and sh_nway_num < min_nway and gl_exc <= 0:
+                    if min_nway > 0 and (not sh_has_real_conflict or sh_nway_num < min_nway) and gl_exc <= 0:
                         continue
                 elif sort_by == "global":
                     if gl_exc <= 0:
@@ -853,7 +862,7 @@ def analyze_sass_stalls(
                     if th_exec <= 0 or active_ratio >= 0.95:
                         continue
                 else:
-                    if all_s <= 0 and sh_exc <= 0 and gl_exc <= 0 and sh_nway_num < 2:
+                    if all_s <= 0 and not sh_has_real_conflict and gl_exc <= 0:
                         continue
 
                 top_reason = ""
@@ -868,7 +877,8 @@ def analyze_sass_stalls(
                     "sass": " ".join((r.get("Source") or "").split()),
                     "addr_space": (r.get("Address Space") or "").strip(),
                     "access_op": (r.get("Access Operation") or "").strip(),
-                    "access_bytes": int(parse_locale_float(r.get("Access Size", "")) or 0.0),
+                    "access_bits": access_bits,
+                    "access_bytes": access_bytes,
                     "samples": int(all_s),
                     "not_issued": int(not_iss),
                     "top_stall": top_reason,
@@ -876,7 +886,9 @@ def analyze_sass_stalls(
                     "shared_wf": sh_wf,
                     "shared_wf_ideal": sh_ideal,
                     "shared_wf_excessive": sh_exc,
+                    "shared_base_wf": base_sh_wf,
                     "shared_nway": round(sh_nway_num, 2) if sh_nway_num > 0 else 0,
+                    "shared_conflict_factor": sh_conflict_factor,
                     "global_sec": gl_sec,
                     "global_sec_ideal": gl_ideal,
                     "global_sec_excessive": gl_exc,
