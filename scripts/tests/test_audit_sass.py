@@ -1426,3 +1426,97 @@ __global__ void k_ozaki_good(const int* in, int* out) {
         self.assertEqual(valid["bar_arv_count"], 1)
         self.assertEqual(valid["distinct_bar_ids"], [0, 1, 2])
 
+    @unittest.skipUnless(shutil.which("nvcc") and shutil.which("cuobjdump"), "Requires nvcc + cuobjdump")
+    def test_97_audit_tanh_only_and_smem_byte_wide_ok_annotation(self) -> None:
+        """1) Pure `MUFU.TANH`-only (0 EX2/RCP/RSQ/LG2/TRIG, 0 scalar F2I/I2F) must NOT trigger
+              false `mufu_offload_warnings`, while `MUFU.TANH + scalar F2I` (`VQ_MUFU` clash) MUST still warn.
+           2) Valid `// SMEM_BYTE_WIDE_OK(reason=..., proof=<numeric >=20 chars>)` moves verified kernels
+              out of `smem_byte_wide_warnings` into `verified_smem_byte_wide` (exit 0), while bare/invalid
+              or non-numeric annotations MUST fail closed (exit 2 with `annotation_error`)."""
+        # 1) Pure TANH-only + validly annotated STS.8 kernel -> clean exit 0!
+        src_ok = self.td / "src_97_ok"
+        src_ok.mkdir()
+        cu_ok = src_ok / "k_clean_97.cu"
+        cu_ok.write_text(
+            "#include <cuda_runtime.h>\n"
+            "#include <stdint.h>\n"
+            "__global__ void k_tanh_only_silu(const float* __restrict__ in, float* __restrict__ out) {\n"
+            "    int i = threadIdx.x;\n"
+            "    float acc = 0.0f;\n"
+            "    #pragma unroll\n"
+            "    for (int k = 0; k < 16; ++k) {\n"
+            "        float x = in[i + k * 32], th;\n"
+            "        asm(\"tanh.approx.f32 %0, %1;\" : \"=f\"(th) : \"f\"(0.5f * x));\n"
+            "        acc = __fmaf_rn(0.5f * x, 1.0f + th, acc);\n"
+            "    }\n"
+            "    out[i] = acc;\n"
+            "}\n"
+            "// SMEM_BYTE_WIDE_OK(reason=ablation_regression, proof=packed uint32 write regressed +711ms (35%->24% occ) on sm_89)\n"
+            "__global__ void k_smem_b8_verified(const int8_t* __restrict__ in, int8_t* __restrict__ out, int k) {\n"
+            "    __shared__ int8_t sb[128];\n"
+            "    int i = threadIdx.x;\n"
+            "    sb[i] = in[i];\n"
+            "    __syncthreads();\n"
+            "    out[i] = sb[(i + k) & 127];\n"
+            "}\n"
+            "int main() {\n"
+            "    k_tanh_only_silu<<<1, 32>>>(nullptr, nullptr);\n"
+            "    k_smem_b8_verified<<<1, 128>>>(nullptr, nullptr, 1);\n"
+            "    return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        exe_ok = self.td / "exe_97_ok"
+        subprocess.check_call(["nvcc", "-O3", "-arch=sm_89", str(cu_ok), "-o", str(exe_ok)])
+        aud_ok = self.td / "aud_97_ok.json"
+        r_ok = run_diag("audit", "--binary", str(exe_ok), "--src-dir", str(src_ok), "--strict-int", "--out", str(aud_ok), check=False)
+        self.assertEqual(r_ok.returncode, 0, f"Pure TANH-only + verified SMEM_BYTE_WIDE_OK should exit 0:\n{r_ok.stdout}\n{r_ok.stderr}")
+        d_ok = json.loads(aud_ok.read_text(encoding="utf-8"))
+        self.assertEqual(d_ok["summary"]["mufu_offload_warning_count"], 0, d_ok["mufu_offload_warnings"])
+        self.assertEqual(d_ok["summary"]["smem_byte_wide_warning_count"], 0, d_ok["smem_byte_wide_warnings"])
+        self.assertEqual(d_ok["summary"]["verified_smem_byte_wide_count"], 1, d_ok["verified_smem_byte_wide"])
+        self.assertEqual(d_ok["verified_smem_byte_wide"][0]["reason"], "ablation_regression")
+        self.assertIn("Verified SMEM_BYTE_WIDE_OK kernels: 1", r_ok.stdout)
+
+        # 2) Anti-gaming & soundness: TANH + scalar F2I MUST warn, AND bad/non-numeric SMEM_BYTE_WIDE_OK MUST fail closed!
+        src_bad = self.td / "src_97_bad"
+        src_bad.mkdir()
+        cu_bad = src_bad / "k_bad_97.cu"
+        cu_bad.write_text(
+            "#include <cuda_runtime.h>\n"
+            "#include <stdint.h>\n"
+            "__global__ void k_tanh_f2i_clash(const float* __restrict__ in, int* __restrict__ out) {\n"
+            "    int i = threadIdx.x;\n"
+            "    float x0 = in[i], x1 = in[i + 32], t0, t1;\n"
+            "    asm(\"tanh.approx.f32 %0, %1;\" : \"=f\"(t0) : \"f\"(x0));\n"
+            "    asm(\"tanh.approx.f32 %0, %1;\" : \"=f\"(t1) : \"f\"(x1));\n"
+            "    out[i] = __float2int_rn(t0 * 127.0f) + __float2int_rn(t1 * 127.0f);\n"
+            "}\n"
+            "// SMEM_BYTE_WIDE_OK(reason=ablation_regression, proof=slower without numbers)\n"
+            "__global__ void k_smem_b8_bad_proof(const int8_t* __restrict__ in, int8_t* __restrict__ out, int k) {\n"
+            "    __shared__ int8_t sb[128];\n"
+            "    int i = threadIdx.x;\n"
+            "    sb[i] = in[i];\n"
+            "    __syncthreads();\n"
+            "    out[i] = sb[(i + k) & 127];\n"
+            "}\n"
+            "int main() {\n"
+            "    k_tanh_f2i_clash<<<1, 32>>>(nullptr, nullptr);\n"
+            "    k_smem_b8_bad_proof<<<1, 128>>>(nullptr, nullptr, 1);\n"
+            "    return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        exe_bad = self.td / "exe_97_bad"
+        subprocess.check_call(["nvcc", "-O3", "-arch=sm_89", str(cu_bad), "-o", str(exe_bad)])
+        aud_bad = self.td / "aud_97_bad.json"
+        r_bad = run_diag("audit", "--binary", str(exe_bad), "--src-dir", str(src_bad), "--strict-int", "--out", str(aud_bad), check=False)
+        self.assertEqual(r_bad.returncode, 2, f"Expected exit 2 for VQ_MUFU clash + rejected SMEM_BYTE_WIDE_OK:\n{r_bad.stdout}")
+        d_bad = json.loads(aud_bad.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(d_bad["summary"]["mufu_offload_warning_count"], 1, d_bad["mufu_offload_warnings"])
+        self.assertEqual(d_bad["summary"]["smem_byte_wide_warning_count"], 1, d_bad["smem_byte_wide_warnings"])
+        self.assertEqual(d_bad["summary"]["verified_smem_byte_wide_count"], 0)
+        self.assertIn("annotation_error", d_bad["smem_byte_wide_warnings"][0])
+        self.assertIn("ANNOTATION REJECTED", r_bad.stdout)
+
+

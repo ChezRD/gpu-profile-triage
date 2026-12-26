@@ -273,6 +273,14 @@ def _print_audit_summary(data: dict[str, Any], top: int = 15, full: bool = False
                 print(f"  {b['file']}:{b['line']} {b['dtype']}* {b['buffer']} [reason={b['reason']}] proof={b['proof'][:90]}")
         else:
             print(f"Verified FP32_BOUNDARY global buffers: {len(fbnds)} (inspect via --full)")
+    if data.get("verified_smem_byte_wide"):
+        sbws = data["verified_smem_byte_wide"]
+        if full:
+            print(f"Verified SMEM_BYTE_WIDE_OK kernels ({len(sbws)}):")
+            for b in sbws[:eff_top]:
+                print(f"  {b['file']}:{b['line']} {_w_name(b)} (LDS.8={b['lds_byte_ops']} STS.8={b['sts_byte_ops']}) [reason={b['reason']}] proof={b['proof'][:90]}")
+        else:
+            print(f"Verified SMEM_BYTE_WIDE_OK kernels: {len(sbws)} (inspect via --full)")
     if full and data.get("source_smem_fp_scratch"):
         print(f"Small 1D __shared__ float scalar/scale scratch ({len(data['source_smem_fp_scratch'])}):")
         for b in data["source_smem_fp_scratch"][:eff_top]:
@@ -361,8 +369,11 @@ def _print_audit_summary(data: dict[str, Any], top: int = 15, full: bool = False
         for w in bwarns[:lim]:
             raw_nm = _w_name(w)
             sym = raw_nm if full else _compact_kname(raw_nm, 56)
-            print(f"  {sym} | LDS.8={w['lds_byte_ops']} STS.8={w['sts_byte_ops']}")
-        print("  FIX -> Pack 4x int8 into uint32_t (LDS.32 + PRMT/dp4a) or 16x int8 into uint4/LDSM.x4 (LDS.128) with XOR swizzle or +4B/+16B pad.")
+            err_s = f" [ANNOTATION REJECTED: {w['annotation_error']}]" if w.get("annotation_error") else ""
+            print(f"  {sym} | LDS.8={w['lds_byte_ops']} STS.8={w['sts_byte_ops']}{err_s}")
+        if not full and len(bwarns) > lim:
+            print(f"  ... (+{len(bwarns) - lim} more; pass --full)")
+        print("  FIX -> Pack 4x int8 into uint32_t (LDS.32 + PRMT/dp4a) or 16x int8 into uint4/LDSM.x4 (LDS.128) with XOR swizzle or +4B/+16B pad (or annotate proven regressions/cold repacks with `// SMEM_BYTE_WIDE_OK(reason=..., proof=<numeric >=20 chars>)`).")
     if full and data.get("sass_pipe_audit"):
         pipe_rows = [r for r in data["sass_pipe_audit"] if (not kpat or kpat.search(_w_name(r)) or kpat.search(str(r.get("symbol", ""))))]
         if pipe_rows:

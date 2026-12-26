@@ -12,6 +12,7 @@ from .audit_fp import (
     _classify_fp_materialization,
     _parse_fp32_boundary_annotation,
     _parse_ozaki_fp32_boundary_annotation,
+    _parse_smem_byte_wide_annotation,
     _scan_bitcast_smuggling_line,
     _scan_smem_fp_line,
 )
@@ -50,6 +51,7 @@ def audit_binary_and_sources(
         "imad_wide_hi_warnings": [],
         "mufu_offload_warnings": [],
         "smem_byte_wide_warnings": [],
+        "verified_smem_byte_wide": [],
         "source_fp_buffers": [],
         "source_smem_fp_scratch": [],
         "verified_ozaki_fp32_boundaries": [],
@@ -152,13 +154,22 @@ def audit_binary_and_sources(
 
         fp_buf_re = re.compile(r"(?<!const\s)\b(__half|half|float)\s*\*\s*(?:__restrict__\s*)?(d_[A-Za-z0-9_]+)")
         fp_malloc_re = re.compile(r"cudaMalloc\s*\(\s*&?\s*([A-Za-z0-9_.\->]+)\s*,[^;\n]*sizeof\s*\(\s*(__half|half|float)\s*\)")
-        global_def_re = re.compile(r"__global__[^{;]*?\bvoid\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<|\()")
+        global_def_re = re.compile(
+            r"__global__"
+            r"(?:\s+(?:__launch_bounds__|__maxnreg__|__cluster_dims__)\s*\([^)]*\)|\s+static|\s+inline)*"
+            r"\s+void"
+            r"(?:\s+(?:__launch_bounds__|__maxnreg__|__cluster_dims__)\s*\([^)]*\))*"
+            r"\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<|\()",
+            re.S,
+        )
         host_poll_re = re.compile(r"\b(?:usleep|nanosleep|sleep_for|sched_yield|this_thread::yield)\s*\(")
         ban_re = re.compile(ban_regex) if ban_regex else None
 
         seen_fp: set[tuple[str, str]] = set()
         verified_fp32_names: set[tuple[str, str]] = set()
         defined_globals: list[tuple[str, str, int]] = []
+        verified_smem_bw_map: dict[str, dict[str, Any]] = {}
+        invalid_smem_bw_map: dict[str, str] = {}
         check_dead_globals = (
             any(sp.is_dir() for sp in src_paths)
             or any(f.suffix in (".cu", ".cpp") for f in files)
@@ -321,17 +332,53 @@ def audit_binary_and_sources(
                 if host_poll_re.search(ln):
                     out["host_polling_loops"].append({"file": rel, "line": idx, "snippet": stripped[:140]})
                 prev_ln = ln
-            if check_dead_globals:
-                for m in global_def_re.finditer(txt):
-                    kname = m.group(1)
-                    line_no = txt.count("\n", 0, m.start()) + 1
+            src_lines = txt.splitlines()
+            for m in global_def_re.finditer(txt):
+                kname = m.group(1)
+                line_no = txt.count("\n", 0, m.start()) + 1
+                if check_dead_globals:
                     defined_globals.append((kname, rel, line_no))
+                ctx_lo = max(0, line_no - 9)
+                ctx_hi = min(len(src_lines), line_no + 2)
+                has_bw_tag, parsed_bw, bw_err = _parse_smem_byte_wide_annotation(src_lines[ctx_lo:ctx_hi])
+                if has_bw_tag:
+                    if parsed_bw is not None:
+                        verified_smem_bw_map[kname] = {
+                            "file": rel,
+                            "line": line_no,
+                            "kernel": kname,
+                            "reason": parsed_bw["reason"],
+                            "proof": parsed_bw["proof"],
+                        }
+                    elif bw_err:
+                        invalid_smem_bw_map[kname] = f"{rel}:{line_no}: {bw_err}"
 
         for kname, rel, line_no in defined_globals:
             # Count distinct word occurrences across entire src_dir; <= 1 means defined but never launched/referenced
             hits = len(re.findall(rf"\b{re.escape(kname)}\b", corpus))
             if hits <= 1:
                 out["dead_global_kernels"].append({"kernel": kname, "file": rel, "line": line_no})
+
+        if out["smem_byte_wide_warnings"] and (verified_smem_bw_map or invalid_smem_bw_map):
+            kept_bw: list[dict[str, Any]] = []
+            for w in out["smem_byte_wide_warnings"]:
+                dn = str(w.get("display_name") or w.get("symbol") or "").strip()
+                base_k = dn.split("(", 1)[0].split("<", 1)[0].split("::")[-1].strip()
+                if base_k in verified_smem_bw_map:
+                    meta = verified_smem_bw_map[base_k]
+                    out["verified_smem_byte_wide"].append({
+                        **w,
+                        "file": meta["file"],
+                        "line": meta["line"],
+                        "reason": meta["reason"],
+                        "proof": meta["proof"],
+                    })
+                else:
+                    if base_k in invalid_smem_bw_map:
+                        w["annotation_error"] = invalid_smem_bw_map[base_k]
+                        w["advice"] = f"{w['advice']} [ANNOTATION REJECTED: {invalid_smem_bw_map[base_k]}]"
+                    kept_bw.append(w)
+            out["smem_byte_wide_warnings"] = kept_bw
 
     pure_int_ok = (
         len(out["fp_materialization_errors"]) == 0
@@ -357,6 +404,7 @@ def audit_binary_and_sources(
         "mufu_offload_warning_count": len(out["mufu_offload_warnings"]),
         "mufu_offload_high_count": sum(1 for w in out["mufu_offload_warnings"] if w.get("severity") == "HIGH"),
         "smem_byte_wide_warning_count": len(out["smem_byte_wide_warnings"]),
+        "verified_smem_byte_wide_count": len(out["verified_smem_byte_wide"]),
         "warning_count": len(out["imad_wide_hi_warnings"]) + len(out["mufu_offload_warnings"]) + len(out["smem_byte_wide_warnings"]),
     }
     return out

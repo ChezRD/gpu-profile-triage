@@ -277,11 +277,15 @@ def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tupl
             })
         is_ex2_rcp_pair = mufu_sub["EX2"] > 0 and mufu_sub["RCP"] > 0
         non_tanh_mufu = mufu_sub["EX2"] + mufu_sub["RCP"] + mufu_sub["RSQ"]
-        if is_ex2_rcp_pair or (mufu >= 4 and mufu_share >= 15.0) or (mufu >= 2 and scalar_f2i_i2f > 0):
+        offloadable_mufu = non_tanh_mufu + mufu_sub["LG2"] + mufu_sub["TRIG"]
+        offloadable_mufu_share = round(100.0 * (8.0 * offloadable_mufu) / est_arith_cyc, 1) if est_arith_cyc > 0 else 0.0
+        # Pure `MUFU.TANH`-only (0 EX2/RCP/RSQ/LG2/TRIG and 0 scalar F2I/I2F) is ALREADY the target
+        # single-instruction `tanh.approx.f32` activation path; only flag offloadable SFU ops or VQ_MUFU clashes.
+        if is_ex2_rcp_pair or (offloadable_mufu >= 4 and offloadable_mufu_share >= 15.0) or (mufu >= 2 and scalar_f2i_i2f > 0):
             is_high_mufu = (
                 is_ex2_rcp_pair
                 or non_tanh_mufu >= 8
-                or (mufu >= 8 and mufu_share >= 15.0)
+                or (offloadable_mufu >= 8 and offloadable_mufu_share >= 15.0)
                 or (mufu >= 4 and scalar_f2i_i2f >= 32)
             )
             hints: list[str] = []

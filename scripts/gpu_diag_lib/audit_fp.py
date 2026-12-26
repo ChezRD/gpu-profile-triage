@@ -270,6 +270,53 @@ def _parse_ozaki_fp32_boundary_annotation(cur_line: str, prev_line: str) -> tupl
     return True, {"reason": reason, "proof": proof}, None
 
 
+_SMEM_BYTE_WIDE_TAG_RE = re.compile(r"\bSMEM_BYTE_WIDE_OK\b")
+_SMEM_BYTE_WIDE_ALLOWED_REASONS = frozenset({
+    "ablation_regression",
+    "cold_repack",
+    "subbyte_scatter",
+    "warp_broadcast_zero_bc",
+})
+
+
+def _parse_smem_byte_wide_annotation(ctx_lines: list[str]) -> tuple[bool, dict[str, str] | None, str | None]:
+    """Parse and strictly validate `// SMEM_BYTE_WIDE_OK(reason=..., proof=...)` near a `__global__` kernel."""
+    src_line = None
+    m = None
+    for raw in reversed(ctx_lines):
+        if "//" not in raw and "/*" not in raw:
+            continue
+        hit = _SMEM_BYTE_WIDE_TAG_RE.search(raw)
+        if hit is not None:
+            src_line = raw
+            m = hit
+            break
+    if m is None or src_line is None:
+        return False, None, None
+    args_str = _extract_balanced_parens(src_line, m.end()) or ""
+    if not args_str:
+        return True, None, (
+            "Bare `SMEM_BYTE_WIDE_OK` rejected: require "
+            "`SMEM_BYTE_WIDE_OK(reason=ablation_regression|cold_repack|subbyte_scatter|warp_broadcast_zero_bc, "
+            "proof=<numeric measured evidence >=20 chars>)`."
+        )
+    mr = re.search(r"\breason\s*=\s*([A-Za-z0-9_]+)", args_str)
+    mp = re.search(r"\bproof\s*=\s*(.+)$", args_str)
+    reason = mr.group(1).strip() if mr else ""
+    proof = mp.group(1).strip().strip("\"'") if mp else ""
+    if reason not in _SMEM_BYTE_WIDE_ALLOWED_REASONS:
+        return True, None, (
+            f"Invalid `SMEM_BYTE_WIDE_OK` reason `{reason or '<missing>'}` "
+            f"(allowed: {', '.join(sorted(_SMEM_BYTE_WIDE_ALLOWED_REASONS))})."
+        )
+    if len(proof) < 20 or _OZAKI_PLACEHOLDER_PROOF_RE.search(proof) or not re.search(r"\d", proof):
+        return True, None, (
+            "Invalid `SMEM_BYTE_WIDE_OK` proof: must be >=20 chars, non-placeholder, and cite concrete numeric "
+            "ablation/profiling evidence (e.g. `packed uint32 write regressed +711ms on sm_89, 0 BC in ncu`)."
+        )
+    return True, {"reason": reason, "proof": proof}, None
+
+
 def _scan_smem_fp_line(ln: str) -> list[dict[str, Any]]:
     """Detect `__shared__` FP buffers on a source line and classify tile violations vs small scalar/scale scratch."""
     hits: list[dict[str, Any]] = []

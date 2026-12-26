@@ -214,10 +214,15 @@ def build_proof_packet(
             ex2 = int(bd.get("EX2") or 0)
             rcp = int(bd.get("RCP") or 0)
             rsq = int(bd.get("RSQ") or 0)
+            lg2 = int(bd.get("LG2") or 0)
+            trig = int(bd.get("TRIG") or 0)
+            offloadable = ex2 + rcp + rsq + lg2 + trig
             ops = int(w.get("mufu_ops") or 0)
             sh = float(w.get("mufu_share_pct") or 0.0)
             f2i = int(w.get("scalar_f2i_i2f_ops") or 0)
-            return (ex2 > 0 and rcp > 0) or (ex2 + rcp + rsq >= 8) or (ops >= 8 and sh >= 15.0) or (ops >= 4 and f2i >= 32)
+            if offloadable == 0 and f2i == 0:
+                return False
+            return (ex2 > 0 and rcp > 0) or (ex2 + rcp + rsq >= 8) or (offloadable >= 8 and sh >= 15.0) or (ops >= 4 and f2i >= 32)
 
         raw_mangled = [str(w.get("symbol") or "") for w in mufu_ws if not w.get("display_name") and str(w.get("symbol") or "").startswith("_Z")]
         dmap = _demangle_symbols(raw_mangled) if raw_mangled else {}
