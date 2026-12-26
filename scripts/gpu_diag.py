@@ -740,8 +740,18 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    from gpu_diag_lib.common import SignalInterrupted, terminate_active_children
+
     try:
         raise SystemExit(main())
+    except SignalInterrupted as exc:
+        terminate_active_children(grace_secs=0.5)
+        print(f"[gpu_diag] Interrupted by signal {exc.signum}; child processes terminated.", file=sys.stderr)
+        raise SystemExit(128 + exc.signum) from None
+    except KeyboardInterrupt:
+        terminate_active_children(grace_secs=0.5)
+        print("[gpu_diag] Interrupted; child processes terminated.", file=sys.stderr)
+        raise SystemExit(130) from None
     except RuntimeError as exc:
         print(f"[gpu_diag] ERROR: {exc}", file=sys.stderr)
         raise SystemExit(1) from None

@@ -12,7 +12,6 @@ from collections import deque
 import os
 import re
 import shutil
-import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -66,7 +65,7 @@ def _demangle_list(names: list[str]) -> dict[str, str]:
     if not cppfilt:
         return {n: n for n in uniq}
     try:
-        res = subprocess.run([cppfilt], input="\n".join(uniq) + "\n", capture_output=True, text=True, timeout=10, check=False)
+        res = run_cmd([cppfilt], input_text="\n".join(uniq) + "\n", timeout=10)
         if res.returncode == 0:
             lines = res.stdout.splitlines()
             if len(lines) == len(uniq):

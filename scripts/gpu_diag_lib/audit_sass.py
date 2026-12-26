@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import re
-import subprocess
 from pathlib import Path
 from typing import Any
 
+from .common import run_cmd
 from .docker_tool import run_cuobjdump
 
 
@@ -130,7 +130,7 @@ def _sass_compute_addr64_live_out(
 def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Count per-kernel SASS pipe ops, MUFU sub-opcodes, scalar F2I/I2F (8.0c VQ_MUFU), byte-wide SMEM LDS.S8/U8/STS.U8, & calibrated cycle budget (FFMA/FADD=1.0, FMNMX/INT32/IMAD/I2FP=2.0, IMAD.WIDE/HI=4.0, F2I/I2F/MUFU=8.0)."""
     if cuobj:
-        res = subprocess.run([cuobj, "-sass", str(binary_path)], capture_output=True, text=True)
+        res = run_cmd([cuobj, "-sass", str(binary_path)], timeout=120)
     else:
         res = run_cuobjdump(binary_path, ["-sass"])
     if res.returncode != 0:

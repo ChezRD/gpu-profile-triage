@@ -34,7 +34,7 @@ from .common import (
     parse_mixed_json_objects,
     run_cmd,
 )
-from .docker_tool import DockerExecSession, acquire_docker_session
+from .docker_tool import DockerExecSession, acquire_docker_session, run_in_docker_session
 
 
 from .faial_ast import (
@@ -198,8 +198,7 @@ def run_faial(
                 timeout: int,
             ) -> subprocess.CompletedProcess[str]:
                 if session is not None:
-                    cmd = session.exec_argv(f"/opt/faial/bin/{bin_name}", args, env=env)
-                    return run_cmd(cmd, timeout=timeout)
+                    return run_in_docker_session(session, f"/opt/faial/bin/{bin_name}", args, timeout=timeout, env=env)
                 host_env = {**os.environ, **{k: v for k, v in env.items() if k != "LD_LIBRARY_PATH"}}
                 if "PATH" in env:
                     host_env["PATH"] = f"{work_dir}:{os.environ.get('PATH', '')}"

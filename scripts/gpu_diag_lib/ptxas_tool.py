@@ -6,7 +6,6 @@ import functools
 import re
 import shutil
 import struct
-import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -19,7 +18,7 @@ from .common import (
     get_work_tmp_root,
     run_cmd,
 )
-from .docker_tool import DockerExecSession, acquire_docker_session
+from .docker_tool import DockerExecSession, acquire_docker_session, run_in_docker_session
 
 DEFAULT_RUNGS = ["sm_61", "sm_70", "sm_75", "sm_80", "sm_86", "sm_89", "sm_90a", "sm_100a", "sm_120a"]
 LEGACY_RUNGS = {"sm_50", "sm_52", "sm_53", "sm_60", "sm_61", "sm_62", "sm_70", "sm_72"}
@@ -286,13 +285,7 @@ def _demangle_symbols(names: list[str]) -> dict[str, str]:
     if not cppfilt:
         return {}
     try:
-        r = subprocess.run(
-            [cppfilt],
-            input="\n".join(uniq) + "\n",
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
+        r = run_cmd([cppfilt], input_text="\n".join(uniq) + "\n", timeout=15)
         if r.returncode != 0:
             return {}
         lines = r.stdout.splitlines()
@@ -855,13 +848,11 @@ def run_ptxas_matrix(
                 sess = legacy_sess if backend == "cuda-legacy" else (modern_sess if backend == "cuda-modern" else None)
                 if sess is not None:
                     tc_label = f"docker:{sess.image}"
-                    cmd = sess.exec_argv("/usr/local/cuda/bin/nvcc", nvcc_flags, env={"TMPDIR": str(exec_tmp)})
+                    res = run_in_docker_session(sess, "/usr/local/cuda/bin/nvcc", nvcc_flags, timeout=timeout_secs, env={"TMPDIR": str(exec_tmp)})
                 else:
                     assert host_nvcc is not None
                     tc_label = "host_nvcc"
-                    cmd = [host_nvcc, *nvcc_flags]
-
-                res = run_cmd(cmd, timeout=timeout_secs)
+                    res = run_cmd([host_nvcc, *nvcc_flags], timeout=timeout_secs)
                 elapsed_ms = int((time.monotonic() - t0) * 1000)
                 entries, warns = parse_ptxas_stderr((res.stderr or "") + "\n" + (res.stdout or ""))
 
@@ -902,11 +893,10 @@ def run_ptxas_matrix(
                     local_funcs = _extract_cubin_local_funcs(out_cubin)
                     gc_c4_offsets = {off for off, sname in c4_relocs.items() if sname == "cudaGraphSetConditional"}
                     if sess is not None:
-                        c_cmd = sess.exec_argv("/usr/local/cuda/bin/cuobjdump", ["-sass", str(out_cubin)], env={"TMPDIR": str(exec_tmp)})
+                        cres = run_in_docker_session(sess, "/usr/local/cuda/bin/cuobjdump", ["-sass", str(out_cubin)], timeout=60, env={"TMPDIR": str(exec_tmp)})
                     else:
                         assert host_cuobjdump is not None
-                        c_cmd = [host_cuobjdump, "-sass", str(out_cubin)]
-                    cres = run_cmd(c_cmd, timeout=60)
+                        cres = run_cmd([host_cuobjdump, "-sass", str(out_cubin)], timeout=60)
                     if cres.returncode == 0:
                         sass_map = inspect_cubin_sass_metrics(
                             cres.stdout,

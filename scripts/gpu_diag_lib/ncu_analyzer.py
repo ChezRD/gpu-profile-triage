@@ -13,7 +13,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from .common import c_locale_env, find_nvidia_bin, find_nvidia_bin_optional, format_timeout_tail, run_cmd
+from .common import find_nvidia_bin, find_nvidia_bin_optional, format_timeout_tail, run_cmd
 from .parsing import _bytes_to_raw, _parse_dim_xyz, parse_dim_tuple, parse_locale_float, short_kernel_name
 
 # ---------------------------------------------------------------------------
@@ -58,12 +58,10 @@ def _describe_empty_ncu_csv(path: Path, raw_text: str) -> str:
 
 
 def _run_ncu_import_csv(ncu_bin: str, rep_path: Path, page: str) -> str:
-    env = os.environ.copy()
-    env["LC_ALL"] = "C"
     # Note: --apply-rules is a capture-only option; Nsight Compute >= 2026 rejects it with --import.
     # Rules collected during capture are exported automatically on --page details --csv.
     cmd = [ncu_bin, "--import", str(rep_path), "--page", page, "--csv"]
-    res = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    res = run_cmd(cmd, timeout=180)
     if res.returncode != 0:
         raise RuntimeError(f"ncu --import --page {page} failed: {(res.stderr or res.stdout).strip()}")
     return res.stdout
@@ -681,6 +679,7 @@ def capture_ncu(
     clock_control: str = "none",
     no_sudo: bool = False,
     timeout_secs: int = 300,
+    kill_target: bool = True,
 ) -> dict[str, Any]:
     """Run Nsight Compute with automatic template-regex translation and fail-closed verification."""
     if not cmd:
@@ -724,7 +723,11 @@ def capture_ncu(
     ])
     if launch_skip is not None:
         argv.extend(["-s", str(launch_skip)])
-    argv.extend(["-c", str(launch_count), "--force-overwrite", "-o", out_str])
+    argv.extend(["-c", str(launch_count)])
+    if kill_target:
+        # Stop the target cleanly right after capturing `launch_count` launches so long benchmarks don't hang under NCU.
+        argv.extend(["--kill", "yes"])
+    argv.extend(["--force-overwrite", "-o", out_str])
     argv.extend(cmd)
 
     try:
@@ -795,15 +798,14 @@ def analyze_sass_stalls(
     raw_paths = [input_paths] if isinstance(input_paths, Path) else list(input_paths)
     paths = _expand_ncu_inputs(raw_paths)
     kpat = re.compile(kernel_regex) if kernel_regex else None
-    env = c_locale_env()
 
     kernels_out: list[dict[str, Any]] = []
     for rep in paths:
         if rep.suffix not in (".ncu-rep", ".ncu-repz"):
             raise RuntimeError(f"`sass-stalls` requires `.ncu-rep` or `.ncu-repz`, got `{rep}`.")
-        res = subprocess.run(
+        res = run_cmd(
             [ncu_bin, "--import", str(rep), "--page", "source", "--print-source", "sass", "--csv"],
-            capture_output=True, text=True, env=env, timeout=120,
+            timeout=120,
         )
         if res.returncode != 0:
             raise RuntimeError(f"ncu --page source --print-source sass failed: {(res.stderr or res.stdout).strip()}")

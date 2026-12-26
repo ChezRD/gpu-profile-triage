@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from .common import find_nvidia_bin_optional
+from .common import find_nvidia_bin_optional, run_cmd
 from .docker_tool import docker_status
 from .hygiene_tool import _find_jscpd_bin
 from .parsing import parse_locale_float
@@ -22,15 +22,19 @@ def env_check() -> dict[str, Any]:
 
     nv_smi = shutil.which("nvidia-smi")
     if nv_smi:
-        q = subprocess.run(
-            [
-                nv_smi,
-                "--query-gpu=index,name,pstate,clocks.sm,clocks.mem,clocks.max.sm,power.draw,power.limit,temperature.gpu,memory.used,memory.total",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True, text=True,
-        )
-        if q.returncode == 0:
+        try:
+            q = run_cmd(
+                [
+                    nv_smi,
+                    "--query-gpu=index,name,pstate,clocks.sm,clocks.mem,clocks.max.sm,power.draw,power.limit,temperature.gpu,memory.used,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+                timeout=15,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            q = None
+            warnings.append(f"nvidia-smi GPU query failed/timed out: {exc}")
+        if q is not None and q.returncode == 0:
             for ln in q.stdout.strip().splitlines():
                 parts = [p.strip() for p in ln.split(",")]
                 if len(parts) >= 11:
@@ -53,11 +57,14 @@ def env_check() -> dict[str, Any]:
                     if g["temp_c"] and g["temp_c"] >= 75:
                         warnings.append(f"GPU{g['index']} temp={g['temp_c']:.0f}C (>=75C risk of thermal throttling; verify clocks before A/B).")
 
-        qp = subprocess.run(
-            [nv_smi, "--query-compute-apps=pid,process_name,used_gpu_memory", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True,
-        )
-        if qp.returncode == 0:
+        try:
+            qp = run_cmd(
+                [nv_smi, "--query-compute-apps=pid,process_name,used_gpu_memory", "--format=csv,noheader,nounits"],
+                timeout=15,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            qp = None
+        if qp is not None and qp.returncode == 0:
             for ln in qp.stdout.strip().splitlines():
                 parts = [p.strip() for p in ln.split(",")]
                 if len(parts) >= 3 and parts[0]:
@@ -67,8 +74,13 @@ def env_check() -> dict[str, Any]:
             warnings.append(f"Active GPU compute process(es) detected: {', '.join(p['name'] + '(' + p['pid'] + ')' for p in procs)}. Run 1 GPU job at a time!")
 
     # Check for driver-polling monitors (e.g. abandoned nvtop) that stall generation
-    ps = subprocess.run(["pgrep", "-a", "-f", "nvtop|gpustat|nvidia-smi -l"], capture_output=True, text=True)
-    pollers = [ln.strip() for ln in ps.stdout.splitlines() if ln.strip() and "pgrep" not in ln]
+    pollers: list[str] = []
+    if shutil.which("pgrep"):
+        try:
+            ps = run_cmd(["pgrep", "-a", "-f", "nvtop|gpustat|nvidia-smi -l"], timeout=10)
+            pollers = [ln.strip() for ln in ps.stdout.splitlines() if ln.strip() and "pgrep" not in ln]
+        except (subprocess.TimeoutExpired, OSError):
+            pollers = []
     if pollers:
         warnings.append(f"GPU driver polling monitor(s) running ({len(pollers)}): {pollers[0][:80]} (can collapse decode speed!).")
 

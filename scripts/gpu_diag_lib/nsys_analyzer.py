@@ -7,13 +7,12 @@ import re
 import shutil
 import sqlite3
 import statistics
-import subprocess
 import tempfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from .common import c_locale_env, find_nvidia_bin_optional
+from .common import find_nvidia_bin_optional, run_cmd
 from .parsing import _extract_json_array_from_cli_stdout, short_kernel_name
 
 # ---------------------------------------------------------------------------
@@ -42,7 +41,7 @@ def _ensure_sqlite(input_path: Path) -> tuple[Path, Path | None]:
     tmp_dir = Path(tempfile.mkdtemp(prefix="gpu_diag_nsys_"))
     out_sql = tmp_dir / (input_path.stem + ".sqlite")
     cmd = [nsys_bin, "export", "--type", "sqlite", "--force-overwrite=true", "-o", str(out_sql), str(input_path)]
-    res = subprocess.run(cmd, capture_output=True, text=True, env=c_locale_env(), cwd=tempfile.gettempdir(), timeout=180)
+    res = run_cmd(cmd, cwd=tempfile.gettempdir(), timeout=180)
     if res.returncode != 0 or not out_sql.is_file():
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise RuntimeError(f"nsys export failed: {(res.stderr or res.stdout).strip()}")
@@ -636,9 +635,10 @@ def analyze_nsys(
         nsys_bin_r = find_nvidia_bin_optional("nsys")
         if run_nsys_rules and nsys_bin_r:
             for rule in ("gpu_gaps", "cuda_api_sync", "cuda_memcpy_sync", "cuda_memcpy_async"):
-                r = subprocess.run(
+                r = run_cmd(
                     [nsys_bin_r, "analyze", "-q", "-r", rule, "--format", "json", str(sql_path)],
-                    capture_output=True, text=True, env=c_locale_env(), cwd=tempfile.gettempdir(), timeout=60,
+                    cwd=tempfile.gettempdir(),
+                    timeout=60,
                 )
                 if r.returncode == 0:
                     arr = _extract_json_array_from_cli_stdout(r.stdout)

@@ -1,7 +1,9 @@
 """Shared utilities: locale-safe subprocess execution, GPU clock lock/unlock, tool discovery, locks, and atomic JSON I/O."""
 from __future__ import annotations
 
+import atexit
 import contextlib
+import ctypes
 import json
 import os
 import re
@@ -11,8 +13,10 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 SKILL_DIR = Path(__file__).resolve().parent.parent.parent
 DOCKER_DIR = SKILL_DIR / "docker"
@@ -84,71 +88,424 @@ def format_timeout_tail(exc: subprocess.TimeoutExpired, max_lines: int = 15) -> 
     return "\n".join(lines[-max_lines:])
 
 
+_PR_SET_PDEATHSIG = 1  # Linux <sys/prctl.h>
+_LIBC: Any | None = None
+if sys.platform.startswith("linux"):
+    try:
+        _libc_cand = ctypes.CDLL("libc.so.6", use_errno=False)
+        _libc_cand.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        _libc_cand.prctl.restype = ctypes.c_int
+        _LIBC = _libc_cand
+    except Exception:
+        _LIBC = None
+
+
+class SignalInterrupted(KeyboardInterrupt):
+    """Raised when the process receives SIGTERM/SIGHUP/SIGINT so `finally:` blocks clean up children and clocks."""
+
+    def __init__(self, signum: int) -> None:
+        self.signum = int(signum)
+        super().__init__(f"Interrupted by signal {signum}")
+
+
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_CHILDREN: dict[int, dict[str, Any]] = {}
+_SIGNAL_HANDLERS_INSTALLED = False
+
+
+def _make_pdeathsig_preexec(parent_pid: int) -> Callable[[], None] | None:
+    """Return a Linux `preexec_fn` that asks the kernel to send SIGTERM to the child if the parent dies (even via SIGKILL)."""
+    if not sys.platform.startswith("linux") or _LIBC is None:
+        return None
+    if threading.current_thread() is not threading.main_thread():
+        return None
+    libc = _LIBC
+    sig = int(signal.SIGTERM)
+
+    def _preexec() -> None:
+        try:
+            libc.prctl(_PR_SET_PDEATHSIG, sig, 0, 0, 0)
+            # Close the fork-to-prctl race: if parent already died before prctl(), exit immediately.
+            if os.getppid() != parent_pid:
+                os._exit(128 + sig)
+        except Exception:
+            pass
+
+    return _preexec
+
+
+def _proc_starttime(pid: int) -> str | None:
+    """Read Linux `/proc/<pid>/stat` starttime (field 22) to guard against PID reuse."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    r_idx = raw.rfind(")")
+    if r_idx < 0:
+        return None
+    fields = raw[r_idx + 2 :].split()
+    return fields[19] if len(fields) > 19 else None
+
+
+def _collect_descendants_with_starttime(root_pid: int) -> list[tuple[int, str | None]]:
+    """Recursively snapshot all descendant PIDs of `root_pid` (including grandchildren that changed PGID/session)."""
+    if not sys.platform.startswith("linux") or not Path("/proc").is_dir():
+        return []
+    seen: set[int] = {root_pid}
+    order: list[int] = []
+
+    # Fast path: Linux `/proc/<pid>/task/*/children`
+    queue: list[int] = [root_pid]
+    used_task_children = False
+    while queue:
+        cur = queue.pop(0)
+        task_dir = Path(f"/proc/{cur}/task")
+        try:
+            entries = list(task_dir.iterdir())
+        except OSError:
+            continue
+        for tid_dir in entries:
+            ch_file = tid_dir / "children"
+            try:
+                txt = ch_file.read_text(encoding="utf-8", errors="ignore").strip()
+                used_task_children = True
+            except OSError:
+                continue
+            if not txt:
+                continue
+            for tok in txt.split():
+                try:
+                    cpid = int(tok)
+                except ValueError:
+                    continue
+                if cpid > 1 and cpid not in seen:
+                    seen.add(cpid)
+                    order.append(cpid)
+                    queue.append(cpid)
+
+    # Fallback (kernels without CONFIG_PROC_CHILDREN): scan `/proc/[0-9]*/stat` PPID links once.
+    if not used_task_children:
+        ppid_map: dict[int, list[int]] = {}
+        try:
+            for p in Path("/proc").iterdir():
+                if not p.name.isdigit():
+                    continue
+                pid_i = int(p.name)
+                try:
+                    raw = (p / "stat").read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                r_idx = raw.rfind(")")
+                if r_idx < 0:
+                    continue
+                fields = raw[r_idx + 2 :].split()
+                if len(fields) > 1:
+                    try:
+                        ppid_i = int(fields[1])
+                    except ValueError:
+                        continue
+                    ppid_map.setdefault(ppid_i, []).append(pid_i)
+        except OSError:
+            pass
+        fb_q = [root_pid]
+        while fb_q:
+            cur = fb_q.pop(0)
+            for cpid in ppid_map.get(cur, ()):
+                if cpid > 1 and cpid not in seen:
+                    seen.add(cpid)
+                    order.append(cpid)
+                    fb_q.append(cpid)
+
+    return [(pid, _proc_starttime(pid)) for pid in order]
+
+
+def _pid_still_matches(pid: int, expected_starttime: str | None) -> bool:
+    """Return True if `pid` is still alive and (when starttime known) has not been recycled."""
+    if expected_starttime is not None:
+        cur_st = _proc_starttime(pid)
+        return cur_st is not None and cur_st == expected_starttime
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _close_proc_pipes(proc: subprocess.Popen[Any]) -> None:
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+
+def _terminate_process_tree(
+    proc: subprocess.Popen[Any],
+    *,
+    use_pg: bool,
+    argv: list[str],
+    on_terminate: Callable[[], None] | None = None,
+    grace_secs: float = 1.5,
+    drain_pipes: bool = False,
+) -> tuple[str, str, bool]:
+    """Terminate `proc`, its process group, and every descendant (even across setsid/subreaper boundaries)."""
+    out_parts: list[str] = []
+    err_parts: list[str] = []
+    eperm = False
+
+    # Invoke custom remote/container terminator (e.g., in-container `docker exec` cleanup) first so
+    # remote workers die immediately and the host wrapper often exits cleanly on its own.
+    if on_terminate is not None:
+        try:
+            on_terminate()
+        except Exception:
+            pass
+
+    before = _collect_descendants_with_starttime(proc.pid)
+
+    # Phase 1: polite SIGTERM to process group, direct child, and any detached descendants.
+    if proc.poll() is None:
+        if use_pg:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except PermissionError:
+                eperm = True
+            except (ProcessLookupError, OSError):
+                pass
+        try:
+            proc.terminate()
+        except PermissionError:
+            eperm = True
+        except OSError:
+            pass
+
+    for dpid, dst in before:
+        if not _pid_still_matches(dpid, dst):
+            continue
+        try:
+            os.kill(dpid, signal.SIGTERM)
+        except PermissionError:
+            eperm = True
+        except (ProcessLookupError, OSError):
+            pass
+
+    # Phase 2: wait grace period (draining pipes on timeout path so caller keeps diagnostic output).
+    deadline = time.monotonic() + max(0.05, float(grace_secs))
+    if drain_pipes:
+        try:
+            d_out, d_err = proc.communicate(timeout=grace_secs)
+            out_parts.append(_coerce_text(d_out))
+            err_parts.append(_coerce_text(d_err))
+        except subprocess.TimeoutExpired as exc2:
+            out_parts.append(_coerce_text(exc2.output))
+            err_parts.append(_coerce_text(exc2.stderr))
+        except Exception:
+            pass
+    else:
+        try:
+            proc.wait(timeout=grace_secs)
+        except subprocess.TimeoutExpired:
+            pass
+        except Exception:
+            pass
+
+    # Phase 3: check if direct child OR any snapshotted/new descendant survived (even if reparented).
+    merged: dict[int, str | None] = {dpid: dst for dpid, dst in before}
+    if proc.poll() is None:
+        for dpid, dst in _collect_descendants_with_starttime(proc.pid):
+            merged.setdefault(dpid, dst)
+
+    survivors = [(dpid, dst) for dpid, dst in merged.items() if _pid_still_matches(dpid, dst)]
+    if survivors and proc.poll() is not None:
+        # Parent exited quickly, give detached grandchildren a brief slice of the remaining grace window.
+        rem = min(0.4, max(0.0, deadline - time.monotonic()))
+        if rem > 0.02:
+            time.sleep(rem)
+        survivors = [(dpid, dst) for dpid, dst in survivors if _pid_still_matches(dpid, dst)]
+
+    # Phase 4: escalate to SIGKILL for direct child, its PG, and any surviving descendants.
+    if proc.poll() is None:
+        if use_pg:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except PermissionError:
+                eperm = True
+            except (ProcessLookupError, OSError):
+                pass
+        try:
+            proc.kill()
+        except PermissionError:
+            eperm = True
+        except OSError:
+            pass
+
+    for dpid, dst in survivors:
+        if not _pid_still_matches(dpid, dst):
+            continue
+        try:
+            os.kill(dpid, signal.SIGKILL)
+        except PermissionError:
+            eperm = True
+        except (ProcessLookupError, OSError):
+            pass
+
+    if proc.poll() is None:
+        if drain_pipes and not eperm:
+            try:
+                d_out2, d_err2 = proc.communicate(timeout=3.0)
+                out_parts.append(_coerce_text(d_out2))
+                err_parts.append(_coerce_text(d_err2))
+            except Exception:
+                _close_proc_pipes(proc)
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+        else:
+            _close_proc_pipes(proc)
+            try:
+                proc.wait(timeout=0.5 if eperm else 2.0)
+            except Exception:
+                pass
+    elif not drain_pipes:
+        _close_proc_pipes(proc)
+
+    if eperm:
+        cmd_short = " ".join(str(x) for x in argv[:4])[:120]
+        warn_msg = (
+            f"[gpu_diag] WARN: EPERM terminating privileged process tree pid={proc.pid} "
+            f"({cmd_short}); child may still be running under elevated uid."
+        )
+        print(warn_msg, file=sys.stderr)
+        err_parts.append("\n" + warn_msg + "\n")
+
+    return "".join(p for p in out_parts if p), "".join(p for p in err_parts if p), eperm
+
+
+def terminate_active_children(*, grace_secs: float = 1.0) -> None:
+    """Terminate all active subprocess trees spawned by `run_cmd` (safe to call from signal handlers and atexit)."""
+    with _ACTIVE_LOCK:
+        entries = list(_ACTIVE_CHILDREN.values())
+    for ent in entries:
+        if ent.get("terminating"):
+            continue
+        ent["terminating"] = True
+        _terminate_process_tree(
+            ent["proc"],
+            use_pg=bool(ent["use_pg"]),
+            argv=ent["argv"],
+            on_terminate=ent.get("on_terminate"),
+            grace_secs=grace_secs,
+            drain_pipes=False,
+        )
+
+
+def _install_termination_signal_handlers() -> None:
+    """Ensure SIGTERM/SIGHUP raise SignalInterrupted (after killing active children) so `finally:` blocks run."""
+    global _SIGNAL_HANDLERS_INSTALLED
+    if _SIGNAL_HANDLERS_INSTALLED:
+        return
+    if threading.current_thread() is not threading.main_thread():
+        return
+
+    def _on_term_signal(signum: int, frame: Any) -> None:
+        terminate_active_children(grace_secs=0.8)
+        raise SignalInterrupted(signum)
+
+    for sig_name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        try:
+            cur = signal.getsignal(sig)
+            if cur in (signal.SIG_DFL, None):
+                signal.signal(sig, _on_term_signal)
+        except (ValueError, OSError):
+            pass
+    _SIGNAL_HANDLERS_INSTALLED = True
+
+
+atexit.register(terminate_active_children)
+
+
 def run_cmd(
     argv: list[str],
     *,
     timeout: int = 300,
     cwd: str | Path | None = None,
     env: dict[str, str] | None = None,
+    input_text: str | None = None,
+    on_terminate: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    _install_termination_signal_handlers()
     use_pg = hasattr(os, "killpg")
-    proc = subprocess.Popen(
-        argv,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        cwd=str(cwd) if cwd is not None else None,
-        env=c_locale_env(env),
-        start_new_session=use_pg,
-    )
+    preexec = _make_pdeathsig_preexec(os.getpid())
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE if input_text is not None else None,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "cwd": str(cwd) if cwd is not None else None,
+        "env": c_locale_env(env),
+        "start_new_session": use_pg,
+    }
+    if preexec is not None:
+        popen_kwargs["preexec_fn"] = preexec
+    proc = subprocess.Popen(argv, **popen_kwargs)
+    entry: dict[str, Any] = {
+        "proc": proc,
+        "use_pg": use_pg,
+        "argv": list(argv),
+        "on_terminate": on_terminate,
+        "terminating": False,
+    }
+    with _ACTIVE_LOCK:
+        _ACTIVE_CHILDREN[proc.pid] = entry
     try:
-        out, err = proc.communicate(timeout=timeout)
+        out, err = proc.communicate(input=input_text, timeout=timeout)
         return subprocess.CompletedProcess(argv, proc.returncode, out, err)
     except subprocess.TimeoutExpired as exc:
         out_parts: list[str] = [_coerce_text(exc.output)]
         err_parts: list[str] = [_coerce_text(exc.stderr)]
-        # Terminate the entire process group so grandchildren (e.g. GPU apps under `nsys`/`ncu`) are never orphaned.
-        if use_pg:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
-        else:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-        try:
-            d_out, d_err = proc.communicate(timeout=1.5)
-            out_parts.append(_coerce_text(d_out))
-            err_parts.append(_coerce_text(d_err))
-        except subprocess.TimeoutExpired as exc2:
-            out_parts.append(_coerce_text(exc2.output))
-            err_parts.append(_coerce_text(exc2.stderr))
-            if use_pg:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError, OSError):
-                    pass
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            try:
-                d_out2, d_err2 = proc.communicate(timeout=5)
-                out_parts.append(_coerce_text(d_out2))
-                err_parts.append(_coerce_text(d_err2))
-            except Exception:
-                try:
-                    proc.wait(timeout=2)
-                except Exception:
-                    pass
+        entry["terminating"] = True
+        d_out, d_err, _eperm = _terminate_process_tree(
+            proc,
+            use_pg=use_pg,
+            argv=argv,
+            on_terminate=on_terminate,
+            grace_secs=1.5,
+            drain_pipes=True,
+        )
+        if d_out:
+            out_parts.append(d_out)
+        if d_err:
+            err_parts.append(d_err)
         raise subprocess.TimeoutExpired(
             argv,
             timeout,
             output="".join(p for p in out_parts if p),
             stderr="".join(p for p in err_parts if p),
         ) from None
+    except BaseException:
+        if not entry["terminating"]:
+            entry["terminating"] = True
+            _terminate_process_tree(
+                proc,
+                use_pg=use_pg,
+                argv=argv,
+                on_terminate=on_terminate,
+                grace_secs=0.8,
+                drain_pipes=False,
+            )
+        raise
+    finally:
+        with _ACTIVE_LOCK:
+            _ACTIVE_CHILDREN.pop(proc.pid, None)
 
 
 def detect_no_new_privs() -> bool:
@@ -216,24 +573,39 @@ def locked_gpu_clocks(clocks_mhz: int | None) -> Iterator[None]:
             except Exception:
                 pass
 
-    prev_int = signal.getsignal(signal.SIGINT)
-    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_int: Any = None
+    prev_term: Any = None
+    prev_hup: Any = None
+    installed_sigs = False
 
     def _sig_handler(signum: int, frame: Any) -> None:
+        terminate_active_children(grace_secs=0.8)
         _unlock()
-        raise KeyboardInterrupt(f"Interrupted by signal {signum}")
+        raise SignalInterrupted(signum)
 
     try:
-        signal.signal(signal.SIGINT, _sig_handler)
-        signal.signal(signal.SIGTERM, _sig_handler)
+        try:
+            prev_int = signal.getsignal(signal.SIGINT)
+            prev_term = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGINT, _sig_handler)
+            signal.signal(signal.SIGTERM, _sig_handler)
+            if hasattr(signal, "SIGHUP"):
+                prev_hup = signal.getsignal(signal.SIGHUP)
+                signal.signal(signal.SIGHUP, _sig_handler)
+            installed_sigs = True
+        except ValueError:
+            installed_sigs = False
         yield
     finally:
         _unlock()
-        try:
-            signal.signal(signal.SIGINT, prev_int)
-            signal.signal(signal.SIGTERM, prev_term)
-        except Exception:
-            pass
+        if installed_sigs:
+            try:
+                signal.signal(signal.SIGINT, prev_int)
+                signal.signal(signal.SIGTERM, prev_term)
+                if hasattr(signal, "SIGHUP") and prev_hup is not None:
+                    signal.signal(signal.SIGHUP, prev_hup)
+            except Exception:
+                pass
 
 
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:

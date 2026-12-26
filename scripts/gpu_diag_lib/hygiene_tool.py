@@ -4,12 +4,11 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
-from .common import get_work_tmp_root
+from .common import get_work_tmp_root, run_cmd
 from .hygiene_scanners import (
     _scan_dead_helpers,
     _scan_naming_recommendations,
@@ -71,7 +70,7 @@ def _run_jscpd_clones(
             "--no-tips",
             *[str(f.resolve()) for f in files],
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_secs)
+        res = run_cmd(cmd, timeout=timeout_secs)
         rep_path = tmp_dir / "jscpd-report.json"
         if not rep_path.is_file():
             return {

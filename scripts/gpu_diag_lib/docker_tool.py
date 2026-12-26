@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -34,10 +35,12 @@ from .common import (
     DOCKER_REUSE_DEFAULT,
     DOCKER_TTL_DEFAULT,
     FAIAL_DOCKER_IMAGE_DEFAULT,
+    SignalInterrupted,
     find_nvidia_bin_optional,
     get_work_tmp_root,
     named_lock,
     run_cmd,
+    terminate_active_children,
 )
 
 MANAGED_LABEL_KEY = "gpu_triage.managed"
@@ -601,6 +604,7 @@ class DockerExecSession:
         self._closed = False
         self._prev_int: Any = None
         self._prev_term: Any = None
+        self._prev_hup: Any = None
         if self._owns_container and self.container_id:
             atexit.register(self.close)
 
@@ -609,17 +613,23 @@ class DockerExecSession:
             try:
                 self._prev_int = signal.getsignal(signal.SIGINT)
                 self._prev_term = signal.getsignal(signal.SIGTERM)
+                if hasattr(signal, "SIGHUP"):
+                    self._prev_hup = signal.getsignal(signal.SIGHUP)
 
                 def _sig(signum: int, frame: Any) -> None:
+                    terminate_active_children(grace_secs=0.8)
                     self.close()
-                    raise KeyboardInterrupt(f"Interrupted by signal {signum}")
+                    raise SignalInterrupted(signum)
 
                 signal.signal(signal.SIGINT, _sig)
                 signal.signal(signal.SIGTERM, _sig)
+                if hasattr(signal, "SIGHUP"):
+                    signal.signal(signal.SIGHUP, _sig)
             except ValueError:
                 # Not in main thread
                 self._prev_int = None
                 self._prev_term = None
+                self._prev_hup = None
         return self
 
     def close(self) -> None:
@@ -649,6 +659,12 @@ class DockerExecSession:
                 except Exception:
                     pass
                 self._prev_term = None
+            if self._prev_hup is not None and hasattr(signal, "SIGHUP"):
+                try:
+                    signal.signal(signal.SIGHUP, self._prev_hup)
+                except Exception:
+                    pass
+                self._prev_hup = None
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
@@ -660,6 +676,7 @@ class DockerExecSession:
         *,
         env: dict[str, str] | None = None,
         workdir: Path | None = None,
+        container_name: str | None = None,
     ) -> list[str]:
         """Build `docker exec -i` argv (or `docker run --rm --init` in `none` mode)."""
         uid_gid = current_uid_gid()
@@ -678,6 +695,8 @@ class DockerExecSession:
             if not any(r == rw or r.is_relative_to(rw) for rw in effective_rw)
         ]
         cmd = ["docker", "run", "--rm", "--init", "-i", "-u", uid_gid]
+        if container_name:
+            cmd.extend(["--name", container_name])
         for m in effective_rw:
             cmd.extend(["--mount", format_bind_mount(m, readonly=False)])
         for m in effective_ro:
@@ -688,6 +707,83 @@ class DockerExecSession:
             cmd.extend(["-e", f"{k}={v}"])
         cmd.extend(["--entrypoint", program, self.image, *args])
         return cmd
+
+    def _kill_exec_id(self, exec_id: str) -> None:
+        """Best-effort fast in-container kill for any process tagged with `GPU_TRIAGE_EXEC_ID=<exec_id>`."""
+        if not self.container_id or not exec_id:
+            return
+        # Pure POSIX sh + /proc environ match (zero ps/pkill dependency, never touches PID 1 or self).
+        kill_sh = (
+            'id="GPU_TRIAGE_EXEC_ID=$1"; pids=""; '
+            'for f in /proc/[0-9]*/environ; do '
+            'p=${f#/proc/}; p=${p%/environ}; '
+            '[ "$p" = "$$" ] && continue; [ "$p" = "1" ] && continue; '
+            'if tr "\\0" "\\n" < "$f" 2>/dev/null | grep -Fxq "$id"; then pids="$pids $p"; fi; '
+            'done; '
+            'if [ -n "$pids" ]; then '
+            'kill -TERM $pids 2>/dev/null || true; '
+            'sleep 0.3; '
+            'kill -KILL $pids 2>/dev/null || true; '
+            'fi'
+        )
+        try:
+            subprocess.run(
+                ["docker", "exec", "-u", current_uid_gid(), self.container_id, "sh", "-c", kill_sh, "gpu_triage_reap", exec_id],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=6,
+                start_new_session=True,
+                check=False,
+            )
+        except Exception:
+            pass
+
+    def run(
+        self,
+        program: str,
+        args: list[str],
+        *,
+        timeout: int = 300,
+        env: dict[str, str] | None = None,
+        workdir: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run a command inside this session with in-container timeout guard and orphan-proof cancellation."""
+        eff_env = dict(env or {})
+        if self.container_id:
+            exec_id = f"gt_{os.getpid()}_{uuid.uuid4().hex[:10]}"
+            eff_env["GPU_TRIAGE_EXEC_ID"] = exec_id
+            # Bound in-container lifetime even if the host receives SIGKILL (cannot run on_terminate).
+            container_timeout = max(1, int(timeout) + 2)
+            wrap_sh = (
+                't="$1"; shift; '
+                'if command -v timeout >/dev/null 2>&1; then exec timeout -k 3 "$t" "$@"; '
+                'else exec "$@"; fi'
+            )
+            cmd = self.exec_argv(
+                "sh",
+                ["-c", wrap_sh, "gpu_triage_exec", str(container_timeout), program, *args],
+                env=eff_env,
+                workdir=workdir,
+            )
+            return run_cmd(cmd, timeout=timeout, on_terminate=lambda: self._kill_exec_id(exec_id))
+
+        cname = f"gpu-triage-oneshot-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        cmd = self.exec_argv(program, args, env=eff_env, workdir=workdir, container_name=cname)
+
+        def _rm_oneshot() -> None:
+            try:
+                subprocess.run(
+                    ["docker", "rm", "-f", cname],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8,
+                    start_new_session=True,
+                    check=False,
+                )
+            except Exception:
+                pass
+
+        return run_cmd(cmd, timeout=timeout, on_terminate=_rm_oneshot)
 
     def meta(self) -> dict[str, Any]:
         return {
@@ -1060,11 +1156,28 @@ def run_cuobjdump(
             reuse_mode=reuse_mode,
             auto_build=auto_build,
         ) as sess:
-            cmd = sess.exec_argv(
+            return run_in_docker_session(
+                sess,
                 "/usr/local/cuda/bin/cuobjdump",
                 [*flags, str(bin_resolved)],
+                timeout=timeout,
                 env={"TMPDIR": str(work_dir)},
             )
-            return run_cmd(cmd, timeout=timeout)
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def run_in_docker_session(
+    sess: Any,
+    program: str,
+    args: list[str],
+    *,
+    timeout: int = 300,
+    env: dict[str, str] | None = None,
+    workdir: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Execute inside a `DockerExecSession` (using `.run` for orphan cleanup, or `.exec_argv` fallback for mocks)."""
+    if hasattr(sess, "run"):
+        return sess.run(program, args, timeout=timeout, env=env, workdir=workdir)
+    cmd = sess.exec_argv(program, args, env=env, workdir=workdir)
+    return run_cmd(cmd, timeout=timeout)

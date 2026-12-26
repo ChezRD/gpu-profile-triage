@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import re
+import subprocess
 import time
 from typing import Any
 
-from .common import find_nvidia_bin, gpu_lock, run_cmd
+from .common import find_nvidia_bin, format_timeout_tail, gpu_lock, run_cmd
 
 DEFAULT_TOOLS = ["memcheck", "initcheck", "racecheck", "synccheck"]
 _ERR_SUMMARY_RE = re.compile(r"ERROR SUMMARY:\s*(\d+)\s+error", re.I)
@@ -53,7 +54,24 @@ def run_sanitize(
             argv.extend(cmd_argv)
 
             t0 = time.monotonic()
-            res = run_cmd(argv, timeout=timeout_secs)
+            try:
+                res = run_cmd(argv, timeout=timeout_secs)
+            except subprocess.TimeoutExpired as exc:
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                tail = format_timeout_tail(exc, max_lines=6)
+                tail_lines = [ln.strip() for ln in tail.splitlines() if ln.strip()][:5]
+                all_passed = False
+                total_errors += 1
+                results[tool] = {
+                    "passed": False,
+                    "timed_out": True,
+                    "errors": 1,
+                    "warnings": 0,
+                    "exit_code": 124,
+                    "elapsed_ms": elapsed_ms,
+                    "sample_errors": [f"TIMEOUT after {timeout_secs}s (process tree terminated)", *tail_lines],
+                }
+                continue
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             out = (res.stdout or "") + "\n" + (res.stderr or "")
             m_sum = _ERR_SUMMARY_RE.search(out)
