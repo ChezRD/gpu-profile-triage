@@ -24,10 +24,12 @@
 3. **Keep adaptive Split-KV / `Split-K` enabled in latency-first serving** when bitwise batch invariance is not required, and never mix runs from different batch sizes in a greedy-hash A/B test without enabling deterministic mode.
 
 ## Verification & Falsifier
-- **Evidence (exact IEEE-754 FP32 online-softmax Split-KV verification, `L = 8,192`, `D = 128`):**
-  - `Variable num_splits` (`1` split at `B=16` vs. `16` splits at `B=1`): **`125 / 128` (`97.7%`) FP32 outputs differed**, `max_ULP = 647`.
-  - `Variable num_splits` (`4` splits at `B=4` vs. `16` splits at `B=1`): **`126 / 128` (`98.4%`) FP32 outputs differed**, `max_ULP = 857`.
-  - **`Fixed split_size = 512` (`B=1` vs. `B=16`):** **`0 / 128` (`0.0%`) FP32 outputs differed**, **`max_ULP = 0`** (100% bitwise identical).
+- **Evidence (live RTX 4060 Ti `sm_89 @ 2535 MHz` GPU + NCU + exact IEEE-754 verification, `L = 8,192`, `D = 128`):**
+  - **Live `sm_89` CUDA Split-KV (`B = 1` vs `B = 8`, `H = 1`, `L = 8,192`, `0 B` stack):**
+    - `Adaptive num_splits` (`16` splits at `B = 1` vs `2` splits at `B = 8`): **`123 / 128` (`96.1%`) GPU FP32 outputs differed, `max_ULP = 602`**.
+    - **`Fixed split_size = 512` (`16` splits at both `B = 1` and `B = 8`):** **`0 / 128` (`0.0%`) differed, `max_ULP = 0`** (100% bitwise identical on GPU).
+    - **Measured NCU merge tax (`sm_89`, `34 SMs`):** Stage-2 merge across `16` splits costs **`6.3 us`** (`2.0%` of the `307.8 us` Stage-1 scan at `95.4%` DRAM); at moderate `B = 8, H = 1`, fixed `split_size = 512` (`128` CTAs, `314.1 us`) actually beats under-saturated `2`-split (`16` CTAs, `1,014.5 us`, `30.1%` DRAM) by **`3.23×`**, with the merge tax only appearing at very high concurrency (`B * H_kv >= 2 * N_SM`) where `num_splits = 1` already saturates SMs without Stage-2 merge.
+  - **CPU IEEE-754 cross-check (`L = 8,192`):** `1` vs `16` splits `125/128` (`max_ULP = 647`); `4` vs `16` splits `126/128` (`max_ULP = 857`); fixed `512` `0/128` (`0 ULP`).
 - **Falsifier:** Run the same prompt alone (`B = 1`) and padded/co-batched (`B = 8`, `B = 16`) at `temperature = 0`; any logit hash mismatch proves a batch-dependent reduction tree remains in attention, GEMM, or norm. Measure the tok/s delta between adaptive and batch-invariant modes to bound the determinism tax.
 
 ## Pitfalls

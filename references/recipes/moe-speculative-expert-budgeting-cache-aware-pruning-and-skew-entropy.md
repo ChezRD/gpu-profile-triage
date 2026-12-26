@@ -27,7 +27,11 @@
 3. **Gate any lossy budgeting or cold-precision downgrade:** Only adopt *MoE-Spec*/*CoPrune* expert budgeting or *HOBBIT* lower-bit cold replicas if `2,000`-token KL and `2`-turn agent replay pass target accuracy thresholds.
 
 ## Verification & Falsifier
-- **Evidence:** Empirical weak-skew MoE offload sweeps show static profiles stalling at `~64%` (`61%` random) vs `94–98%` for live decaying VRAM cache, and `draft_len = 1` achieving `+17%` where wide `6–8`-token drafts drop to `~0%`; *MoE-Spec* (2026) and *LuckySpec* (2026) demonstrate that bounding per-layer active experts during verification recovers scaling when wide draft trees saturate memory bandwidth.
+- **Evidence (exact `E = 128, k = 8` analytical union sweep + empirical offload runs):**
+  - **Exact unique-expert union curve $\mathbb{E}[U(M)]$ (`E = 128, k = 8`):**
+    - *Weak aux-loss-free skew (`Zipf 0.25`, cold half = `41.0%` of picks):* `M = 1`: `8.0 (1.00×)` -> `M = 2`: `15.5 (1.93×)` -> `M = 4`: `28.9 (3.61×)` -> `M = 6`: `40.6 (5.08×)` -> **`M = 8`: `50.9 (6.36×)`** unique active experts per verify step!
+    - *Strong Zipf skew (`1.1`, cold half = `9.9%`):* `M = 1`: `7.2` -> `M = 2`: `11.8 (1.47×)` -> `M = 4`: `19.2 (2.40×)` -> `M = 8`: `30.5 (3.81×)` (almost `2×` lower cold-union inflation than weak skew).
+  - **Empirical MoE offload sweeps:** Static profiles stall at `~64%` (`61%` random) vs `94–98%` for live decaying VRAM cache, and `draft_len = 1` achieves `+17%` where wide `6–8`-token drafts drop to `~0%`; *MoE-Spec* (2026) and *LuckySpec* (2026) show bounding per-layer active experts during verification recovers scaling when wide draft trees saturate memory bandwidth.
 - **Falsifier:** Measure unique cold experts per verify step $U_{\text{cold}}(M)$, `route-sim` hit gap (`heat - static`), and end-to-end `tok/s` across `M ∈ {1, 2, 4, 8}`. If $U_{\text{cold}}(M) \cdot T_{\text{miss}}$ grows faster than $\mathbb{E}[\text{accept}(M)]$, clamp $M$ or prune cold-missing draft branches; if lossy expert budgeting raises `2K` KL above tolerance, reject it.
 
 ## Pitfalls

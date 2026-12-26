@@ -20,17 +20,16 @@
 2. **Do NOT add conditional block `V`-skip branches blindly:** First profile the empirical 16-key block softmax-mass histogram (`sum(p_blk) < 1e-5` and `< 1e-4`) on real `32K–64K` natural-text prompts across all layers. Only implement conditional `V`-skip if measured skippability exceeds **`> 40%`** on target workloads AND end-to-end latency improves despite warp divergence; otherwise use explicit pre-filtered sparse indexing (e.g., coarse 1-bit/radix top-k page selection) that skips both `K` and `V` cleanly without per-block branches.
 
 ## Verification & Falsifier
-- **Evidence:**
-  - **Direct register-KV TC decode (`sm_86` 24 GB GPU):**
-    - GQA (`R <= 8`, `D=128`, `65K` context): FP16 KV decode rose `63 -> 77 tok/s` (`+22.2%`, `846 GB/s`); FP8 KV rose `53 -> 84 tok/s` (`+58.5%`, `776 GB/s`), making FP8 KV faster than FP16 at depth.
-    - MLA (`TILE=32` WMMA split-K + fused residual/RMSNorm/Q8, 2 GPUs): `8K` decode `96.7 -> 120.3 tok/s` (`+24.4%`); `260K` filled context `38.6 -> 63.5 tok/s` (**`+64.4%`**).
-  - **Block `V`-skip failure (`64K` context):**
-    - Empirical real `64K` natural-text run: **`0.0%`** of 16-key steps were skippable.
-    - **Exact FP64 softmax verification (`L = 65,536`, `4,096` blocks of `16` keys + attention sink):**
-      - Diffuse real-text regime (`σ = 1.0`, sink `+2.0`): `sum < 1e-4` = **`0.2%`**, `sum < 1e-5` = **`0.0%`**, `max < 1e-5` = **`0.0%`**.
-      - Moderate spread (`σ = 1.5`, sink `+2.5`): `sum < 1e-4` = `9.4%`, `sum < 1e-5` = **`0.0%`**, `max < 1e-5` = **`0.3%`**.
-      - Only strongly peaked synthetic/specialized heads (`σ = 3.0..5.0`, sink `+4..5`) reach `48.9%–96.2%` at `sum < 1e-5`.
-- **Falsifier:** Measure `DRAM_BW_achieved / DRAM_BW_peak` on `32K+` decode (target `>= 80%`) and log the fraction of 16-key blocks with `sum(p_blk) < 1e-5` on real `64K` text. If skippability is `< 30%`, delete conditional `V`-skip branches and use contiguous streaming or upfront page-level sparse prefiltering.
+- **Evidence (live RTX 4060 Ti `sm_89 @ 2535 MHz` NCU + SASS + `sm_86` E2E + exact FP64):**
+  - **Live `sm_89` NCU + SASS (`GQA R = 8, D = 128, L = 32,768`, `4` KV heads = `64 MiB` FP16 K+V > `32 MiB` L2, `16` splits, `0 B` stack):**
+    - `SIMT` scalar FMA (`71` regs, `2× BAR`): `1,670.9 us`, `DRAM = 19.49%`, `183.0M` insts (SIMT compute-bound).
+    - **Direct register-KV `HMMA.16816`** (`0` SMEM staging, `0` inner `BAR.SYNC`, `56` regs, `8× HMMA`): **`320.5 us` (`5.21×` faster)**, **`DRAM = 95.34%`**, **`2.47M` insts (`74×` fewer)**.
+    - `SMEM-staged HMMA` (`16 KiB` SMEM, `96` regs, `2× BAR`): `308.0 us`, `DRAM = 95.50%`, `bar = 6.24%`, `3.06M` insts (`+24%` insts, `+40` regs, `+16 KiB` SMEM for same DRAM saturation).
+  - **Live `sm_89` `V`-skip break-even sweep on the same direct reg-KV `HMMA` kernel (`67.2 MB` baseline read):**
+    - `No skip branch`: **`320.5 us`** (`67.2 MB`) -> **`0%` skip (natural text):** **`329.1 us` (`-2.7%` slowdown, `+6%` insts)** -> `25%` skip: `303.6 us` (`+5.6%`, `59.5 MB` = `-11.4%` DRAM) -> **`50%` skip:** **`274.0 us` (`+17.0%`, `51.8 MB` = `-22.9%` DRAM)** -> `75%` skip: `231.8 us` (`+38.3%`, `42.6 MB`) -> `90%` skip: `198.3 us` (`+61.6%`, `37.4 MB` = `-44.4%` DRAM; hard `2×` ceiling because `K` is still read `100%`).
+  - **End-to-end `sm_86` 24 GB silicon:** GQA (`R <= 8, D = 128, 65K`) FP16 KV `63 -> 77 tok/s` (`+22.2%`, `846 GB/s`), FP8 KV `53 -> 84 tok/s` (`+58.5%`, `776 GB/s`); MLA (`TILE=32`, 2 GPUs) `260K` `38.6 -> 63.5 tok/s` (`+64.4%`); real `64K` natural text showed `0.0%` skippable 16-key steps.
+  - **Exact FP64 softmax verification (`L = 65,536`, `4,096` blocks of `16` keys + sink):** diffuse (`σ = 1.0`, sink `+2.0`) `sum < 1e-5` = **`0.0%`**; moderate (`σ = 1.5`, sink `+2.5`) `sum < 1e-5` = **`0.0%`**; only strongly peaked heads (`σ = 3.0..5.0`) reach `48.9%–96.2%`.
+- **Falsifier:** Measure `DRAM_BW_achieved / DRAM_BW_peak` on `32K+` decode (target `>= 80%`) and log the fraction of 16-key blocks with `sum(p_blk) < 1e-5` on real `64K` text. Because `V`-skip only reaches `+17%` at `50%` skip and regresses `-2.7%` at `0%` skip, delete conditional `V`-skip branches whenever measured skippability is `< 40–50%`.
 
 ## Pitfalls
 - Validating `V`-skip on synthetic sharp-peak logits (`σ >= 4`) predicts `> 90%` savings that collapse to `0.0%` on real prose/code global attention heads.

@@ -24,9 +24,11 @@
 ## Verification & Falsifier
 - **Evidence:**
   - **Identity slot order (`n_res == n_expert` on 3–4 GPUs):** Frequency-permuted resident slots collapsed quality to `KL = 5.399`, `top-1 = 11.5%`, and `4.48×` unclosed thinking length vs. FP8 reference; guarding with `if (n_res < n_expert)` restored `KL = 0.1229`, `100.0%` (`149/149`) confident (`p >= 0.9`) top-1 agreement, and `1.06×` cleanly closed thinking.
-  - **Exact IEEE-754 verification of `add2 + rmsnorm` boundary rounding (`2,048 × 4,096 = 8,388,608` elements, `x ~ N(0,1)`, `r ~ N(0, 0.25^2)`, `w ~ 1 + 0.1 N(0,1)`):**
-    - `BF16` fused FP32-sum vs. split `BF16` stage boundary: **`1,869,277 / 8,388,608` (`22.28%`) differing elements**, `p99 = 1 ULP`, `max = 2 ULP`.
-    - `FP16` fused FP32-sum vs. split `FP16` stage boundary: **`1,870,393 / 8,388,608` (`22.30%`) differing elements**, `max = 2 ULP`.
+  - **Live RTX 4060 Ti (`sm_89 @ 2535 MHz`) GPU 32-layer `BF16` chain + NCU cost (`32 × 4,096 = 131,072` elems):**
+    - Single boundary split (`add2 -> BF16 -> rmsnorm` vs fused FP32-sum): **`30,723 / 131,072` (`23.44%`)** GPU BF16 elements differed; after a 32-layer chain with 4 pipeline stage boundaries (`L = 0, 8, 16, 24`), **`24,712 / 131,072` (`18.85%`)** elements remained shifted.
+    - **Measured NCU cost of disabling fusion in `--repeatable` mode:** fused `13.02 us` vs split `7.26 + 10.62 = 17.89 us` (**`+4.86 us` per boundary** -> `~19.4 us` across 4 stage boundaries, or `~155 us` across 32 layers).
+  - **Exact IEEE-754 verification (`2,048 × 4,096 = 8,388,608` elements, `x ~ N(0,1)`, `r ~ N(0, 0.25^2)`, `w ~ 1 + 0.1 N(0,1)`):**
+    - `BF16`: **`22.28%`** differing elements (`p99 = 1 ULP, max = 2 ULP`); `FP16`: **`22.30%`** differing elements (`max = 2 ULP`).
   - **Live multi-GPU parity:** Disabling cross-layer boundary norm fusion under `--repeatable` eliminated 1-GPU vs. 4-GPU greedy hash drift (`710abbff` -> exact match `ee05493bd54bf1c4` across 1 GPU and 4 GPUs).
 - **Falsifier:** Run a model-free unit test asserting `slot == expert_id` when `n_res == n_expert`, and compare 1-GPU vs. $N$-GPU greedy token hashes over `>= 256` tokens under `--repeatable`; any hash mismatch or `KL > 0.05` on resident placement fails the release gate.
 

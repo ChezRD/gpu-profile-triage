@@ -19,10 +19,11 @@
    - The fast, sound pattern is **relaxed poll → single acquire**: spin on `ld.relaxed.gpu` (or `ld.cg`, bypassing L1 straight to coherent L2) until the flag transitions, then issue one `cuda::atomic_thread_fence(memory_order_acquire, thread_scope_device)` (or one final `ld.acquire.gpu`) after exiting the loop.
 4. **Generic Proxy vs. Async Proxy Visibility:**
    - Regular thread loads/stores (`STS`/`LDS`) execute in the *generic proxy*, while TMA / `cp.async.bulk` execute in the *async proxy*. Data written by threads before an async bulk copy (or initialized via generic stores) is not ordered with the async proxy until `fence.proxy.async.shared::cta` executes.
-5. **Complete `mbarrier` Lifecycle (`sm_80+` / `sm_90+` / `sm_120+`):**
-   - **Init:** Single elected thread executes `mbarrier.init`, followed by `fence.mbarrier_init.release.{cta,cluster}` and a block/cluster barrier (`__syncthreads()` / `cluster.sync()`) before any arrival or wait.
+5. **Complete `mbarrier` Lifecycle (`sm_80..sm_89` vs `sm_90+`):**
+   - **Init:** Single elected thread executes `mbarrier.init`, followed by `fence.mbarrier_init.release.{cta,cluster}` (`sm_90+` cluster) and a block/cluster barrier (`__syncthreads()` / `cluster.sync()`) before any arrival or wait.
    - **Dual counter:** Hardware tracks both thread `arrivals` and async transaction bytes (`expect_tx` / `complete_tx`). Never issue a manual thread `arrive` on behalf of a hardware async copy engine (double-counting causes premature phase flip), and never treat `expect_tx` alone as completion.
-   - **Spurious wakeup in `mbarrier.try_wait.parity`:** PTX explicitly allows `try_wait.parity` to return early (`pred == 0`) on internal timeout before the phase completes; it **must** sit inside a predicate retry loop (`while (!try_wait)` / `@!%p bra wait_loop`).
+   - **Architecture wait split (`sm_80..sm_89` vs `sm_90+`):** `mbarrier.try_wait.parity` **requires `.target sm_90+`** (`ptxas` hard error on `sm_89`); on `sm_80..sm_89` use token-based `mbarrier.test_wait.shared::cta.b64 p, [addr], state_tok` returned by `mbarrier.arrive`. In **both** cases (`test_wait` on `sm_80..sm_89` and `try_wait.parity` on `sm_90+`), PTX permits non-blocking / timeout early returns (`pred == 0`), so the wait **must** sit inside a retry loop (`while (!done)` / `@!%p bra wait_loop`).
+   - **Synchronous CTA barrier cost:** On `sm_89`, `mbarrier` `arrive + test_wait` costs **`2.88×`** more than hardware `bar.sync` (`59.9` vs `20.8 ns/bar`) — reserve `mbarrier` for async `cp.async`/TMA/warpgroup producer-consumer pipelines, not plain synchronous CTA barriers.
    - **2-phase parity wrap & invalidation:** Falling two phases behind flips `phase ^= 1` back to an already-completed parity (silent early release). Before re-initializing or repurposing `mbarrier` SMEM, execute `mbarrier.inval` (checked by CUDA 12/13 `synccheck`).
 6. **Cluster Synchronization (`sm_90+`, DSMEM):**
    - Split `barrier.cluster.arrive` + independent local compute + `barrier.cluster.wait` hides GPC-wide synchronization latency; always pair remote DSMEM writes with cluster-scoped release/acquire barriers before buffer reuse.
@@ -33,8 +34,13 @@
 3. **Always guard `mbarrier` with init fence, retry loop, and `inval`:** Pair `mbarrier.init` with `fence.mbarrier_init.release.*`, wrap every `mbarrier.try_wait.parity` in a retry loop, insert `fence.proxy.async.shared::cta` between generic SMEM writes and TMA/bulk reads, and call `mbarrier.inval` before re-init.
 
 ## Verification & Falsifier
-- **Static & SASS proof:** Run `gpu_diag.py hygiene <src> --strict` (`SYNC-01`, `SYNC-05`, `SYNC-06`) to catch unlooped `mbarrier.try_wait`, missing `"memory"` clobbers, and `volatile` spin waits, and `gpu_diag.py ptxas-matrix` to confirm zero `L1_WIPE_IN_SPIN_LOOP` (`CCTL.IVALL`/`MEMBAR.ALL.GPU` inside short backward `BRA` loops).
-- **Runtime proof:** Run `gpu_diag.py sanitize -- <binary>` (`racecheck --racecheck-report hazard` catches missing `fence.proxy.async.shared` and `cp.async` hazards; `synccheck` catches `mbarrier` double-init without `inval`).
+- **Live RTX 4060 Ti (`sm_89 @ 2535 MHz`) `cuobjdump -sass` + `ptxas` + NCU Evidence:**
+  - **Spin-loop `CCTL.IVALL` SASS proof (`cuda::atomic_ref<int, thread_scope_device>`):**
+    - `while (f.load(memory_order_acquire) == 0) {}` lowers on `sm_89` to `0270 ISETP -> 0280 CCTL.IVALL -> 0290 @!P0 BRA 0x250`, wiping the entire SM L1 cache on **every** poll iteration (thrashing sibling warps/CTAs on the same SM).
+    - `while (f.load(memory_order_relaxed) == 0) {}; atomic_thread_fence(memory_order_acquire);` cleanly hoists `MEMBAR.ALL.GPU` + `CCTL.IVALL` strictly **after** the loop (`0290 @!P0 BRA 0x260 -> 02b0 MEMBAR.ALL.GPU -> 02d0 CCTL.IVALL`).
+  - **ISA gate (`ptxas` 13.5):** compiling `mbarrier.try_wait.parity` for `sm_89` fails with `Feature 'mbarrier.try_wait.parity' requires .target sm_90 or higher`; `mbarrier.test_wait` with the `mbarrier.arrive` token compiles cleanly on `sm_80..sm_89`.
+  - **Synchronous CTA barrier NCU cost (`34` CTAs × `128t`, `512` barriers):** `bar.sync` (`__syncthreads()`) = **`10.66 us` (`20.8 ns/bar`, `185K` insts)** vs `mbarrier` `arrive + test_wait` = **`30.66 us` (`59.9 ns/bar`, `874K` insts — `2.88×` slower)**.
+- **Static & Runtime Gates:** Run `gpu_diag.py hygiene <src> --strict` (`SYNC-01`, `SYNC-05`, `SYNC-06`), `gpu_diag.py ptxas-matrix` (`0` `L1_WIPE_IN_SPIN_LOOP`), and `gpu_diag.py sanitize -- <binary>` (`racecheck --racecheck-report hazard` + `synccheck`).
 - **Falsifier:** Any `L1_WIPE_IN_SPIN_LOOP` hit in SASS, any `racecheck` proxy-fence hazard, or any non-deterministic value drift across repeated runs under high SM contention invalidates the memory-ordering protocol.
 
 ## Pitfalls

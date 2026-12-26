@@ -24,14 +24,13 @@
 3. **Keep the threshold decision warp-uniform (`__any_sync` / warp-max)** so conditional rescaling never introduces intra-warp branch divergence.
 
 ## Verification & Falsifier
-- **Evidence (exact IEEE-754 verification + published B200 silicon results, `arXiv:2603.05451`):**
-  - **Exact FP32 vs. FP64 online-softmax sweep (`L = 16,384`, `Bc = 64`, `256` tiles, realistic logits + distant spikes):**
-    - `τ = 0.0` (always rescale on new max): `107 / 255` rescales (`58.0%` skipped), `rel_L2 = 4.196e-07`, `max_err = 1.030e-06`.
-    - `τ = 1.0`: `61 / 255` rescales (`76.1%` skipped), `rel_L2 = 4.176e-07`, `max_err = 1.030e-06`.
-    - **`τ = 4.0`:** **`11 / 255` rescales (`95.7%` skipped — `9.7×` fewer rescales)**, **`rel_L2 = 3.596e-07`**, `max_err = 8.254e-07` (slightly *more* accurate due to fewer cumulative rounding multiplications!).
-    - **`τ = 8.0`:** **`1 / 255` rescales (`99.6%` skipped)**, `rel_L2 = 3.887e-07`, `max_err = 8.254e-07`.
+- **Evidence (live RTX 4060 Ti `sm_89 @ 2535 MHz` NCU + exact FP32/FP64 + published B200 silicon, `arXiv:2603.05451`):**
+  - **Live `sm_89` NCU — BOTH sides of the SFU/rescale boundary (`256` tiles, `136 CTAs × 128t`, `0 B` stack):**
+    - *Wide `O` tile (`32` accs/thread, SFU+rescale-heavy):* `tau = 0` (`100% MUFU.EX2`): `78.18 us` (`17.83M` insts) -> **`tau = 4.0` (`100% MUFU.EX2`): `68.51 us` (`+14.1%`, `-16.2%` insts)** -> **`tau = 4.0 + 50/50 Cody-Waite FMA`: `65.09 us` (`+20.1%` vs baseline, `+5.3%` over `tau = 4.0` alone)** even though total insts rise back to `17.86M`.
+    - *Narrow `O` tile (`8` accs/thread, `5× SHFL` + score ALU unsaturated on `xu_pipe`, `relL2(tau4) = 1.79e-7`, `relL2(fma50) = 1.58e-6`):* `tau = 4.0` cuts rescales **`38.7×`** (`116 -> 3`), **but** adding `50/50 Cody-Waite FMA` **regresses `-15.9%`** (`66.82 -> 76.90 us`, `+17.4%` insts) because `MUFU` was not saturated (`math_pipe_throttle = 5.0%`).
+  - **Exact FP32 vs. FP64 online-softmax sweep (`L = 16,384`, `Bc = 64`, `256` tiles):** `τ = 0.0` `107/255` rescales (`rel_L2 = 4.20e-07`) -> **`τ = 4.0` `11/255` (`9.7×` fewer, `rel_L2 = 3.60e-07`)** -> `τ = 8.0` `1/255` (`rel_L2 = 3.89e-07`).
   - **Blackwell B200 BF16 silicon:** Up to **`1,613 TFLOPs/s` (`71%` MFU)** forward pass, **`1.3×` over cuDNN 9.13** and **`2.7×` over baseline Triton**, with `~10×` fewer output rescaling steps.
-- **Falsifier:** Log rescale trigger rate (`rescales / tiles`), `xu_pipe` active %, and max `P` magnitude before FP16/BF16 cast. Reject `τ` if `exp(τ)` risks saturating the `P`-operand precision (FP16 max `65,504`, FP8 E4M3 max `448` -> cap `τ <= 4.0` for FP8 `P`) or if NCU shows the kernel is purely DRAM-bound.
+- **Falsifier:** Log rescale trigger rate (`rescales / tiles`), `xu_pipe` active %, and max `P` magnitude before FP16/BF16 cast. Gate `Cody-Waite FMA` offload strictly on proven `xu_pipe` saturation (otherwise `+7..8` extra FMA/ALU insts per `exp2` regress latency `-15%` as shown on `sm_89`), and reject `τ` if `exp(τ)` risks saturating the `P`-operand precision (`FP16` max `65,504`, `FP8 E4M3` max `448` -> cap `τ <= 4.0` for FP8 `P`).
 
 ## Pitfalls
 - Setting `τ = 8.0` (`e^8 ≈ 2,981`) when `P` is quantized to FP8 `E4M3` (max `448`) or `uint8` (`255`) causes immediate overflow/clipping — bound `τ` strictly to the `P`-operand range, not just FP32 `O`!

@@ -24,14 +24,16 @@
 3. **Respect architecture boundaries:** On Blackwell (`sm_100a`/`sm_120a`), route `NVFP4` directly to native hardware `OMMA.SF`/`UTCOMMA` (`K=64`, `.ue4m3`). Inside strict Pure-INT-only pipelines (`0 HMMA` policy), use `IMMA.16816` (`K=16`) or quality-gated `Macro-128` `IMMA.16832` instead of `HMMA`.
 
 ## Verification & Falsifier
-- **Evidence (exact IEEE-754 calculation + `sm_86` silicon runs):**
-  - **Exact IEEE-754 verification (`4096 × 4096`, `E2M1 × UE4M3` block-16, `N(0,1)` activations + `1%` `12σ` outliers vs. FP64 reference):**
-    - Weight FP16 exactness: `max_err = 0.000e+00` (exact in FP16 registers).
-    - `1-limb FP16` (`HMMA` col `0`): `max_err = 8.438e-02`, `rel_L2 = 2.016e-04`, `softmax_KL = 1.978e-07`.
-    - **`2-limb FP16` (`HMMA` col `0 + 1`):** `max_err = 3.008e-04` (**`280×`** lower), `rel_L2 = 3.984e-07` (**`506×`** lower), `softmax_KL = 4.594e-12` (**`43,000×`** lower — beating single-pass FP32 scalar `rel_L2 = 1.091e-06`, `softmax_KL = 1.651e-11`).
-  - **Silicon (`sm_86` 24 GB GPU):** 1 warp/16 rows regressed (`100` vs. `118 tok/s` scalar); 8-warp split-K hit `745 GB/s` and improved decode `121.2 -> 127.2 tok/s`. Two-limb FP16 reduced forced-position top-1 flips from `9/399` (1-limb) to `5/399` (`median KL = 5.7e-5`, smaller than TC attention's `1.7e-4`) and scored `74/96` on GSM8K vs. `73/96` scalar.
+- **Evidence (live RTX 4060 Ti `sm_89 @ 2535 MHz` NCU + SASS + exact FP64 + `sm_86` silicon):**
+  - **Live `sm_89` NCU + SASS (`16,384 × 4,096` = `37.7 MiB > 32 MiB L2`, pure-register ALU `E2M1`/`UE4M3` unpack -> `mma.sync.aligned.m16n8k16`, `0 B` stack, `1%` `12σ` outliers vs FP64 ref):**
+    - `1-warp / 16 rows` (`1-limb`): `214.8 us` (`DRAM = 85.23%`) -> `4-warp` (`200.6 us`, `90.79%`) -> **`8-warp split-K` (`198.5 us`, `DRAM = 91.80%`, `+8.2%` vs 1-warp)**.
+    - **`1-limb` vs `2-limb` FP16 at `91%` DRAM:** `1-limb` (`col 0`: `198.5 us`, `38.15 MB` read, `1× HMMA`, `38` regs, `rel_L2 = 2.375e-04`, `max_err = 3.399e-01`) vs **`2-limb` (`col 0 + 1`: `200.5 us` = `+1.0%`, `38.19 MB` read, identical `1× HMMA` in SASS, `36` regs, `rel_L2 = 4.354e-07` = `545.6×` lower error, `max_err = 7.429e-04`!)**.
+    - **Constant-cache LUT trap verified on `sm_89`:** placing the 16-entry `E2M1` table in `__constant__` (`LDC` serialization) regressed the exact same kernel **`3.56×`** (`198.5 -> 706.6 us`, `DRAM 91.8% -> 27.5%`).
+  - **Exact IEEE-754 KL check (`4096 × 4096`):** weight FP16 unpack `max_err = 0.000e+00`; `1-limb` `softmax_KL = 1.978e-07` vs `2-limb` `softmax_KL = 4.594e-12` (**`43,000×`** lower — beating single-pass FP32 scalar `1.651e-11`).
+  - **End-to-end `sm_86` 24 GB silicon:** 1 warp/16 rows regressed (`100` vs. `118 tok/s` scalar); 8-warp split-K hit `745 GB/s` (`121.2 -> 127.2 tok/s`); 2-limb cut forced-position top-1 flips `9/399 -> 5/399` (`median KL = 5.7e-5`).
 - **Falsifier:** Measure effective DRAM GB/s (`bytes_read / kernel_us`) and forced-position KL vs. FP64/scalar on real outlier-heavy hidden states. Reject 1-limb FP16 if `rel_L2 > 1e-4` or top-1 flips exceed tolerance; reject `HMMA` decode if DRAM efficiency trails scalar decode or violates a Pure-INT kernel policy.
 
 ## Pitfalls
+- **Putting the 16-entry `E2M1` decode LUT in `__constant__` memory:** divergent per-lane nibble indices serialize Constant Cache (`LDC`) and cut throughput **`3.56×`** on `sm_89` (`706.6` vs `198.5 us`); always decode `E2M1` via pure register bit-ops or warp-register `__shfl_sync` / `PRMT`.
 - Requantizing an official `NVFP4` checkpoint into another 4-bit GGUF format incurs double quantization loss with zero decode bandwidth gain (same `0.5625 B/w` footprint).
 - Measuring two-limb activation KL while simultaneously changing KV cache precision (e.g., FP16 -> FP8 KV adds `KL ~ 2.5e-3`, masking the `~5e-5` activation effect) invalidates the A/B comparison — always hold KV format fixed.

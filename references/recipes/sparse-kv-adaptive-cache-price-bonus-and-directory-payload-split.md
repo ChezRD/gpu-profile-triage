@@ -41,7 +41,11 @@
 | 56 | `bonus = 0` | `85.75%` | `4,086.4` | `109.74` | `159.62` | `100.00%` |
 | **56** | **`adaptive_price`** | **`96.42%`** | **`1,027.9`** | **`27.60`** | `40.15` | **`99.58%`** |
 
-- **Falsifier:** Measure real-context long-document attention mass recall and needle-in-a-haystack retrieval accuracy while logging `price[l]` trajectory. If `price[l]` climbs monotonically without stabilizing or attention mass recall drops below `99.0%`, the VRAM LRU pool is undersized for the active working set (increase VRAM slots or shrink `bs`, do not force higher price).
+- **Abrupt Topic-Shift + 32-Needle Stress Test (`2,048` pages, `cache = 640`, `topk = 512`, `budget = 16`, shift at step 30 with `+4.0` to `+5.5` needle spike vs `+3.2` new topic):**
+  - At `+4.0` needle boost: `Raw Top-K` `pre=98.2%`, `shift5=73.9%`, `post=93.3%`, `needle_step0=96.9%`; **`adaptive_price (0.05–0.15)`** lifts transition hit to **`79.9%–80.1%`** and post-shift hit to **`99.6%`** while achieving **`100.0%` `needle_step0` recall** (`price` peaks at `0.88–0.92` during the shift, then decays back to `0.15–0.17`).
+- **Live RTX 4060 Ti (`sm_89 @ 2535 MHz`) NCU Proof — SMEM `2*topk` Linear-Probing Deduplication (`bs = 28, topk = 512`, `0` parity errors):**
+  - `k_smem_dedup`: **`6.75 us`** (`57.3K` insts, `45.3%` L1 hit, `0 B` stack) — negligible compared to millisecond-scale attention/DMA.
+- **Falsifier:** Measure real-context long-document attention mass recall and needle-in-a-haystack retrieval accuracy while logging `price[l]` trajectory. Cap `price[l] <= price_max` so sudden weak-logit (`< +2.0`) cold needles are never suppressed; if `price[l]` pegs at `price_max` without stabilizing or attention mass recall drops below `99.0%`, the VRAM LRU pool is undersized for the active working set (increase VRAM slots or shrink `bs`, do not raise `price_max`).
 
 ## Pitfalls
 - Including tail-page writebacks in `d->count` passed to `update_price` falsely inflates `price[l]` and suppresses legitimate cold-page fetches.

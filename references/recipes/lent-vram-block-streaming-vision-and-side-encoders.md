@@ -23,11 +23,14 @@
 3. **Fallback cleanly across compute capabilities:** Use native BF16 GEMMs on `sm_80+` and automatic FP16 fallback on `sm_70`/`sm_75`, verifying image-embedding cosine (`>= 0.999`) and OCR/spatial recall against the BF16 reference.
 
 ## Verification & Falsifier
-- **Evidence:**
-  - `829.1 MiB` (`333` tensors) BF16 ViT + linear projector (`384×384`, `144` merged tokens):
-    - CPU offload (48 cores): `~4,500 ms` per new image (frees VRAM for `262K -> 344K` context).
-    - **Lent-VRAM 1-block (`~32 MiB`) streaming on 1× 24 GB GPU (`PCIe 3.0`):** **`0.00 GiB` permanent vision VRAM**, **`224.4–224.8 ms/img`** (`~20×` faster than CPU; analytical PCIe transfer floor `829 MiB / 13 GB/s ≈ 64 ms` + `~160 ms` GPU compute), `cosine = 0.999093`, `RMS = 0.002902` vs. BF16 reference, `100%` verbatim receipt OCR and 4-quadrant 3D M-RoPE spatial recall at full `262,144` context (`22.37 / 23.56 GiB` VRAM, all `6,200` MoE expert slots preserved).
-- **Falsifier:** Measure (a) permanent VRAM delta when idle (`must be 0 B`), (b) per-image encode latency vs. PCIe transfer ceiling `W_vit / BW_pcie`, (c) expert-slot restore overhead before token 1, and (d) embedding cosine vs. resident reference. Keep the encoder resident only when idle VRAM has ample headroom (`> 2× W_vit` free at max context) or when images arrive at high frame rates (`> 5 img/s`).
+- **Evidence (quiet-box RTX 4060 Ti `sm_89 @ 2535 MHz` PCIe Gen4 ×8 + 24 GB PCIe 3.0 E2E ViT):**
+  - **Live quiet-GPU `sm_89` 24-block BF16 ViT streaming (`729.0 MiB` total, `30.4 MiB/block`, `SEQ = 144, D = 1152, FF = 4608`, `cuBLAS` BF16 TC + pinned host weights):**
+    - Pure resident GPU compute floor: **`4.73 ms`**.
+    - `1-buffer` serial H2D + compute (`30.4 MiB` borrowed): **`63.31 ms`** (`12.1 GB/s` effective).
+    - **`2-buffer` async lent-VRAM streaming (`60.8 MiB` borrowed tail pool, `0 B` permanent VRAM):** **`57.27 ms` (`1.11×` vs serial — hiding `100%` of GPU BF16 compute behind the `~57 ms` PCIe Gen4 ×8 `13.3 GB/s` link floor!)**.
+  - **End-to-end `829.1 MiB` (`333` tensors) BF16 ViT + projector (`384×384`, `144` merged tokens, 24 GB `PCIe 3.0` GPU):**
+    - CPU offload (48 cores): `~4,500 ms/img` vs **Lent-VRAM 1-block (`~32 MiB`) streaming:** **`0.00 GiB` permanent vision VRAM**, **`224.4–224.8 ms/img`** (`~20×` faster than CPU), `cosine = 0.999093`, `100%` verbatim OCR & spatial recall at `262,144` context (`6,200` MoE slots preserved).
+- **Falsifier:** Measure (a) permanent VRAM delta when idle (`must be 0 B`), (b) per-image encode latency vs. PCIe transfer ceiling `W_vit / BW_pcie` (use 2-buffer async overlap so `T_img ≈ max(W_vit / BW_pcie, T_compute)`), (c) expert-slot restore overhead before token 1, and (d) embedding cosine vs. resident reference. Keep the encoder resident only when idle VRAM has ample headroom (`> 2× W_vit` free at max context) or when images arrive at high frame rates (`> 5 img/s`).
 
 ## Pitfalls
 - Forgetting to mark borrowed tail expert slots as evicted (or restoring them lazily on the critical decode path instead of immediately after image encoding) silently corrupts resident MoE lookups or stalls the first decode token.
