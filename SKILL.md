@@ -62,6 +62,7 @@ python3 "$DIAG" triage --nsys /tmp/diag_nsys.json --ncu /tmp/diag_ncu.json --aud
 
 ### Step 2 — 100% Coverage Before First Edit
 ```bash
+# Optionally re-scaffold dispositions from an existing manifest: `python3 "$DIAG" scaffold-response /tmp/triage/diag_manifest.json --out /tmp/triage/diag_response.json`
 python3 "$DIAG" check-coverage /tmp/triage/diag_manifest.json /tmp/triage/diag_response.json --headroom /tmp/triage/diag_headroom.json --out /tmp/triage/diag_coverage.json
 ```
 `check-coverage` fails closed on:
@@ -81,7 +82,7 @@ Fix top-down by descending `loss_ms` after `check-coverage == 0` (always edit `.
    python3 "$DIAG" faial <target.cu|.cuh> --mode all -b 128 [-I "$SRC"] [--instantiate 'ns::k_foo<128, true>(const int*, int*)'] [--strict-cost]
    ```
    - Exit codes: `0`=clean (or `--allow-cost-warnings` after NCU proof), `1`=hard DRF race/rejected/parse/param-warning or `--strict-cost` violation, `2`=`EXIT 2 [FAIAL_COST_WARNINGS]` on proven exact `BC > 0` (`FAIAL_COST_BC_NONZERO`) or `>=2.0×` global over-fetch (`FAIAL_COST_UA_UNCOALESCED`) — do NOT ignore!
-   - Automatically builds `gpu-triage-faial:2024.08` (with comprehensive CUDA 12.x/13.x intrinsic shims baked in) on first use, reuses a single warm TTL container (`docker exec -i`, zero leftover trash), folds `Policy::k*`/`MmaTileCaps::k*` in `cu-to-json --print-id` JSON AST (zero Z3 hangs, zero `-p` `RC=125` crashes, **never** `--assume-in-bounds`), evaluates pure `uint4`/`uint2` SMEM at hardware quarter/half-warp widths (`--warp-size 8/16`), injects warp shims for `bc`/`ua` (eliminates silent `{"kernels": []}` drops), and isolates `--kernel` in JSON.
+   - Automatically builds patched `gpu-triage-faial:2024.08` (from `umb-svl/faial` + `docker/faial_patches/` + CUDA 12.x/13.x shims) on first use, reuses a single warm TTL container (`docker exec -i`, zero leftover trash), folds `Policy::k*`/`MmaTileCaps::k*` in `cu-to-json --print-id` JSON AST (zero Z3 hangs, zero `-p` `RC=125` crashes, **never** `--assume-in-bounds`), evaluates `8B`/`16B` (`uint2`/`uint4`) SMEM natively in hardware half/quarter-warp wavefronts (`16×2`/`8×4` banks), solves bitwise (`&`/`^`/`|`/`<<`/`>>`) & read-bounded loop ranges without `Unsupported loop range` / `Not_implemented`, passes `--ignore-warp-ops`/`--opaque-calls=skip-without-arrays` natively to `faial-cost`, allows read-only indirect descriptor pointers (`--allow-ro-indirect-ptrs`, still rejecting writes/atomics fail-closed), and isolates `--kernel` in JSON.
    - For double-buffered loops, compute buffer slot from the loop counter (`cur = step & 1; nxt = cur ^ 1;`) instead of loop-carried mutable `cur = nxt` (which causes `[CIDD]` over-approx). Only if `faial --mode ua` hits `Not_implemented("&")` / `Unsupported loop range` after clean `drf`, back it up with `sass-conflicts` + `sanitize` (`0 errors`).
 4. **Unified Cross-Rung `ptxas` + All-4 `compute-sanitizer` + Multi-Context `diff` + Causal Ablation & Proof Packet (strictly AFTER the final edit!):**
    ```bash
@@ -101,4 +102,4 @@ Fix top-down by descending `loss_ms` after `check-coverage == 0` (always edit `.
 ## Full Reference Docs (Read On Demand)
 - **[references/gpu-autonomy-and-levers.md](references/gpu-autonomy-and-levers.md)** — GPU autonomy patterns, Pure-INT/Ozaki-2/3/bit-trick catalog, SASS `IMAD` cycle table, Dense/MoE/Hybrid lever matrix.
 - **[references/diagnosis-matrix.md](references/diagnosis-matrix.md)** — Full `nsys`/`ncu` signal-to-fix lookup, bare-metal rules, measurement traps.
-- **[references/recipes-index.md](references/recipes-index.md)** — 383 `WIN`/`CONDITIONAL`/`ANTI` recipes (query via `gpu_diag.py recipes` / `advise` / `triage --read-recipes`).
+- **[references/recipes-index.md](references/recipes-index.md)** — `WIN`/`CONDITIONAL`/`ANTI` recipes (query via `gpu_diag.py recipes` / `advise` / `triage --read-recipes`).
