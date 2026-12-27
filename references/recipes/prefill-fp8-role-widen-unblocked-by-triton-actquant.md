@@ -6,7 +6,7 @@ bottleneck: compute-bound
 hardware: NVIDIA sm_120 (Blackwell 8 GB)
 regime: prefill, batch=1, T=4096, rowwise FP8 projections under static GPU graph capture
 verdict: CONDITIONAL
-effect: Replacing unfused multi-pass activation quantization with a single-pass fused per-token E4M3 quantization kernel flips all four skinny FP8 projection roles at M=4096 from 0.74-0.88x slower than BF16 to 1.73-1.96x faster, delivering +18.9% to +31.9% 4K prefill throughput at identical 99.2% parity.
+effect: Replacing unfused multi-pass `amax / divide / cast` activation quantization with a single-pass fused per-token E4M3 kernel accelerates the quant op 39.7x (0.717 -> 0.018 ms at M=4096, K=2048, bit-exact; +3.2% Amdahl ceiling 8833 -> 9112 tok/s before widening) and flips all four skinny FP8 projection roles from 0.74-0.88x slower than BF16 to 1.73-1.96x faster, delivering +18.9% to +31.9% 4K prefill throughput at identical 99.2% parity.
 model-scope: hybrid linear-attention (GDN/SSM) + full-attention decoder
 preconditions: Hardware supporting rowwise FP8 Tensor Core GEMMs (sm_120), single-pass fused per-token FP8 activation quantization kernel available, per-role and per-layer precision masking supported, and end-to-end teacher-forced parity verification for every composed precision mask.
 failure-modes: Benchmarking skinny FP8 GEMMs with an unfused multi-pass amax/divide/cast activation quantizer (falsely measures 0.74-0.88x slower than BF16 and prematurely blocks widening); assuming per-role FP8 accuracy flips compose additively (they are non-monotonic); reusing layer outlier masks across different models or checkpoints; comparing absolute tok/s across sessions on thermally noisy 8 GB mobile GPUs.
@@ -15,7 +15,7 @@ failure-modes: Benchmarking skinny FP8 GEMMs with an unfused multi-pass amax/div
 ## Hardware & Mathematical Mechanism
 Dynamic rowwise FP8 prefill GEMMs execute two steps per projection: (1) per-token E4M3 activation quantization (`amax`, scale computation, divide/clamp, cast), followed by (2) rowwise FP8 Tensor Core GEMM.
 
-On skinny projections (`K, N in {2048, 6144}`, `M = 4096`), unfused multi-pass activation quantization (separate `abs/max`, division, and FP8 cast kernels reading/writing `[M, K]` multiple times) consumes more time than the FP8 GEMM saves over BF16—making FP8 appear **slower** than BF16. Replacing it with a **single-pass fused per-token E4M3 quantization kernel** (`~39.7x` faster op-level) inverts the cost balance across all four skinny roles at `M = 4096`:
+On skinny projections (`K, N in {2048, 6144}`, `M = 4096`), unfused multi-pass activation quantization (separate `abs/max`, division, and FP8 cast kernels reading/writing `[M, K]` multiple times, `0.717 ms/op`) consumes more time than the FP8 GEMM saves over BF16—making FP8 appear **slower** than BF16. Replacing it with a **single-pass fused per-token E4M3 quantization kernel** ($s_i = \max(\max_j |X_{i,j}| / 448.0, \epsilon)$, loading each row once into registers/SMEM -> **`0.018 ms` = `39.7x` faster**, bit-exact, zero host syncs; standalone Amdahl ceiling `+3.2%` `8833 -> 9112 tok/s` across 23 layers before widening) inverts the cost balance across all four skinny roles at `M = 4096`:
 
 | Projection Role (`M = 4096`) | FP8 + Unfused Act-Quant (vs BF16) | FP8 + Fused 1-Pass Act-Quant (vs BF16) |
 | --- | --- | --- |
@@ -40,6 +40,6 @@ On skinny projections (`K, N in {2048, 6144}`, `M = 4096`), unfused multi-pass a
 - **Dual-order timing:** Run interleaved `AB` and `BA` prefill measurements in the same session to cancel thermal drift (`7825–8637 tok/s` BF16 spread vs `6783–11831 tok/s` FP8 spread observed across cold/warm runs).
 
 ## Pitfalls
-- **Premature FP8 rejection:** Unfused activation quantization can hide a `1.8–2.0x` FP8 Tensor Core win behind an apparent `0.75x` slowdown.
+- **Premature FP8 rejection & zero-row NaN guard:** Unfused activation quantization can hide a `1.8–2.0x` FP8 Tensor Core win behind an apparent `0.75x` slowdown; always clamp $s_i = \max(\text{amax}/448.0, \epsilon)$ to prevent `0/0 = NaN` on zero rows, and never report cross-session laptop thermal noise (`+14%`) above the Amdahl ceiling (`~3.2%` before role widening).
 - **Checkpoint-specific outlier masks:** Sensitive layers (e.g., `L15` for `mlp_gate_up`, `L0..11` for `mlp_down`) depend on weights and model topology; re-bisect whenever weights or architecture change.
 - **Rowwise vs fused-universal ceiling:** Separate `act_quant + rowwise FP8 GEMM` still trails fully fused all-projection FP8 universal GEMM pipelines (`~0.60–0.68x` of `~16k tok/s` peak prefill).

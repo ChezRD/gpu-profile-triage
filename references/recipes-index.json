@@ -1911,16 +1911,6 @@
       "hook": "Fusing eager prefill elementwise/conv chains into single-pass bit-exact kernels removes ~90 of ~125 ms of glue per 2048-token chunk (e.g., collapsing a 566 MB 14-pass conv to its 19 MB I/O floor), cutting 100K TTFT from 29.35 -> 24.62 s (+19.2% prefill tok/s, 3489 -> 4160 tok/s; -15.4% to -19.8% across contexts), with a second pass deleting cross-chain intermediates saving another 2.18% (25.11 -> 24.56 s)."
     },
     {
-      "id": "prefill-fp8-board-8gb-vram-guard-not-a-pp-footgun",
-      "op": "gemm.projection",
-      "bottleneck": "memory-capacity",
-      "backend": "cuda",
-      "verdict": "CONDITIONAL",
-      "source": "kb",
-      "rel_path": "recipes/prefill-fp8-board-8gb-vram-guard-not-a-pp-footgun.md",
-      "hook": "On an 8 GB sm_120 GPU, apparent 20x-340x prefill collapses (21.8-24 tok/s, ~180 s) are cold-start JIT + graph-capture artifacts (`warmup=0`) affecting BF16 and FP8 equally; steady-state rowwise FP8 matches BF16 (7713 vs 7741 tok/s, 0.996x) when unfused activation-quantization eats the 0.22-0.59x FP8 GEMM gain, while the real hazard is VRAM exhaustion (dual BF16+FP8 weights drive free VRAM 3.51 -> 0.00 GB, peak 7.83/8.55 GB)."
-    },
-    {
       "id": "prefill-fp8-board-8gb-weightprep-cpu-stage-defrag",
       "op": "gemm.projection",
       "bottleneck": "memory-capacity",
@@ -1939,7 +1929,8 @@
       "verdict": "CONDITIONAL",
       "source": "kb",
       "rel_path": "recipes/prefill-fp8-board-crippled-by-absent-tip-kernels-and-deepgemm-footgun.md",
-      "hook": "Unconditional +4 GB block-scaled FP8 weight prep on 8 GB VRAM triggers 20x prefill collapse (416 tok/s, 0.05x BF16); skipping it restores 8,427 tok/s (1.077x BF16), while missing fused per-token quant (+30 ms, ~6%) and skinny BF16 projections (~40%) explain the 1.91x gap vs an all-FP8 Tensor Core stack (16,134 tok/s)."
+      "hook": "On an 8 GB sm_120 GPU, unconditional +4 GB block-scaled FP8 weight prep triggers 20x prefill collapse (416 tok/s, 0.05x BF16; free VRAM 3.51 -> 0.00 GB, peak 7.83/8.55 GB), while warmup=0 JIT+capture artifacts (21.8-24 tok/s, ~180 s) fabricate 20-340x craters; load-time free-VRAM gating (>=12 GB) + skipping redundant prep restores 8,427 tok/s (1.077x BF16), and missing fused per-token quant (+30 ms, ~6%) + skinny BF16 projections (~40%) explain the 1.91x gap vs an all-FP8 stack (16,134 tok/s).",
+      "triggers": []
     },
     {
       "id": "prefill-fp8-onecopy-decode-reuse-drop-bf16",
@@ -1969,7 +1960,8 @@
       "verdict": "CONDITIONAL",
       "source": "kb",
       "rel_path": "recipes/prefill-fp8-role-widen-unblocked-by-triton-actquant.md",
-      "hook": "Replacing unfused multi-pass activation quantization with a single-pass fused per-token E4M3 quantization kernel flips all four skinny FP8 projection roles at M=4096 from 0.74-0.88x slower than BF16 to 1.73-1.96x faster, delivering +18.9% to +31.9% 4K prefill throughput at identical 99.2% parity."
+      "hook": "Replacing unfused multi-pass `amax / divide / cast` activation quantization with a single-pass fused per-token E4M3 kernel accelerates the quant op 39.7x (0.717 -> 0.018 ms at M=4096, K=2048, bit-exact; +3.2% Amdahl ceiling 8833 -> 9112 tok/s before widening) and flips all four skinny FP8 projection roles from 0.74-0.88x slower than BF16 to 1.73-1.96x faster, delivering +18.9% to +31.9% 4K prefill throughput at identical 99.2% parity.",
+      "triggers": []
     },
     {
       "id": "prefill-fp8-sparse-exact-k-column-repair",
@@ -1980,16 +1972,6 @@
       "source": "kb",
       "rel_path": "recipes/prefill-fp8-sparse-exact-k-column-repair.md",
       "hook": "Zeroing 128 of 6144 (2.08%) high-error K-columns in the FP8 weight and adding their exact BF16 rank-128 slice cut MLP-down output MSE by 42.9% and restored teacher-forced parity to 252/256 (98.4%), but net end-to-end throughput gain under clean repeated pairing dropped to +1.24%/+3.75% after accounting for 2.25 ms correction overhead."
-    },
-    {
-      "id": "prefill-fp8-triton-fused-act-quant",
-      "op": "gemm.projection",
-      "bottleneck": "memory-bandwidth",
-      "backend": "cuda",
-      "verdict": "CONDITIONAL",
-      "source": "kb",
-      "rel_path": "recipes/prefill-fp8-triton-fused-act-quant.md",
-      "hook": "Replacing multi-pass unfused `amax / divide / cast` activation quantization with a single-pass fused rowwise E4M3 kernel accelerated the quant op 39.7x (0.717 -> 0.018 ms at M=4096, K=2048, bit-exact), yielding +3.2% clean end-to-end 4K prefill throughput (8833 -> 9112 tok/s), strictly bounded by Amdahl's law (~16 ms / ~500 ms wall time)."
     },
     {
       "id": "prestage-across-the-guard-drain",
