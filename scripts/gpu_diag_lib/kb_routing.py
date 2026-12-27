@@ -27,6 +27,22 @@ SIGNAL_KB_PAIRS: dict[str, dict[str, str]] = {
         "anti": "inline-ptx-early-clobber-and-pdl-const-restrict-acqbulk-elimination",
         "win": "ptx-memory-model-scopes-atomic-ref-mbarrier-and-cluster-sync",
     },
+    "SYNC-10_BAR_SYNC_ALIGNED_HAZARD": {
+        "anti": "inline-ptx-early-clobber-and-pdl-const-restrict-acqbulk-elimination",
+        "win": "cuda-syncthreads-syncwarp-its-and-named-barriers",
+    },
+    "SYNC-11_NONUNIFORM_SUBGROUP_SHFL_MASK": {
+        "anti": "ptxas-warpsync-shfl-trampoline-outlining-and-stl-spill-trap",
+        "win": "multivalue-half-split-warp-butterfly-sum",
+    },
+    "SPILL-01_NOINLINE_OUTPARAM_ACC_ARRAY": {
+        "anti": "register-cached-radix-topk-1024t-rf-spill-and-8bank-hist",
+        "win": "anti-licm-volatile-lds-and-hash-spill-barrier",
+    },
+    "SMEM-01_STATIC_AND_EXTERN_SMEM_MISALIGN": {
+        "anti": "sts128-fp32-tile-padding-trap-and-xor-swizzle",
+        "win": "smem-bank-conflict-cookbook-scan-transpose-64b-and-byte-pack",
+    },
     "SYNC-06_RELAXED_SPIN_POLL": {
         "anti": "cuda-graph-node-priority-and-busy-spin-utilization-illusion",
         "win": "ptx-memory-model-scopes-atomic-ref-mbarrier-and-cluster-sync",

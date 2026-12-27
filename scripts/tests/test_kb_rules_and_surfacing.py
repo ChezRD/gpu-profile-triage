@@ -300,6 +300,171 @@ class KbRulesAndSurfacingTests(GpuDiagTestCase):
         self.assertIn("TRY:byte-perm-16entry-register-lut-and-packed-3bit-sign-fold", res_m.stdout)
         self.assertIn("AVOID:unaligned-q8-byte-load-storm-and-byte-perm-bit3-anti", res_m.stdout)
 
+    def test_07_hygiene_spill01_sync10_sync11_smem01_positive_negative_and_kb_guidance(self) -> None:
+        """SPILL-01, SYNC-10, SYNC-11, and SMEM-01 MUST trigger on bad patterns, stay clean on fixes/opt-outs, and surface KB guidance."""
+        bad_cu = self.td / "bad_4rules.cu"
+        bad_cu.write_text(
+            "#include <stdint.h>\n"
+            "__device__ __noinline__ void helper_bad(const int* w, float acc[4][4]) {\n"
+            "    acc[0][0] += (float)w[threadIdx.x];\n"
+            "}\n"
+            "__global__ void k_bad_all(const int* w, float* out) {\n"
+            "    __shared__ float static_red[4];\n"
+            "    extern __shared__ __align__(16) unsigned char raw[];\n"
+            "    int lane = threadIdx.x & 31;\n"
+            "    uint32_t sg = 0xFu << (lane & ~3u);\n"
+            "    float v = (float)w[threadIdx.x];\n"
+            "    v = fmaxf(v, __shfl_xor_sync(sg, v, 1));\n"
+            '    asm volatile("bar.sync 1, 64;" ::: "memory");\n'
+            "    float acc[4][4] = {};\n"
+            "    helper_bad(w, acc);\n"
+            "    static_red[threadIdx.x & 3] = v;\n"
+            "    raw[threadIdx.x] = (unsigned char)acc[0][0];\n"
+            "    out[threadIdx.x] = static_red[0] + (float)raw[0];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        out_bad = self.td / "hyg_bad4.json"
+        run_diag("hygiene", str(bad_cu), "--no-dup-check", "--no-dead-helpers", "--out", str(out_bad), check=False)
+        hb = json.loads(out_bad.read_text(encoding="utf-8"))
+        rules_b = {v["rule"] for v in hb["violations"]}
+        for expected_rule in (
+            "SPILL-01_NOINLINE_OUTPARAM_ACC_ARRAY",
+            "SYNC-10_BAR_SYNC_ALIGNED_HAZARD",
+            "SYNC-11_NONUNIFORM_SUBGROUP_SHFL_MASK",
+            "SMEM-01_STATIC_AND_EXTERN_SMEM_MISALIGN",
+        ):
+            self.assertIn(expected_rule, rules_b, f"Missing {expected_rule} in {rules_b}")
+        kb_ids = {p[k]["id"] for p in (hb.get("kb_guidance") or []) for k in ("anti", "win") if p.get(k)}
+        self.assertIn("anti-licm-volatile-lds-and-hash-spill-barrier", kb_ids)
+        self.assertIn("cuda-syncthreads-syncwarp-its-and-named-barriers", kb_ids)
+
+        clean_cu = self.td / "clean_4rules.cu"
+        clean_cu.write_text(
+            "#include <stdint.h>\n"
+            "struct Acc4 { float v[4][4]; };\n"
+            "__device__ __noinline__ Acc4 helper_good(const int* w) {\n"
+            "    Acc4 a = {};\n"
+            "    a.v[0][0] = (float)w[threadIdx.x];\n"
+            "    return a;\n"
+            "}\n"
+            "__global__ void k_clean_all(const int* w, float* out) {\n"
+            "    __shared__ float static_red[4];\n"
+            "    extern __shared__ __align__(128) unsigned char raw[];\n"
+            "    int lane = threadIdx.x & 31;\n"
+            "    uint32_t sg = 0xFu << (lane & ~3u);\n"
+            "    float v = (float)w[threadIdx.x];\n"
+            "    if (__activemask() == 0xffffffffu) {\n"
+            "        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));\n"
+            "    } else {\n"
+            "        v = fmaxf(v, __shfl_xor_sync(sg, v, 1));\n"
+            "    }\n"
+            '    asm volatile("barrier.sync 1, 64;" ::: "memory");\n'
+            "    Acc4 acc = helper_good(w);\n"
+            "    static_red[threadIdx.x & 3] = v;\n"
+            "    raw[threadIdx.x] = (unsigned char)acc.v[0][0];\n"
+            "    out[threadIdx.x] = static_red[0] + (float)raw[0];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        out_clean = self.td / "hyg_clean4.json"
+        run_diag("hygiene", str(clean_cu), "--no-dup-check", "--no-dead-helpers", "--out", str(out_clean), check=False)
+        hc = json.loads(out_clean.read_text(encoding="utf-8"))
+        rules_c = {v["rule"] for v in hc["violations"]}
+        for forbidden_rule in (
+            "SPILL-01_NOINLINE_OUTPARAM_ACC_ARRAY",
+            "SYNC-10_BAR_SYNC_ALIGNED_HAZARD",
+            "SYNC-11_NONUNIFORM_SUBGROUP_SHFL_MASK",
+            "SMEM-01_STATIC_AND_EXTERN_SMEM_MISALIGN",
+        ):
+            self.assertNotIn(forbidden_rule, rules_c, f"False positive {forbidden_rule} on clean code: {hc['violations']}")
+
+        optout_cu = self.td / "optout_4rules.cu"
+        optout_cu.write_text(
+            "#include <stdint.h>\n"
+            "// OUTPARAM_ACC_OK(reason=cold_diagnostic_helper_verified_0_spills)\n"
+            "__device__ __noinline__ void helper_opt(const int* w, float acc[4][4]) {\n"
+            "    acc[0][0] += (float)w[threadIdx.x];\n"
+            "}\n"
+            "__global__ void k_opt_all(const int* w, float* out) {\n"
+            "    // SMEM_SHIFT_OK(reason=static_smem_is_exact_32b_multiple)\n"
+            "    __shared__ float static_red[8];\n"
+            "    extern __shared__ __align__(16) unsigned char raw[];\n"
+            "    int lane = threadIdx.x & 31;\n"
+            "    uint32_t sg = 0xFu << (lane & ~3u);\n"
+            "    float v = (float)w[threadIdx.x];\n"
+            "    // SUBGROUP_MASK_OK(reason=tail_only_partial_warp_kernel)\n"
+            "    v = fmaxf(v, __shfl_xor_sync(sg, v, 1));\n"
+            "    // BAR_SYNC_ALIGNED_OK(reason=converged_warps_proved_by_synccheck)\n"
+            '    asm volatile("bar.sync 1, 64;" ::: "memory");\n'
+            "    float acc[4][4] = {};\n"
+            "    helper_opt(w, acc);\n"
+            "    static_red[threadIdx.x & 7] = v;\n"
+            "    raw[threadIdx.x] = (unsigned char)acc[0][0];\n"
+            "    out[threadIdx.x] = static_red[0] + (float)raw[0];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        out_opt = self.td / "hyg_opt4.json"
+        run_diag("hygiene", str(optout_cu), "--no-dup-check", "--no-dead-helpers", "--out", str(out_opt), check=False)
+        ho = json.loads(out_opt.read_text(encoding="utf-8"))
+        rules_o = {v["rule"] for v in ho["violations"]}
+        for forbidden_rule in (
+            "SPILL-01_NOINLINE_OUTPARAM_ACC_ARRAY",
+            "SYNC-10_BAR_SYNC_ALIGNED_HAZARD",
+            "SYNC-11_NONUNIFORM_SUBGROUP_SHFL_MASK",
+            "SMEM-01_STATIC_AND_EXTERN_SMEM_MISALIGN",
+        ):
+            self.assertNotIn(forbidden_rule, rules_o, f"Opt-out failed to suppress {forbidden_rule}: {ho['violations']}")
+
+    def test_08_kb_lint_hybrid_duplicate_detector_and_check_card(self) -> None:
+        """Pure-stdlib 3-signal KB duplicate detector MUST fail closed on literal/numeric duplicates and pass on genuinely novel cards."""
+        # 1. Paraphrased duplicate of an existing card sharing key terms + hex/decimal fingerprints -> FAIL (exit 1)
+        dup_draft = self.td / "draft-duplicate-bytesum.md"
+        dup_draft.write_text(
+            "# `draft-duplicate-bytesum`\n\n"
+            "- **Op:** `gemv.quant`\n"
+            "- **Bottleneck:** `compute-bound`\n"
+            "- **Backend:** `cuda`\n"
+            "- **Verdict:** `WIN`\n"
+            "- **Source:** `kb`\n"
+            "- **Hook:** Algebraic byte-sum codebook `p = x * 0x83DCD12Du` fused into `dp4a.u32.s32(p, splat(v), acc)` with dual-limb `q2 = q / 254` tightens rel-L2 `583.4x` (`5.339e-3 -> 9.150e-6`) and `dp4a.u32.u32(p, 0x01010101u, 0x6400u)` injects into FP16 `1024.0`.\n\n"
+            "## Mechanism & Math\n"
+            "Uses `0x83DCD12D`, `0x6400u`, `0x01010101u`, `147.7`, `-10.39`, `dp4a.u32.s32`, and `q2 = q / 254` dual-limb residual int8.\n\n"
+            "## Actionable Rule\n"
+            "Use `dp4a.u32.u32` for `0x6400u` and `dp4a.u32.s32` for `p * splat(v)`.\n",
+            encoding="utf-8",
+        )
+        out_dup = self.td / "kbl_dup.json"
+        r_dup = run_diag("kb-lint", "--check-card", str(dup_draft), "--out", str(out_dup), check=False)
+        self.assertEqual(r_dup.returncode, 1, f"Expected DUPLICATE_KB_RECIPE failure:\n{r_dup.stdout}")
+        dd = json.loads(out_dup.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(dd["stats"]["hard_duplicates"], 1)
+        self.assertTrue(any("DUPLICATE_KB_RECIPE" in e for e in dd["errors"]))
+
+        # 2. Genuinely novel card with distinct mechanism/constants -> PASS (exit 0) and report top-5 nearest neighbors
+        novel_draft = self.td / "draft-novel-photonic-interconnect-calibration.md"
+        novel_draft.write_text(
+            "# `draft-novel-photonic-interconnect-calibration`\n\n"
+            "- **Op:** `comm.allreduce`\n"
+            "- **Bottleneck:** `io-bandwidth`\n"
+            "- **Backend:** `cuda`\n"
+            "- **Verdict:** `CONDITIONAL`\n"
+            "- **Source:** `kb`\n"
+            "- **Hook:** Silicon-photonic wavelength-division multiplexing thermal ring-resonator recalibration windows require sub-microsecond telemetry quiescing.\n\n"
+            "## Mechanism & Math\n"
+            "Optical micro-ring modulators drift with die temperature; scheduling telemetry pauses during barrier slack avoids optical bit-error spikes.\n\n"
+            "## Actionable Rule\n"
+            "Align photonic thermal trim pulses to collective sync boundaries.\n",
+            encoding="utf-8",
+        )
+        out_nov = self.td / "kbl_nov.json"
+        r_nov = run_diag("kb-lint", "--check-card", str(novel_draft), "--out", str(out_nov), check=False)
+        self.assertEqual(r_nov.returncode, 0, f"Unexpected failure on novel draft:\n{r_nov.stdout}")
+        dn = json.loads(out_nov.read_text(encoding="utf-8"))
+        self.assertEqual(dn["stats"]["hard_duplicates"], 0)
+        self.assertEqual(len(dn["duplicate_audit"]["candidate_matches"]), 5)
+
 
 if __name__ == "__main__":
     unittest.main()

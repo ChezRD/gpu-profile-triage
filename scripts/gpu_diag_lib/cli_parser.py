@@ -377,10 +377,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_si.add_argument("--out", "--json-out", dest="out", type=Path, default=None)
     p_si.add_argument("--full", action="store_true")
 
-    p_kbl = sub.add_parser("kb-lint", help="Fail-closed integrity linter across recipes-index.md, recipe cards, cross-links, leaks, and doc counts.")
+    p_kbl = sub.add_parser("kb-lint", help="Fail-closed integrity & 3-signal duplicate linter across KB index, recipe cards, cross-links, leaks, and portability.")
     p_kbl.add_argument("--skill-dir", type=Path, default=SKILL_DIR)
     p_kbl.add_argument("--no-doc-counts", action="store_true", help="Skip checking documented count sync in SKILL.md / references/*.md.")
     p_kbl.add_argument("--no-portability", action="store_true", help="Skip checking bundled Docker files and portability token rules.")
+    p_kbl.add_argument("--no-dupe-check", action="store_true", help="Skip pure-stdlib 3-signal duplicate recipe detection.")
+    p_kbl.add_argument("--check-card", type=Path, default=None, help="Check a draft/new recipe `.md` against all indexed KB cards for duplicates/overlap.")
+    p_kbl.add_argument("--hard-dupe-cosine", type=float, default=0.50, help="Hard fail-closed TF-IDF cosine threshold (default: 0.50).")
+    p_kbl.add_argument("--warn-dupe-cosine", type=float, default=0.38, help="Advisory near-duplicate TF-IDF cosine threshold (default: 0.38).")
     p_kbl.add_argument("--out", "--json-out", dest="out", type=Path, default=None)
     p_kbl.add_argument("--full", action="store_true")
 

@@ -738,12 +738,21 @@ def _print_kb_lint(data: dict[str, Any], full: bool = False) -> None:
     print(
         f"KB Lint: {status} | indexed={st.get('indexed_recipes', 0)} files={st.get('recipe_files', 0)} "
         f"leaks={st.get('banned_leak_hits', 0)} broken_links={st.get('broken_cross_links', 0)} "
-        f"doc_mismatch={st.get('doc_count_mismatches', 0)} portability={st.get('portability_violations', 0)}"
+        f"doc_mismatch={st.get('doc_count_mismatches', 0)} portability={st.get('portability_violations', 0)} "
+        f"dupes={st.get('hard_duplicates', 0)} (near={st.get('near_duplicates', 0)})"
     )
     for e in (data.get("errors") or [])[: (200 if full else 15)]:
         print(f"  [ERR] {e}")
     for w in (data.get("warnings") or [])[: (50 if full else 5)]:
         print(f"  [WARN] {w}")
+    cmatches = (data.get("duplicate_audit") or {}).get("candidate_matches") or []
+    if cmatches:
+        print("  Top nearest existing KB cards for candidate:")
+        for m in cmatches:
+            print(
+                f"    cos={m['cosine']:.3f} 5gram={m['shingle_containment']:.3f} "
+                f"numhex={m['shared_numhex_count']} same_op={m['same_op']} -> {m['b']}"
+            )
 
 
 def _print_route_sim(data: dict[str, Any], full: bool = False) -> None:

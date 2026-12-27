@@ -447,6 +447,8 @@ def _cmd_kb_lint(args: Any, _ap: Any) -> int:
     data = lint_kb(
         args.skill_dir, load_recipe_index_fn=load_recipe_index,
         check_doc_counts=not args.no_doc_counts, check_portability=not args.no_portability,
+        check_dupes=not args.no_dupe_check, candidate_card=args.check_card,
+        hard_dupe_cosine=args.hard_dupe_cosine, warn_dupe_cosine=args.warn_dupe_cosine,
     )
     return _emit(data, args.out, _print_kb_lint, full=args.full, rc=(0 if data["passed"] else 1))
 

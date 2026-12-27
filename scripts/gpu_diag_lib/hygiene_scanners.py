@@ -40,6 +40,24 @@ _SYNC_PDL_OK_RE = re.compile(r"SYNC_PDL_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
 _SYNC_MASK_OK_RE = re.compile(r"SYNC_MASK_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
 _SYNC_MBAR_OK_RE = re.compile(r"SYNC_MBAR_LOOP_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
 _COOP_LAUNCH_OK_RE = re.compile(r"COOP_LAUNCH_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
+_BAR_SYNC_ALIGNED_OK_RE = re.compile(r"BAR_SYNC_ALIGNED_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
+_SUBGROUP_MASK_OK_RE = re.compile(r"SUBGROUP_MASK_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
+_OUTPARAM_ACC_OK_RE = re.compile(r"OUTPARAM_ACC_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
+_SMEM_SHIFT_OK_RE = re.compile(r"SMEM_SHIFT_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
+_PTX_BAR_SYNC_NAMED_RE = re.compile(r"\bbar(?:\.cta)?\.sync\s+([^,;]+?)\s*,\s*([^;]+?)\s*;")
+_SUBGROUP_MASK_SHIFT_DECL_RE = re.compile(
+    r"\b(?:uint32_t|unsigned(?:\s+int)?|int|auto)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[^;\n]*<<\s*\([^;\n]*\b(?:lane|lane_?id|threadIdx\.x)\b"
+)
+_SHFL_INLINE_LANE_MASK_RE = re.compile(
+    r"\b__shfl(?:_xor|_down|_up)?_sync\s*\(\s*[^,\n]*<<\s*\([^,\n]*\b(?:lane|lane_?id|threadIdx\.x)\b"
+)
+_NOINLINE_OUTPARAM_2D_RE = re.compile(
+    r"\b__noinline__\b[^{;]*\([^)]*(?<!const\s)\b(?:float|int|int32_t|uint32_t|__half|nv_bfloat16)\s+[A-Za-z_][A-Za-z0-9_]*\s*\[\s*[^\]]+\]\s*\[\s*[^\]]+\]",
+    re.S,
+)
+_STATIC_SMEM_DECL_RE = re.compile(r"(?<!extern\s)\b__shared__\s+(?:volatile\s+)?(?!extern\b)[A-Za-z_]")
+_EXTERN_SMEM_DECL_RE = re.compile(r"\bextern\s+__shared__\s+([^;\n]+);")
+_ALIGN_32PLUS_RE = re.compile(r"\b(?:__align__|alignas)\s*\(\s*(32|64|128|256)\s*\)")
 _PDL_WAIT_RE = re.compile(r"\b(?:griddepcontrol\.wait|cudaGridDependencySynchronize)\b")
 _PTX_ST_REL_RE = re.compile(r"\bst\.release\.(?:gpu|sys)\b")
 _PTX_LD_RELX_RE = re.compile(r"\bld\.relaxed\.(?:gpu|sys)\b")
@@ -233,6 +251,20 @@ def _scan_sync_hazards(
                         ),
                     })
 
+            # SYNC-10: inline PTX `bar.sync id, count` (= barrier.sync.aligned -> deadlocks on divergent entry under sm_70+ ITS!)
+            if not is_cpp_api and _PTX_BAR_SYNC_NAMED_RE.search(tpl_str) and not _BAR_SYNC_ALIGNED_OK_RE.search(ctx_lines):
+                counts["sync_hazards"] += 1
+                violations.append({
+                    "rule": "SYNC-10_BAR_SYNC_ALIGNED_HAZARD",
+                    "severity": "MEDIUM",
+                    "file": str(f),
+                    "line": line_no,
+                    "snippet": (
+                        "Named `bar.sync id, count` aliases `barrier.sync.aligned` and deadlocks if warp lanes arrive "
+                        "from divergent branches -> use unaligned `barrier.sync id, count;` (or `__syncwarp()` before `bar.sync` / `// BAR_SYNC_ALIGNED_OK(reason=...)`)"
+                    ),
+                })
+
             # SYNC-05: mbarrier.try_wait / ptx::mbarrier_try_wait[_parity] without retry loop (PTX backward bra OR AST loop)
             if _MBAR_TRY_WAIT_RE.search(tpl_str) and not _SYNC_MBAR_OK_RE.search(ctx_lines):
                 has_ptx_loop = False
@@ -309,6 +341,82 @@ def _scan_sync_hazards(
                             "use `cuda::atomic_ref` (`memory_order_relaxed` poll + post-loop `memory_order_acquire` fence)"
                         ),
                     })
+
+        # SYNC-11: lane-varying subgroup mask (`0xFu << (lane & ~3)`) in `__shfl_*_sync` without converged `__activemask() == 0xffffffffu` fast-path
+        sg_mask_vars: list[tuple[str, int]] = [
+            (m.group(1), masked.count("\n", 0, m.start()) + 1)
+            for m in _SUBGROUP_MASK_SHIFT_DECL_RE.finditer(masked)
+        ]
+        shfl_sg_hits: list[int] = [masked.count("\n", 0, m.start()) + 1 for m in _SHFL_INLINE_LANE_MASK_RE.finditer(masked)]
+        for vname, vline in sg_mask_vars:
+            v_re = re.compile(rf"\b__shfl(?:_xor|_down|_up)?_sync\s*\(\s*{re.escape(vname)}\b")
+            for m in v_re.finditer(masked):
+                ln_no = masked.count("\n", 0, m.start()) + 1
+                if vline <= ln_no <= vline + 30:
+                    shfl_sg_hits.append(ln_no)
+        for ln_no in sorted(set(shfl_sg_hits)):
+            win_s = "\n".join(orig_lines[max(0, ln_no - 8) : min(len(orig_lines), ln_no + 3)])
+            if _SUBGROUP_MASK_OK_RE.search(win_s):
+                continue
+            if re.search(r"__activemask\s*\(\s*\)\s*==\s*0x[fF]{8}[uU]?", win_s):
+                continue
+            counts["sync_hazards"] += 1
+            violations.append({
+                "rule": "SYNC-11_NONUNIFORM_SUBGROUP_SHFL_MASK",
+                "severity": "MEDIUM",
+                "file": str(f),
+                "line": ln_no,
+                "snippet": (
+                    "Lane-varying subgroup mask in `__shfl_*_sync` defeats uniform-mask fast path and forces `WARPSYNC` "
+                    "serialization -> guard full warps with `if (__activemask() == 0xffffffffu)` -> `0xffffffffu` (or `// SUBGROUP_MASK_OK(reason=...)`)"
+                ),
+            })
+
+        # SPILL-01: `__device__ __noinline__` helper taking mutable 2D accumulator array out-param (forces local stack STL/LDL spills)
+        for h in parsed.helpers:
+            if h.get("kind") == "fwd_decl":
+                continue
+            h_hdr = masked[int(h["def_start"]) : int(h["body_start"])]
+            if _NOINLINE_OUTPARAM_2D_RE.search(h_hdr):
+                ln_no = int(h["line"])
+                ctx_h = "\n".join(orig_lines[max(0, ln_no - 3) : min(len(orig_lines), ln_no + 2)])
+                if not _OUTPARAM_ACC_OK_RE.search(ctx_h):
+                    counts["sync_hazards"] += 1
+                    violations.append({
+                        "rule": "SPILL-01_NOINLINE_OUTPARAM_ACC_ARRAY",
+                        "severity": "MEDIUM",
+                        "file": str(f),
+                        "line": ln_no,
+                        "snippet": (
+                            f"`__noinline__` helper `{h['name']}` mutates a 2D array out-param (forces `STL`/`LDL` local stack spills) -> "
+                            "return a value `struct` (or mark `__forceinline__` / `// OUTPARAM_ACC_OK(reason=...)`)"
+                        ),
+                    })
+
+        # SMEM-01: `__global__` mixing static `__shared__` and `extern __shared__` without >=32B align or `__cvta_generic_to_shared` shift
+        for g in parsed.globals:
+            g_start = max(0, int(g["line"]) - 1)
+            g_end = min(len(masked_lines), int(g["end_line"]))
+            g_body = "\n".join(masked_lines[g_start:g_end])
+            m_ext = _EXTERN_SMEM_DECL_RE.search(g_body)
+            if m_ext and _STATIC_SMEM_DECL_RE.search(g_body):
+                ext_decl = m_ext.group(1)
+                if not _ALIGN_32PLUS_RE.search(ext_decl) and "__cvta_generic_to_shared" not in g_body:
+                    g_orig = "\n".join(orig_lines[g_start:g_end])
+                    if not _SMEM_SHIFT_OK_RE.search(g_orig):
+                        ln_no = g_start + g_body[: m_ext.start()].count("\n") + 1
+                        counts["sync_hazards"] += 1
+                        violations.append({
+                            "rule": "SMEM-01_STATIC_AND_EXTERN_SMEM_MISALIGN",
+                            "severity": "MEDIUM",
+                            "file": str(f),
+                            "line": ln_no,
+                            "snippet": (
+                                f"`{g['name']}` mixes static `__shared__` with `extern __shared__` without `>=32B` alignment or "
+                                "`smem_shift` (`__cvta_generic_to_shared`) -> can silently shift dynamic SMEM `+16B` off 32B lines "
+                                "(use `__align__(128)`, fold static scalars into dynamic struct, or apply `smem_shift`)"
+                            ),
+                        })
 
         # SYNC-07: per-TU grid.sync() check (never silenced by unrelated cooperative launch in another file)
         if not tu_has_coop_launch:

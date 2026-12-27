@@ -316,12 +316,165 @@ def search_recipes_bm25(
     return scored[:top] if top > 0 else scored
 
 
+_DUPE_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "into", "when", "only", "not", "are", "was", "were",
+    "have", "has", "all", "per", "via", "use", "using", "than", "can", "must", "never", "always", "also",
+    "each", "both", "one", "two", "more", "less", "zero", "cuda", "gpu", "kernel", "kernels", "sm_89", "sm89",
+    "sm_80", "sm80", "nvcc", "ptx", "sass", "warp", "warps", "cta", "ctas", "us", "ms", "gb", "kb", "kib",
+    "mib", "mb", "bytes", "byte", "bits", "bit", "verdict", "op", "bottleneck", "backend", "source", "hook",
+    "mechanism", "math", "actionable", "rule", "verification", "falsifier", "pitfalls", "silicon", "probe",
+    "rtx", "4060", "2535", "mhz", "avoid", "summary", "related", "recipes", "evidence", "confidence",
+})
+_DUPE_WORD_RE = re.compile(r"[a-z0-9_]+")
+_DUPE_NUMHEX_RE = re.compile(r"\b\d+\.\d{2,}\b|0x[0-9a-fA-F]{4,}")
+
+
+def _dupe_features(rid: str, hook: str, body: str) -> tuple[Counter[str], set[tuple[str, ...]], set[str]]:
+    """Extract weighted token Counter, 5-word shingles, and specific decimal/hex claim fingerprints."""
+    raw_body = _DUPE_WORD_RE.findall(body.lower())
+    id_toks = [w for w in _DUPE_WORD_RE.findall(rid.replace("-", " ").lower()) if len(w) > 2 and w not in _DUPE_STOPWORDS]
+    hk_toks = [w for w in _DUPE_WORD_RE.findall(hook.lower()) if len(w) > 2 and w not in _DUPE_STOPWORDS]
+    bd_toks = [w for w in raw_body if len(w) > 2 and w not in _DUPE_STOPWORDS]
+    tf = Counter(id_toks * 3 + hk_toks * 2 + bd_toks)
+    shingles = {tuple(raw_body[i : i + 5]) for i in range(max(0, len(raw_body) - 4))}
+    numhex = {m.group(0).lower() for m in _DUPE_NUMHEX_RE.finditer(body)}
+    return tf, shingles, numhex
+
+
+def detect_kb_duplicates(
+    indexed: list[dict[str, Any]],
+    *,
+    hard_cosine: float = 0.50,
+    warn_cosine: float = 0.38,
+    hard_shingle: float = 0.25,
+    candidate_path: Path | None = None,
+) -> dict[str, Any]:
+    """Pure-stdlib 3-signal duplicate detector (TF-IDF cosine + 5-word shingle containment + decimal/hex overlap)."""
+    docs: list[dict[str, Any]] = []
+    df: Counter[str] = Counter()
+    for r in indexed:
+        p_str = str(r.get("path") or "")
+        body = Path(p_str).read_text(encoding="utf-8", errors="replace") if p_str and Path(p_str).is_file() else str(r.get("hook") or "")
+        tf, shingles, numhex = _dupe_features(str(r["id"]), str(r.get("hook") or ""), body)
+        for term in tf:
+            df[term] += 1
+        docs.append({
+            "id": str(r["id"]),
+            "op": str(r.get("op") or ""),
+            "tf": tf,
+            "shingles": shingles,
+            "numhex": numhex,
+        })
+
+    cand_doc: dict[str, Any] | None = None
+    if candidate_path is not None:
+        cbody = candidate_path.read_text(encoding="utf-8", errors="replace")
+        chook_m = re.search(r"^- \*\*Hook:\*\*\s*(.+)$", cbody, re.M)
+        cop_m = re.search(r"^- \*\*Op:\*\*\s*`?([^`\n]+)`?", cbody, re.M)
+        ctf, csh, cnh = _dupe_features(candidate_path.stem, chook_m.group(1).strip() if chook_m else "", cbody)
+        for term in ctf:
+            df[term] += 1
+        cand_doc = {
+            "id": candidate_path.stem,
+            "op": cop_m.group(1).strip() if cop_m else "",
+            "tf": ctf,
+            "shingles": csh,
+            "numhex": cnh,
+        }
+
+    n_docs = len(docs) + (1 if cand_doc is not None else 0)
+    if n_docs < 2:
+        return {"hard_duplicates": [], "near_duplicates": [], "candidate_matches": []}
+
+    def _vec_norm(tf: Counter[str]) -> tuple[dict[str, float], float]:
+        vec = {w: (1.0 + math.log(cnt)) * math.log((n_docs + 1.0) / (df[w] + 1.0)) for w, cnt in tf.items()}
+        norm = math.sqrt(sum(x * x for x in vec.values())) or 1.0
+        return vec, norm
+
+    vecs = [_vec_norm(d["tf"]) for d in docs]
+
+    def _pair_metrics(
+        da: dict[str, Any], va: dict[str, float], na: float,
+        db: dict[str, Any], vb: dict[str, float], nb: float,
+    ) -> dict[str, Any]:
+        dot = (
+            sum(val * vb[w] for w, val in va.items() if w in vb)
+            if len(va) <= len(vb)
+            else sum(val * va[w] for w, val in vb.items() if w in va)
+        )
+        cos = dot / (na * nb)
+        min_sh = min(len(da["shingles"]), len(db["shingles"]))
+        shingle_cont = (len(da["shingles"] & db["shingles"]) / min_sh) if min_sh > 0 else 0.0
+        shared_nh = sorted(da["numhex"] & db["numhex"])
+        same_op = bool(da["op"] and da["op"] == db["op"])
+        is_hard = (
+            cos >= hard_cosine
+            or shingle_cont >= hard_shingle
+            or (cos >= 0.38 and len(shared_nh) >= 3)
+        )
+        is_near = (not is_hard) and (cos >= warn_cosine or (same_op and cos >= 0.30))
+        return {
+            "a": da["id"],
+            "b": db["id"],
+            "cosine": round(cos, 3),
+            "shingle_containment": round(shingle_cont, 3),
+            "shared_numhex_count": len(shared_nh),
+            "shared_numhex_sample": shared_nh[:6],
+            "same_op": same_op,
+            "hard": is_hard,
+            "near": is_near,
+        }
+
+    hard_dupes: list[dict[str, Any]] = []
+    near_dupes: list[dict[str, Any]] = []
+    cand_matches: list[dict[str, Any]] = []
+
+    if cand_doc is not None:
+        cvec, cnorm = _vec_norm(cand_doc["tf"])
+        scored_c: list[dict[str, Any]] = []
+        for d, (v, n) in zip(docs, vecs, strict=True):
+            if d["id"] == cand_doc["id"]:
+                continue
+            m = _pair_metrics(cand_doc, cvec, cnorm, d, v, n)
+            scored_c.append(m)
+            if m["hard"]:
+                hard_dupes.append(m)
+            elif m["near"]:
+                near_dupes.append(m)
+        scored_c.sort(key=lambda x: (-x["cosine"], -x["shingle_containment"], -x["shared_numhex_count"]))
+        cand_matches = scored_c[:5]
+    else:
+        for i in range(len(docs)):
+            da = docs[i]
+            va, na = vecs[i]
+            for j in range(i + 1, len(docs)):
+                db = docs[j]
+                vb, nb = vecs[j]
+                m = _pair_metrics(da, va, na, db, vb, nb)
+                if m["hard"]:
+                    hard_dupes.append(m)
+                elif m["near"]:
+                    near_dupes.append(m)
+
+    hard_dupes.sort(key=lambda x: (-x["cosine"], -x["shingle_containment"], -x["shared_numhex_count"]))
+    near_dupes.sort(key=lambda x: (-x["cosine"], -x["shingle_containment"], -x["shared_numhex_count"]))
+    return {
+        "hard_duplicates": hard_dupes,
+        "near_duplicates": near_dupes,
+        "candidate_matches": cand_matches,
+    }
+
+
 def lint_kb(
     skill_dir: Path,
     *,
     load_recipe_index_fn: Any,
     check_doc_counts: bool = True,
     check_portability: bool = True,
+    check_dupes: bool = True,
+    candidate_card: Path | None = None,
+    hard_dupe_cosine: float = 0.50,
+    warn_dupe_cosine: float = 0.38,
 ) -> dict[str, Any]:
     """Fail-closed KB integrity gate across recipes-index.md, all recipe cards, cross-links, leaks, and doc counts."""
     ref_dir = skill_dir / "references"
@@ -534,6 +687,29 @@ def lint_kb(
                 errors.append(f"PORTABILITY_VIOLATION: `{rel_s}:{line_no}` matched forbidden token `{m.group(0)}`.")
                 break
 
+    dupe_report: dict[str, Any] = {"hard_duplicates": [], "near_duplicates": [], "candidate_matches": []}
+    if check_dupes or candidate_card is not None:
+        if candidate_card is not None and not candidate_card.is_file():
+            errors.append(f"MISSING_CANDIDATE_CARD: `{candidate_card}` does not exist.")
+        else:
+            dupe_report = detect_kb_duplicates(
+                indexed,
+                hard_cosine=hard_dupe_cosine,
+                warn_cosine=warn_dupe_cosine,
+                candidate_path=candidate_card,
+            )
+            for hd in dupe_report["hard_duplicates"]:
+                errors.append(
+                    f"DUPLICATE_KB_RECIPE: `{hd['a']}` <-> `{hd['b']}` "
+                    f"(cos={hd['cosine']}, 5gram={hd['shingle_containment']}, shared_numhex={hd['shared_numhex_count']}) "
+                    "-> merge into one canonical recipe card instead of duplicating."
+                )
+            for nd in dupe_report["near_duplicates"][:20]:
+                warnings.append(
+                    f"NEAR_DUPLICATE_KB_RECIPE: `{nd['a']}` <-> `{nd['b']}` "
+                    f"(cos={nd['cosine']}, 5gram={nd['shingle_containment']}, shared_numhex={nd['shared_numhex_count']}, same_op={nd['same_op']})"
+                )
+
     verdict_counts = Counter(r["verdict"] for r in indexed)
     source_counts = Counter(r["source"] for r in indexed)
     return {
@@ -544,6 +720,7 @@ def lint_kb(
         "warning_count": len(warnings),
         "errors": errors,
         "warnings": warnings,
+        "duplicate_audit": dupe_report,
         "stats": {
             "indexed_recipes": len(indexed),
             "recipe_files": len(md_files),
@@ -554,5 +731,7 @@ def lint_kb(
             "structure_errors": structure_errors,
             "doc_count_mismatches": doc_count_mismatches,
             "portability_violations": portability_violations,
+            "hard_duplicates": len(dupe_report["hard_duplicates"]),
+            "near_duplicates": len(dupe_report["near_duplicates"]),
         },
     }
