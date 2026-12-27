@@ -1917,6 +1917,54 @@ __global__ void k_ozaki_good(const int* in, int* out) {
         by_arch = {f["arch"]: f["stack_bytes"] for f in insp["functions"]}
         self.assertEqual(by_arch, {"sm_80": 128, "sm_89": 0}, insp["functions"])
 
+    def test_fp32_boundary_allows_double_atomic_accum_and_host_boundary_only(self) -> None:
+        ok_cu = self.td / "fp64_boundary_ok.cu"
+        ok_cu.write_text(
+            "__global__ void k_val(\n"
+            "    // FP32_BOUNDARY(reason=atomic_accum, proof=32B 4-horizon BCE validation accumulator outside hot train loop)\n"
+            "    double* d_val_sum4,\n"
+            "    // FP32_BOUNDARY(reason=host_boundary, proof=64B host FP64 validation parity output outside hot loop)\n"
+            "    double* d_ref_out) {\n"
+            "  d_val_sum4[0] = 1.0; d_ref_out[0] = 2.0;\n"
+            "}\n"
+            "void host_alloc() {\n"
+            "  double* d_val_sum4 = nullptr;\n"
+            "  // FP32_BOUNDARY(reason=atomic_accum, proof=32B 4-horizon BCE validation accumulator outside hot train loop)\n"
+            "  cudaMalloc(&d_val_sum4, 4 * sizeof(double));\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        ok_j = self.td / "fp64_ok.json"
+        r_ok = run_diag("audit", "--src", str(ok_cu), "--strict-int", "--out", str(ok_j), check=False)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        res_ok = json.loads(ok_j.read_text(encoding="utf-8"))
+        self.assertEqual(res_ok["fp_materialization_errors"], [], res_ok["fp_materialization_errors"])
+        self.assertEqual(len(res_ok["verified_fp32_boundaries"]), 3, res_ok["verified_fp32_boundaries"])
+
+        bad_cu = self.td / "fp64_boundary_bad.cu"
+        bad_cu.write_text(
+            "__global__ void k_bad(\n"
+            "    // FP32_BOUNDARY(reason=residual_fp32, proof=16MB residual buffer trying to smuggle double on 1/64 FP64 GPU)\n"
+            "    double* d_resid,\n"
+            "    // FP32_BOUNDARY(reason=atomic_accum, proof=32B half atomic accumulator forbidden by Pure-INT)\n"
+            "    half* d_acc) {\n"
+            "  // OZAKI_FP32_BOUNDARY(reason=ozaki_accum, proof=32B smem double tile forbidden on sm_89)\n"
+            "  __shared__ double sm_acc[4];\n"
+            "  sm_acc[0] = d_resid[0]; d_acc[0] = (half)sm_acc[0];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        bad_j = self.td / "fp64_bad.json"
+        r_bad = run_diag("audit", "--src", str(bad_cu), "--strict-int", "--out", str(bad_j), check=False)
+        self.assertEqual(r_bad.returncode, 1, r_bad.stdout + r_bad.stderr)
+        res_bad = json.loads(bad_j.read_text(encoding="utf-8"))
+        errs = res_bad["fp_materialization_errors"]
+        self.assertEqual(len(errs), 3, errs)
+        self.assertTrue(any(e["buffer"] == "d_resid" and "atomic_accum|host_boundary" in e["description"] for e in errs), errs)
+        self.assertTrue(any(e["buffer"] == "d_acc" and e["dtype"] == "half" for e in errs), errs)
+        self.assertTrue(any(e["error_code"] == "FP_MAT_SMEM_HALF_OR_FP64" for e in errs), errs)
+
+
 
 
 

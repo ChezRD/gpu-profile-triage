@@ -1884,6 +1884,89 @@ template __global__ void k_tmpl_demo<32, true>(int*);
         _g({"hookEventName": "PostToolUse", "stepIdx": 12, "error": "exit status 2", "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} audit --bogus"}}})
         self.assertEqual(_g({"hookEventName": "PreToolUse", "toolCall": {"name": "edit_file", "args": {"Path": str(cu_g)}}}).get("decision"), "deny")
 
+    def test_ptxas_filters_clean_cuda_sm70_warp_collectives_but_catches_real_slowpath_noinline_and_spill(self) -> None:
+        from gpu_diag_lib import ptxas_tool  # noqa: PLC0415
+
+        # 1) Live sm_80/sm_89 cubin: warp-uniform loop emitting ELF-labeled $__internal_*$__cuda_sm70_* + $__cuda_reduxsync_* (0 spills) MUST PASS
+        cu_ok = self.td / "warp_collectives_ok.cu"
+        cu_ok.write_text(
+            "#include <stdint.h>\n"
+            "__global__ void k_loop_collectives(const int* x, int* out, int n, int start, int end) {\n"
+            "    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, acc = 0;\n"
+            "    for (int wi = start + wid; wi < end; wi += 8) {\n"
+            "        int v = (wi * 32 + lane < n) ? x[wi * 32 + lane] : 0;\n"
+            "        unsigned m1 = __ballot_sync(0xFFFFFFFFu, v > 0);\n"
+            "        int a1 = __all_sync(0xFFFFFFFFu, v >= 0);\n"
+            "        int a2 = __any_sync(0xFFFFFFFFu, v > 1);\n"
+            "        int s1 = __shfl_xor_sync(0xFFFFFFFFu, v, 16);\n"
+            "        int s2 = __shfl_down_sync(0xFFFFFFFFu, v, 1);\n"
+            "        int s3 = __shfl_up_sync(0xFFFFFFFFu, v, 1);\n"
+            "        int s4 = __shfl_sync(0xFFFFFFFFu, v, 0);\n"
+            "        unsigned ma = __match_any_sync(0xFFFFFFFFu, v);\n"
+            "        int pred = 0;\n"
+            "        unsigned mal = __match_all_sync(0xFFFFFFFFu, v, &pred);\n"
+            "        int r1 = __reduce_add_sync(0xFFFFFFFFu, v);\n"
+            "        __syncwarp(0xFFFFFFFFu);\n"
+            "        acc += (int)__popc(m1 ^ ma ^ mal) + a1 + a2 + s1 + s2 + s3 + s4 + r1 + pred;\n"
+            "    }\n"
+            "    if (lane == 0) out[wid] = acc;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rep_ok = ptxas_tool.run_ptxas_matrix(cu_ok, archs=["sm_80", "sm_89"], use_fast_math=True)
+        self.assertTrue(rep_ok["passed"], rep_ok)
+        self.assertEqual(len(rep_ok["rows"]), 2, rep_ok)
+        for row in rep_ok["rows"]:
+            self.assertEqual(row["violations"], [], row)
+            self.assertEqual(row["calls"], 0, row)
+            self.assertEqual(row["slowpath_calls"], 0, row)
+            self.assertGreater(row["exit_trampolines"], 0, row)
+
+        # 2) Real IEEE fdiv slowpath (use_fast_math=False) MUST STILL FAIL OUTLINED_CALL
+        cu_div = self.td / "ieee_fdiv_slowpath.cu"
+        cu_div.write_text(
+            "__global__ void k_fdiv(const float* a, const float* b, float* out) {\n"
+            "    int i = threadIdx.x; out[i] = a[i] / b[i];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rep_div = ptxas_tool.run_ptxas_matrix(cu_div, archs=["sm_89"], use_fast_math=False)
+        self.assertFalse(rep_div["passed"], rep_div)
+        k_div = rep_div["rows"][0]
+        self.assertGreaterEqual(k_div["calls"], 1, k_div)
+        self.assertGreaterEqual(k_div["slowpath_calls"], 1, k_div)
+        self.assertTrue(any("slowpath" in d for d in k_div["call_details"]), k_div)
+
+        # 3) Real user __noinline__ helper wrapping __syncwarp() MUST STILL FAIL OUTLINED_CALL
+        cu_ni = self.td / "user_noinline_syncwarp.cu"
+        cu_ni.write_text(
+            "__device__ __noinline__ int user_wrap(int v) { __syncwarp(0xFFFFFFFFu); return __shfl_xor_sync(0xFFFFFFFFu, v, 1); }\n"
+            "__global__ void k_ni(const int* x, int* out) { out[threadIdx.x] = user_wrap(x[threadIdx.x]); }\n",
+            encoding="utf-8",
+        )
+        rep_ni = ptxas_tool.run_ptxas_matrix(cu_ni, archs=["sm_89"], use_fast_math=True)
+        self.assertFalse(rep_ni["passed"], rep_ni)
+        k_ni = rep_ni["rows"][0]
+        self.assertGreaterEqual(k_ni["noinline_calls"], 1, k_ni)
+
+        # 4) Spilling ELF-labeled __cuda_sm70_shflsync_bfly_p MUST STILL FAIL with SHFL_TRAMPOLINE_SPILL
+        spill_sass = (
+            "\tFunction : k_spill\n"
+            "\t/*0010*/ CALL.REL.NOINC 0x100 ;\n"
+            "\t/*0020*/ EXIT ;\n"
+            "\t/*0100*/ STL [R1+0x0], R4 ;\n"
+            "\t/*0110*/ WARPSYNC R5 ;\n"
+            "\t/*0120*/ SHFL.BFLY PT, R4, R4, 0x10, 0x1f ;\n"
+            "\t/*0130*/ LDL R4, [R1+0x0] ;\n"
+            "\t/*0140*/ RET.REL.NODEC R6 0x0 ;\n"
+        )
+        lf_spill = {"k_spill": [(0x100, 0x150, "$__internal_0_$__cuda_sm70_shflsync_bfly_p")]}
+        sm_spill = ptxas_tool.inspect_cubin_sass_metrics(spill_sass, local_funcs_by_entry=lf_spill)["k_spill"]
+        self.assertEqual(sm_spill["calls"], 1, sm_spill)
+        self.assertEqual(sm_spill["shfl_trampoline_spills"], 1, sm_spill)
+        self.assertTrue(any("SHFL_TRAMPOLINE_SPILL" in d for d in sm_spill["call_details"]), sm_spill)
+
+
 
 
 

@@ -95,6 +95,7 @@ _MAKE_VEC_RE = re.compile(r"^make_(?:int|uint)[24]$")
 _OZAKI_ALLOWED_REASONS = frozenset({"tri_solve", "ozaki_accum", "wy_recurrence"})
 _OZAKI_BOUNDARY_TAG_RE = re.compile(r"//[^\n]*\bOZAKI_FP32_BOUNDARY\b")
 _FP32_BOUNDARY_ALLOWED_REASONS = frozenset({"residual_fp32", "split_partial", "atomic_accum", "training_state", "host_boundary"})
+_FP64_BOUNDARY_ALLOWED_REASONS = frozenset({"atomic_accum", "host_boundary"})
 _FP32_BOUNDARY_TAG_RE = re.compile(r"//[^\n]*\b(?<!OZAKI_)FP32_BOUNDARY\b")
 _OZAKI_PLACEHOLDER_PROOF_RE = re.compile(r"\b(?:todo|tbd|fixme|placeholder|wip)\b", re.I)
 _SMEM_BYTE_WIDE_TAG_RE = re.compile(r"\bSMEM_BYTE_WIDE_OK\b")
@@ -686,9 +687,14 @@ def scan_fp_ast(
                 })
                 if not _READONLY_SCALE_NAME_RE.search(v.name):
                     has_f32_tag, parsed_f32, f32_err = _parse_fp32_boundary_annotation(raw_lines, v.line, v.end_line)
-                    if r_type == "float" and (parsed_f32 is not None or (rel, f"{cur_fn_name[-1]}:{v.name}") in verified_fp32_names):
+                    dtype_ok = (
+                        r_type == "float"
+                        or (r_type == "double" and parsed_f32 is not None and parsed_f32["reason"] in _FP64_BOUNDARY_ALLOWED_REASONS)
+                    )
+                    scoped_key = (rel, f"{cur_fn_name[-1]}:{r_type}:{v.name}")
+                    if (dtype_ok and parsed_f32 is not None) or (r_type in ("float", "double") and scoped_key in verified_fp32_names):
                         if parsed_f32 is not None:
-                            verified_fp32_names.add((rel, f"{cur_fn_name[-1]}:{v.name}"))
+                            verified_fp32_names.add(scoped_key)
                             out["verified_fp32_boundaries"].append({
                                 "file": rel,
                                 "line": v.line,
@@ -701,8 +707,10 @@ def scan_fp_ast(
                         return
                     code, desc, fix = _classify_fp_materialization(v.name, snip)
                     if has_f32_tag:
-                        if r_type != "float":
-                            desc = f"{desc} (`FP32_BOUNDARY` is forbidden on half/bf16/double; use int8/int4 or honest float*)"
+                        if r_type == "double" and parsed_f32 is not None:
+                            desc = f"{desc} (`FP32_BOUNDARY` on double* is only allowed for reason=atomic_accum|host_boundary; use int8/int4 or float* otherwise)"
+                        elif r_type not in ("float", "double"):
+                            desc = f"{desc} (`FP32_BOUNDARY` is forbidden on half/bf16/vector-FP; use int8/int4 or honest float*)"
                         elif f32_err:
                             desc = f"{desc} ({f32_err})"
                     err_rec = {
@@ -716,8 +724,8 @@ def scan_fp_ast(
                         "snippet": snip,
                     }
                     out["fp_materialization_errors"].append(err_rec)
-                    if r_type == "float":
-                        fn_float_errs.setdefault((cur_fn_name[-1], v.name), []).append(err_rec)
+                    if r_type in ("float", "double"):
+                        fn_float_errs.setdefault((cur_fn_name[-1], f"{r_type}:{v.name}"), []).append(err_rec)
 
         # Track local scalar initialized via raw `__float_as_{int,uint}` so `uint32_t tmp = __float_as_uint(x); out[i] = tmp;` is caught
         all_smug_now = {nm for sc in smuggled_var_scopes for nm in sc}
@@ -764,8 +772,12 @@ def scan_fp_ast(
                     continue
                 seen_fp.add(key)
                 has_f32_tag, parsed_f32, f32_err = _parse_fp32_boundary_annotation(raw_lines, c.line, end_line)
-                scoped_key = (rel, f"{cur_fn_name[-1]}:{leaf_name}")
-                if r_type == "float" and (parsed_f32 is not None or scoped_key in verified_fp32_names):
+                dtype_ok = (
+                    r_type == "float"
+                    or (r_type == "double" and parsed_f32 is not None and parsed_f32["reason"] in _FP64_BOUNDARY_ALLOWED_REASONS)
+                )
+                scoped_key = (rel, f"{cur_fn_name[-1]}:{r_type}:{leaf_name}")
+                if (dtype_ok and parsed_f32 is not None) or (r_type in ("float", "double") and scoped_key in verified_fp32_names):
                     if parsed_f32 is not None:
                         verified_fp32_names.add(scoped_key)
                         out["verified_fp32_boundaries"].append({
@@ -777,7 +789,7 @@ def scan_fp_ast(
                             "proof": parsed_f32["proof"],
                             "snippet": snip,
                         })
-                        to_drop = {id(e) for e in fn_float_errs.pop((cur_fn_name[-1], leaf_name), [])}
+                        to_drop = {id(e) for e in fn_float_errs.pop((cur_fn_name[-1], f"{r_type}:{leaf_name}"), [])}
                         if to_drop:
                             out["fp_materialization_errors"] = [
                                 e for e in out["fp_materialization_errors"] if id(e) not in to_drop
@@ -785,8 +797,10 @@ def scan_fp_ast(
                     continue
                 code, desc, fix = _classify_fp_materialization(bname, snip)
                 if has_f32_tag:
-                    if r_type != "float":
-                        desc = f"{desc} (`FP32_BOUNDARY` is forbidden on half/bf16/double; use int8/int4 or honest float*)"
+                    if r_type == "double" and parsed_f32 is not None:
+                        desc = f"{desc} (`FP32_BOUNDARY` on double* is only allowed for reason=atomic_accum|host_boundary; use int8/int4 or float* otherwise)"
+                    elif r_type not in ("float", "double"):
+                        desc = f"{desc} (`FP32_BOUNDARY` is forbidden on half/bf16/vector-FP; use int8/int4 or honest float*)"
                     elif f32_err:
                         desc = f"{desc} ({f32_err})"
                 out["fp_materialization_errors"].append({

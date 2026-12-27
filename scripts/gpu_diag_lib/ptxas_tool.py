@@ -299,6 +299,7 @@ _REG_CONST_MOV_RE = re.compile(r"^\s*(U?R\d+)\s*,\s*(?:RZ\s*,\s*RZ\s*,\s*)?(0x[0
 _REG_COPY_MOV_RE = re.compile(r"^\s*(U?R\d+)\s*,\s*(?:RZ\s*,\s*RZ\s*,\s*)?(U?R\d+)(?:\.\w+)?\s*$")
 _LDC64_C4_RE = re.compile(r"^\s*(R\d+)\s*,\s*c\[0x4\]\[(R\d+|0x[0-9a-fA-F]+|\d+)\]")
 _FIRST_DST_REG_RE = re.compile(r"^\s*(U?R\d+)\b")
+_WARP_COLLECTIVE_INTERNAL_RE = re.compile(r"__cuda_(?:sm\d+_)?(?:warpsync|votesync|shflsync|matchsync|reduxsync)(?:$|_)")
 
 
 def inspect_cubin_sass_metrics(
@@ -527,7 +528,7 @@ def inspect_cubin_sass_metrics(
                                 base_op = x_op.split(".", 1)[0]
                                 if base_op in (
                                     "IMAD", "MOV", "ISETP", "LOP3", "SEL", "WARPSYNC",
-                                    "SHFL", "VOTE", "MATCH", "REDUX", "CREDUX", "RET", "NOP",
+                                    "SHFL", "VOTE", "VOTEU", "MATCH", "REDUX", "CREDUX", "RET", "NOP",
                                 ):
                                     return True
                                 if base_op == "S2R" and re.search(r"\bSR_(?:TID|LANEID)\b", x_ops):
@@ -545,7 +546,7 @@ def inspect_cubin_sass_metrics(
 
                             if thunk_ops and thunk_ops[-1][0].startswith("RET"):
                                 has_ws = any(x[0].startswith("WARPSYNC") for x in thunk_ops)
-                                has_collective = any(x[0].startswith(("SHFL", "VOTE", "MATCH", "REDUX", "CREDUX")) for x in thunk_ops)
+                                has_collective = any(x[0].startswith(("SHFL", "VOTE", "VOTEU", "MATCH", "REDUX", "CREDUX")) for x in thunk_ops)
                                 has_local_spill = any(x[0].split(".", 1)[0] in ("STL", "LDL") for x in thunk_ops)
                                 if has_local_spill and (has_ws or has_collective):
                                     is_shfl_tramp_spill = True
@@ -553,9 +554,13 @@ def inspect_cubin_sass_metrics(
                                     (idx_i >= 1 and insts[idx_i - 1][1].startswith("BRA.CONV"))
                                     or (idx_i >= 2 and insts[idx_i - 2][1].startswith("BRA.CONV"))
                                 )
-                                if callee_kind == "unknown" and (not has_local_spill) and len(thunk_ops) <= 8 and has_collective and all(_is_collective_thunk_ok(x[0], x[1]) for x in thunk_ops):
+                                is_warp_collective_callee = (
+                                    callee_kind == "unknown"
+                                    or (callee_kind == "compiler_slowpath" and bool(_WARP_COLLECTIVE_INTERNAL_RE.search(callee_disp)))
+                                )
+                                if is_warp_collective_callee and (not has_local_spill) and len(thunk_ops) <= 12 and has_collective and all(_is_collective_thunk_ok(x[0], x[1]) for x in thunk_ops):
                                     is_warpsync_thunk = True
-                                elif callee_kind == "unknown" and (not has_local_spill) and has_ws and (not has_collective) and len(thunk_ops) <= 4 and all(_is_bare_syncwarp_ok(x[0]) for x in thunk_ops):
+                                elif is_warp_collective_callee and (not has_local_spill) and has_ws and (not has_collective) and len(thunk_ops) <= 4 and all(_is_bare_syncwarp_ok(x[0]) for x in thunk_ops):
                                     is_warpsync_thunk = True
                                 elif callee_kind == "unknown" and (not has_local_spill) and has_bra_conv_prefix and len(thunk_ops) <= 3 and all(_is_conv_stub_ok(x[0]) for x in thunk_ops):
                                     is_warpsync_thunk = True
@@ -598,7 +603,8 @@ def inspect_cubin_sass_metrics(
                         if callee_kind == "user_noinline" and callee_disp:
                             call_details.append(f"0x{_addr:x}->{callee_disp}[noinline]")
                         elif callee_kind == "compiler_slowpath" and callee_disp:
-                            call_details.append(f"0x{_addr:x}->{callee_disp}[slowpath]")
+                            tag = "[SHFL_TRAMPOLINE_SPILL]" if is_shfl_tramp_spill else ""
+                            call_details.append(f"0x{_addr:x}->{callee_disp}[slowpath]{tag}")
                         else:
                             tidx = addr_to_idx.get(tgt)
                             snip = [insts[tidx + s][1] for s in range(4) if tidx is not None and tidx + s < len(insts)]
