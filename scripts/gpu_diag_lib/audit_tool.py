@@ -18,6 +18,7 @@ from .audit_fp import (
 )
 from .audit_sass import _audit_sass_pipe_cycles
 from .docker_tool import run_cuobjdump
+from .hygiene_lexer import _mask_cpp_comments_only
 
 def _is_test_cuda_file(path: Path) -> bool:
     name = path.name.lower()
@@ -179,13 +180,16 @@ def audit_binary_and_sources(
         for f in prod_files:
             txt = all_texts[f]
             rel = str(f.relative_to(base_dirs[f]))
+            code_lines = _mask_cpp_comments_only(txt).splitlines()
+            raw_lines = txt.splitlines()
             prev_ln = ""
-            for idx, ln in enumerate(txt.splitlines(), 1):
+            for idx, ln in enumerate(raw_lines, 1):
+                code_ln = code_lines[idx - 1] if idx - 1 < len(code_lines) else ""
                 stripped = ln.strip()
-                if stripped.startswith("//"):
+                if not code_ln.strip():
                     prev_ln = ln
                     continue
-                for m in fp_buf_re.finditer(ln):
+                for m in fp_buf_re.finditer(code_ln):
                     dtype, bname = m.group(1), m.group(2)
                     key = (rel, bname)
                     if key not in seen_fp:
@@ -222,7 +226,7 @@ def audit_binary_and_sources(
                                 "math_int_fix": fix,
                                 "snippet": stripped[:140],
                             })
-                for smg in _scan_bitcast_smuggling_line(ln):
+                for smg in _scan_bitcast_smuggling_line(code_ln):
                     key = (rel, f"bitcast:{idx}:{smg['buffer']}")
                     if key not in seen_fp:
                         seen_fp.add(key)
@@ -237,7 +241,7 @@ def audit_binary_and_sources(
                             "math_int_fix": fix,
                             "snippet": stripped[:140],
                         })
-                for m in fp_malloc_re.finditer(ln):
+                for m in fp_malloc_re.finditer(code_ln):
                     bname, dtype = m.group(1), m.group(2)
                     leaf_name = re.split(r"[.\->]+", bname)[-1]
                     key = (rel, f"malloc:{bname}")
@@ -283,7 +287,7 @@ def audit_binary_and_sources(
                             "math_int_fix": fix,
                             "snippet": stripped[:140],
                         })
-                for sm_hit in _scan_smem_fp_line(ln):
+                for sm_hit in _scan_smem_fp_line(code_ln):
                     key = (rel, f"smem:{sm_hit['buffer']}")
                     if key in seen_fp:
                         continue
@@ -327,9 +331,9 @@ def audit_binary_and_sources(
                             "dtype": sm_hit["dtype"],
                             "snippet": stripped[:140],
                         })
-                if ban_re and ban_re.search(ln):
+                if ban_re and ban_re.search(code_ln):
                     out["source_ban_hits"].append({"file": rel, "line": idx, "snippet": stripped[:140]})
-                if host_poll_re.search(ln):
+                if host_poll_re.search(code_ln):
                     out["host_polling_loops"].append({"file": rel, "line": idx, "snippet": stripped[:140]})
                 prev_ln = ln
             src_lines = txt.splitlines()

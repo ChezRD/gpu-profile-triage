@@ -89,7 +89,9 @@ def _load_ledger(art_dir: Path) -> dict[str, Any]:
         "skill_read_sha": "",
         "pending_manifest": "",
         "dirty_after_edit": False,
+        "dirty_files": [],
         "last_edit_path": "",
+        "edited_cuda_files": [],
         "cuda_edit_streak": {},
         "unverified_faial_cuda": [],
         "faial_parse_failed": False,
@@ -178,6 +180,90 @@ def _is_valid_manifest(path_str: str) -> bool:
         return False
 
 
+def _nearest_git_root(path: Path) -> Path | None:
+    cur = path if path.is_dir() else path.parent
+    for cand in (cur, *cur.parents):
+        try:
+            if (cand / ".git").exists():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _is_in_scope_faial_file(
+    path_str: str,
+    edited_cuda_files: list[str] | set[str] | None,
+    workspace_paths: list[str] | None,
+) -> bool:
+    """Return True unless `path_str` is an untouched existing file in a foreign git repo outside `workspacePaths`."""
+    if not workspace_paths:
+        return True
+    s = str(path_str or "").strip()
+    if not s:
+        return True
+    p = Path(s)
+    if not p.is_absolute():
+        return True
+    try:
+        if not p.is_file():
+            return True
+        rp = p.resolve()
+    except OSError:
+        return True
+    for ed in edited_cuda_files or ():
+        try:
+            if Path(str(ed)).resolve() == rp:
+                return True
+        except OSError:
+            if str(ed) == s:
+                return True
+    ws_git_roots: set[Path] = set()
+    for ws in workspace_paths:
+        try:
+            rws = Path(str(ws)).resolve()
+            if rp == rws or rws in rp.parents:
+                return True
+            gr = _nearest_git_root(rws)
+            if gr is not None:
+                ws_git_roots.add(gr)
+        except OSError:
+            continue
+    file_git = _nearest_git_root(rp)
+    if file_git is not None and file_git not in ws_git_roots:
+        return False
+    return True
+
+
+def _active_faial_warnings(
+    ledger: dict[str, Any],
+    workspace_paths: list[str] | None = None,
+) -> list[str]:
+    """Return active in-scope Faial warnings, ignoring read-only checks on untouched external files."""
+    by_key = ledger.get("faial_warnings_by_key")
+    if isinstance(by_key, dict) and by_key:
+        edited = ledger.get("edited_cuda_files") or []
+        races: list[str] = []
+        others: list[str] = []
+        for rec in by_key.values():
+            rf = str(rec.get("file") or "") if isinstance(rec, dict) else ""
+            if rf and not _is_in_scope_faial_file(rf, edited, workspace_paths):
+                continue
+            ws = rec.get("warnings") if isinstance(rec, dict) else (rec if isinstance(rec, list) else [])
+            for w in ws:
+                s = str(w or "").strip()
+                if not s:
+                    continue
+                if FAIAL_REAL_RACE_RE.search(s):
+                    if s not in races:
+                        races.append(s)
+                elif s not in others:
+                    others.append(s)
+        return (races + others)[:10]
+    raw = ledger.get("faial_warnings")
+    return list(raw[:10]) if isinstance(raw, list) else []
+
+
 def _sync_faial_warnings_flat(ledger: dict[str, Any]) -> None:
     """Recompute flat `faial_warnings` list from `faial_warnings_by_key`, prioritizing real DRF races first."""
     by_key = ledger.get("faial_warnings_by_key")
@@ -237,6 +323,22 @@ def _apply_sanitize_exemptions(ledger: dict[str, Any]) -> None:
         if changed:
             _sync_faial_warnings_flat(ledger)
     warns = [str(w) for w in (ledger.get("faial_warnings") or [])]
+    # Per-file unverified_faial_cuda clearing: keep only files whose OWN bucket still has a real FAIAL_DRF_RACE.
+    if ledger.get("unverified_faial_cuda"):
+        unv = list(ledger.get("unverified_faial_cuda") or [])
+        by_key_d = by_key if isinstance(by_key, dict) else {}
+        remaining: list[str] = []
+        for p in unv:
+            p_norm = str(Path(p).resolve()) if Path(p).is_absolute() else str(p)
+            rec_p = by_key_d.get(p_norm) or by_key_d.get(str(p))
+            ws_p = [str(w) for w in (rec_p.get("warnings") if isinstance(rec_p, dict) else [])]
+            if any(FAIAL_REAL_RACE_RE.search(w) for w in ws_p):
+                remaining.append(p)
+            elif not by_key_d and any(FAIAL_REAL_RACE_RE.search(w) for w in warns):
+                remaining.append(p)
+        ledger["unverified_faial_cuda"] = remaining
+        if not remaining and not warns:
+            ledger["faial_parse_failed"] = False
     if any(FAIAL_REAL_RACE_RE.search(w) for w in warns):
         return
     if warns and not all(FAIAL_SANITIZER_EXEMPT_RE.search(w) for w in warns):
@@ -265,10 +367,20 @@ def _prune_deleted(ledger: dict[str, Any]) -> None:
             _sync_faial_warnings_flat(ledger)
             if not ledger.get("faial_warnings") and not ledger.get("unverified_faial_cuda"):
                 ledger["faial_parse_failed"] = False
-    last_edit = str(ledger.get("last_edit_path") or "")
-    if last_edit and not Path(last_edit).is_file():
-        ledger["dirty_after_edit"] = False
-        ledger["last_edit_path"] = ""
+    dirty_files = ledger.get("dirty_files")
+    if isinstance(dirty_files, list) and dirty_files:
+        kept_dirty = [p for p in dirty_files if Path(p).is_file()]
+        ledger["dirty_files"] = kept_dirty
+        if not kept_dirty:
+            ledger["dirty_after_edit"] = False
+            ledger["last_edit_path"] = ""
+        elif not Path(str(ledger.get("last_edit_path") or "")).is_file():
+            ledger["last_edit_path"] = kept_dirty[-1]
+    else:
+        last_edit = str(ledger.get("last_edit_path") or "")
+        if last_edit and not Path(last_edit).is_file():
+            ledger["dirty_after_edit"] = False
+            ledger["last_edit_path"] = ""
     mf = str(ledger.get("pending_manifest") or "")
     if mf and not _is_valid_manifest(mf):
         ledger["pending_manifest"] = ""
@@ -427,6 +539,14 @@ def _handle_post_tool_use(payload: dict[str, Any], art_dir: Path, ledger: dict[s
             norm = str(Path(path_str).resolve())
             ledger["dirty_after_edit"] = True
             ledger["last_edit_path"] = norm
+            d_files = list(ledger.get("dirty_files") or [])
+            if norm not in d_files:
+                d_files.append(norm)
+            ledger["dirty_files"] = d_files
+            ed_cu = list(ledger.get("edited_cuda_files") or [])
+            if norm not in ed_cu:
+                ed_cu.append(norm)
+            ledger["edited_cuda_files"] = ed_cu
             ledger["sanitize_ok"] = False
             streaks = dict(ledger.get("cuda_edit_streak") or {})
             streaks[norm] = int(streaks.get(norm, 0)) + 1
@@ -449,6 +569,7 @@ def _handle_post_tool_use(payload: dict[str, Any], art_dir: Path, ledger: dict[s
             ledger["cuda_edit_streak"] = {}
         if VERIFY_CMD_RE.search(cmd) and not failed:
             ledger["dirty_after_edit"] = False
+            ledger["dirty_files"] = []
 
         invocations = _parse_gpu_diag_invocations(cmd)
         if invocations:
@@ -570,7 +691,8 @@ def _handle_stop(payload: dict[str, Any], art_dir: Path, ledger: dict[str, Any])
         )
         reasons.append(hint)
 
-    faial_warns = ledger.get("faial_warnings") or []
+    ws_stop = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else []
+    faial_warns = _active_faial_warnings(ledger, ws_stop)
     if faial_warns:
         undef_vars = list(dict.fromkeys(
             m.group(1)

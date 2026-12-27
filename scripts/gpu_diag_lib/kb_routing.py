@@ -11,6 +11,7 @@ from .kb_affinity_rules import (
     PYTORCH_ONLY_RE,
     _AFFINITY_RULES,
 )
+from .recipes_io import _backend_matches
 
 def expand_bottlenecks(bns: set[str]) -> set[str]:
     expanded: set[str] = set()
@@ -339,16 +340,6 @@ def _affinity_bonuses(finding: dict[str, Any]) -> dict[str, int]:
             for rid, pts in mapping.items():
                 bonuses[rid] = max(bonuses.get(rid, 0), pts)
     return bonuses
-
-
-def _backend_matches(recipe_backend: str, target: str) -> bool:
-    t = target.strip().lower()
-    if t in ("", "all", "*"):
-        return True
-    parts = {p.strip().lower() for p in recipe_backend.split(",") if p.strip()}
-    if "any" in parts:
-        return True
-    return t in parts
 
 
 _SPECULATIVE_FINDING_RE = re.compile(r"(?:^|[\W_])(?:speculat|draft)", re.I)

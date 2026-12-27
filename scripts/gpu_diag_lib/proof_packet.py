@@ -295,16 +295,21 @@ def build_proof_packet(
                 f"unproved_hot_high_mufu=0 (total_mufu_warnings={len(mufu_ws)})",
             )
 
-    # 5. Formal static Faial proof
+    # 5. Formal static Faial proof (fail-closed on BOTH DRF/parse failures AND proven cost warnings)
     if fa is not None:
-        fa_ok = bool(fa.get("passed"))
+        fa_cw = int(fa.get("cost_warning_count") or 0)
+        fa_ok = bool(fa.get("passed")) and fa_cw == 0
         _add_gate(
             "faial_formal_drf",
             fa_ok,
             True,
             faial_path,
-            f"mode={fa.get('mode')} kernels={len(fa.get('kernels_analyzed') or [])} failures={len(fa.get('failures') or [])}",
-            "faial_formal_drf: formal static analysis failed or had warnings",
+            f"mode={fa.get('mode')} kernels={len(fa.get('kernels_analyzed') or [])} failures={len(fa.get('failures') or [])} cost_warnings={fa_cw}",
+            (
+                f"faial_formal_drf: {fa_cw} proven cost warning(s) (`FAIAL_COST_BC_NONZERO`/`FAIAL_COST_UA_UNCOALESCED`) unresolved"
+                if (bool(fa.get("passed")) and fa_cw > 0)
+                else "faial_formal_drf: formal static analysis failed or had warnings"
+            ),
         )
     else:
         _add_gate("faial_formal_drf", False, True, None, "missing --faial report", "faial_formal_drf: no faial formal proof attached")

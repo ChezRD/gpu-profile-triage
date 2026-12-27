@@ -14,7 +14,7 @@ VALID_VERDICTS = {"FIX_NOW", "PROVEN_FLOOR", "MERGED_WITH", "ACCEPT_TRADEOFF", "
 _PLACEHOLDER_RE = re.compile(r"\bTODO(?:_FILL)?\b", re.I)
 _NON_FLOOR_CATEGORIES = {
     "AUDIT_SPILL", "AUDIT_BANNED", "AUDIT_DEAD_CODE", "AUDIT_HOST_POLLING_LOOP",
-    "AUDIT_SFU_MUFU_OFFLOAD", "AUDIT_IMAD_WIDE_HI",
+    "AUDIT_SFU_MUFU_OFFLOAD", "AUDIT_IMAD_WIDE_HI", "AUDIT_SMEM_BYTE_WIDE_ACCESS",
     "NSYS_FP_MATERIALIZATION_IN_TRACE", "NCU_FP_PIPELINE_VIOLATION",
     "NSYS_GPU_AUTONOMY", "NSYS_GPU_IDLE", "NSYS_PCIE_MEMCPY",
     "NSYS_TINY_GRID_GLUE_STORM", "NSYS_ALLOC_IN_HOT_WINDOW",
@@ -184,20 +184,6 @@ def check_coverage(
             errors.append(f"{fid}: empty or placeholder `root_cause`")
         if not ev or _PLACEHOLDER_RE.search(ev):
             errors.append(f"{fid}: empty or placeholder `evidence` (start from `scaffold-response` or cite measured trace/ncu/audit numbers in `evidence`)")
-        if cat_u == "AUDIT_SFU_MUFU_OFFLOAD" and v == "ACCEPT_TRADEOFF":
-            ev_m = f.get("evidence") if isinstance(f.get("evidence"), dict) else {}
-            hot_cnt = int(ev_m.get("hot_match_count") or 0)
-            imp_m = float(f.get("impact_ms") or 0.0)
-            has_quant_proof = bool(
-                re.search(r"\d", rc)
-                and re.search(r"dram|xu_pipe|sfu|ablat|regress|delta|Δ|cycles|measured|ncu|nsys|stall", rc, re.I)
-            )
-            if hot_cnt > 0 and imp_m >= 1.0 and not has_quant_proof:
-                errors.append(
-                    f"{fid}: `AUDIT_SFU_MUFU_OFFLOAD` ({hot_cnt} hot kernel(s), {imp_m:.2f} ms) rejects bare `ACCEPT_TRADEOFF`! "
-                    "Offload EX2/RCP/RSQ/F2I (`verdict=FIX_NOW`) or cite numeric hardware proof in `root_cause` "
-                    "(e.g. `NCU DRAM=91% / xu_pipe=3%` or measured `Δus`/`ablation` regression)."
-                )
         if v == "FIX_NOW":
             pi = str(d.get("plan_item", "")).strip()
             if not pi or _PLACEHOLDER_RE.search(pi):

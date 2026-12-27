@@ -1541,4 +1541,39 @@ template __global__ void k_tmpl_demo<32, true>(int*);
         self.assertIn("ask user before renaming", r_jg.stdout)
         self.assertNotIn("NAMING-03_OP_MATCHER_TOKEN", r_jg.stdout)
 
+    def test_hygiene_ban_regex_reports_and_fails_on_matching_source(self) -> None:
+        sys.path.insert(0, str(DIAG.parent))
+        from gpu_diag_lib.audit_tool import audit_binary_and_sources
+        from gpu_diag_lib.hygiene_tool import run_hygiene
+
+        cu = self.td / "ban_target.cu"
+        cu.write_text("__global__ void k(int* a) { int FORBIDDEN_LEGACY_API = 1; a[0] = FORBIDDEN_LEGACY_API; }\n", encoding="utf-8")
+        rep = run_hygiene([cu], audit_fn=audit_binary_and_sources, ban_regex=r"FORBIDDEN_LEGACY_API", check_duplicates=False)
+        self.assertFalse(rep["passed"], msg=f"hygiene --ban-regex silently passed on banned token: {rep}")
+        self.assertGreaterEqual(rep["summary"]["static_bans"], 1)
+        self.assertTrue(any(v["rule"] == "BAN_REGEX" for v in rep["violations"]))
+
+    def test_audit_and_hygiene_ignore_cpp_block_comments(self) -> None:
+        sys.path.insert(0, str(DIAG.parent))
+        from gpu_diag_lib.audit_tool import audit_binary_and_sources
+        from gpu_diag_lib.hygiene_tool import run_hygiene
+
+        cu = self.td / "block_comment_ok.cu"
+        cu.write_text(
+            "/*\n"
+            " * Notes:\n"
+            " * float* d_old_tmp;\n"
+            " * cudaMalloc(&d_old_tmp, sizeof(float));\n"
+            " * usleep(100);\n"
+            " * #include <mma.h>\n"
+            " */\n"
+            "__global__ void k_clean(int* out) { out[threadIdx.x] = threadIdx.x; }\n",
+            encoding="utf-8",
+        )
+        aud = audit_binary_and_sources(None, [cu])
+        self.assertEqual(aud["fp_materialization_errors"], [], msg=f"Block comment triggered FP error: {aud['fp_materialization_errors']}")
+        self.assertEqual(aud["host_polling_loops"], [], msg=f"Block comment triggered host polling: {aud['host_polling_loops']}")
+        hyg = run_hygiene([cu], audit_fn=audit_binary_and_sources, check_duplicates=False)
+        self.assertTrue(hyg["passed"], msg=f"Block comment failed hygiene: {hyg['violations']}")
+
 

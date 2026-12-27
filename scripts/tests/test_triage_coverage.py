@@ -1449,3 +1449,123 @@ class TriageCoverageTests(GpuDiagTestCase):
         self.assertEqual(r_sp.returncode, 1)
         self.assertIn("DEFER_NON_HOT` is FORBIDDEN", r_sp.stdout)
 
+    def test_proof_packet_rejects_faial_report_with_cost_warnings(self) -> None:
+        sys.path.insert(0, str(DIAG.parent))
+        from gpu_diag_lib.proof_packet import build_proof_packet
+
+        fa_p = self.td / "faial_with_cw.json"
+        fa_p.write_text(
+            json.dumps({
+                "kind": "faial",
+                "mode": "all",
+                "passed": True,
+                "cost_warning_count": 1,
+                "cost_warnings": ["FAIAL_COST_BC_NONZERO: k_gemm has proven exact bank conflicts (cost=15)"],
+                "kernels_analyzed": ["k_gemm"],
+                "failures": [],
+            }),
+            encoding="utf-8",
+        )
+        pkt = build_proof_packet(
+            workload="w",
+            claim="c",
+            faial_path=fa_p,
+            git_override={"repo_root": "/tmp", "commit_sha": "abc1234", "branch": "main", "dirty": False},
+        )
+        fa_gate = next(g for g in pkt["gates"] if g["name"] == "faial_formal_drf")
+        self.assertFalse(fa_gate["passed"], msg=f"faial_formal_drf wrongly passed with cost_warning_count=1: {fa_gate}")
+        self.assertTrue(any("faial_formal_drf" in np for np in pkt["not_proven"]))
+
+    def test_check_coverage_mufu_accept_tradeoff_respects_tradeoff_proof_with_single_error(self) -> None:
+        sys.path.insert(0, str(DIAG.parent))
+        from gpu_diag_lib.coverage_gate import check_coverage
+        from gpu_diag_lib.parsing import sha256_canonical
+
+        findings = [{
+            "id": "F001",
+            "category": "AUDIT_SFU_MUFU_OFFLOAD",
+            "severity": "HIGH",
+            "impact_ms": 4.2,
+            "title": "SASS SFU/MUFU offload candidates (1 kernels; MUFU.EX2)",
+            "evidence": {"hot_match_count": 1, "kernel_count": 1},
+        }]
+        sha = sha256_canonical(findings)
+        mf = self.td / "mf_mufu.json"
+        mf.write_text(json.dumps({"kind": "manifest", "manifest_sha256": sha, "findings": findings, "sources": {"ncu": "x.json"}}), encoding="utf-8")
+
+        resp_ok = self.td / "resp_mufu_ok.json"
+        resp_ok.write_text(json.dumps({
+            "manifest_sha256": sha,
+            "dispositions": [{
+                "id": "F001",
+                "verdict": "ACCEPT_TRADEOFF",
+                "root_cause": "SFU pipeline not saturated",
+                "tradeoff_proof": "NCU xu_pipe=1.8%, stall_mio=0.4%, ablation +0.3 us",
+                "evidence": "ncu_report.json",
+            }],
+        }), encoding="utf-8")
+        ok, errs, _ = check_coverage(mf, resp_ok)
+        self.assertTrue(ok, msg=f"Valid tradeoff_proof on AUDIT_SFU_MUFU_OFFLOAD wrongly rejected: {errs}")
+
+        resp_bad = self.td / "resp_mufu_bad.json"
+        resp_bad.write_text(json.dumps({
+            "manifest_sha256": sha,
+            "dispositions": [{
+                "id": "F001",
+                "verdict": "ACCEPT_TRADEOFF",
+                "root_cause": "kernel is memory bound",
+                "tradeoff_proof": "DRAM=85%",
+                "evidence": "ncu_report.json",
+            }],
+        }), encoding="utf-8")
+        ok_b, errs_b, _ = check_coverage(mf, resp_bad)
+        self.assertFalse(ok_b)
+        mufu_errs = [e for e in errs_b if "AUDIT_SFU_MUFU_OFFLOAD" in e]
+        self.assertEqual(len(mufu_errs), 1, msg=f"Expected 1 consistent error, got {len(mufu_errs)}: {mufu_errs}")
+
+    def test_check_coverage_forbids_proven_floor_on_smem_byte_wide_access(self) -> None:
+        sys.path.insert(0, str(DIAG.parent))
+        from gpu_diag_lib.coverage_gate import check_coverage
+        from gpu_diag_lib.parsing import sha256_canonical
+
+        findings = [{
+            "id": "F001",
+            "category": "AUDIT_SMEM_BYTE_WIDE_ACCESS",
+            "severity": "HIGH",
+            "impact_ms": 2.5,
+            "title": "Byte-wide SMEM LDS.S8/U8/STS.U8 accesses (1 kernel(s)): k_foo(LDS8=16,STS8=8)",
+            "evidence": {"kernels": [{"symbol": "k_foo", "lds_byte_ops": 16, "sts_byte_ops": 8}]},
+        }]
+        sha = sha256_canonical(findings)
+        mf = self.td / "mf_bw.json"
+        mf.write_text(json.dumps({"kind": "manifest", "manifest_sha256": sha, "findings": findings, "sources": {"ncu": "x.json"}}), encoding="utf-8")
+        resp = self.td / "resp_bw.json"
+        resp.write_text(json.dumps({
+            "manifest_sha256": sha,
+            "dispositions": [{
+                "id": "F001",
+                "verdict": "PROVEN_FLOOR",
+                "root_cause": "byte wide floor",
+                "floor_formula": "128 MB / 256 GB/s = 0.5 ms",
+                "evidence": "audit.json",
+            }],
+        }), encoding="utf-8")
+        ok, errs, _ = check_coverage(mf, resp)
+        self.assertFalse(ok, msg="PROVEN_FLOOR wrongly accepted on AUDIT_SMEM_BYTE_WIDE_ACCESS!")
+        self.assertTrue(any("AUDIT_SMEM_BYTE_WIDE_ACCESS" in e for e in errs), msg=str(errs))
+
+    def test_manifest_smem_byte_wide_access_carries_matched_nsys_impact_ms(self) -> None:
+        sys.path.insert(0, str(DIAG.parent))
+        from gpu_diag_lib.triage_manifest import build_manifest
+
+        nsys_stub = {
+            "summary": {"gpu_idle_ms": 0.1, "h2d_calls": 0, "d2h_calls": 0, "pageable_memcpy_calls": 0},
+            "kernels": [{"short_name": "k_hot_bw", "total_ms": 14.5, "pct_kernel_time": 45.0, "calls": 100, "avg_us": 145.0, "grid_max": 32, "block_threads": 128, "regs": 64, "flags": []}],
+        }
+        audit_stub = {
+            "smem_byte_wide_warnings": [{"symbol": "k_hot_bw", "display_name": "k_hot_bw", "lds_byte_ops": 32, "sts_byte_ops": 16, "advice": "pack"}],
+        }
+        mf = build_manifest(nsys_data=nsys_stub, audit_data=audit_stub)
+        bw_f = next(f for f in mf["findings"] if f["category"] == "AUDIT_SMEM_BYTE_WIDE_ACCESS")
+        self.assertGreater(bw_f["impact_ms"], 10.0, msg=f"AUDIT_SMEM_BYTE_WIDE_ACCESS impact_ms stayed 0.0: {bw_f}")
+

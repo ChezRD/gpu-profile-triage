@@ -1,6 +1,7 @@
 """Domain test module: NsysNcuDiffTests."""
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import shutil
@@ -9,6 +10,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.helpers import (
     DIAG,
@@ -1987,6 +1989,62 @@ class NsysNcuDiffTests(GpuDiagTestCase):
             )
             self.assertEqual(chk.returncode, 0, chk.stderr)
             self.assertEqual(chk.stdout.strip(), "ALIVE=0", f"Orphaned process survived inside warm container: {chk.stdout}")
+
+    def test_docker_reap_stale_containers_reaps_stale_sha_pool_container(self) -> None:
+        sys.path.insert(0, str(DIAG.parent))
+        from gpu_diag_lib import docker_tool
+
+        fake_container = {
+            "id": "abc123456789",
+            "full_id": "abc123456789full",
+            "name": "gpu-triage-warm-faial-1000",
+            "running": True,
+            "status": "running",
+            "image": docker_tool.MANAGED_IMAGES["faial"].default_tag,
+            "target": "faial",
+            "role": "pool",
+            "namespace": "",
+            "context_sha256": "old_stale_sha000",
+            "uid_gid": "1000:1000",
+            "mounts": [],
+        }
+        removed_ids: list[str] = []
+
+        with (
+            mock.patch.object(docker_tool, "list_managed_containers", return_value=[fake_container]),
+            mock.patch.object(
+                docker_tool,
+                "inspect_docker_image",
+                side_effect=lambda tag: {"present": True, "image": tag, "context_sha256": "new_fresh_sha999", "size_bytes": 100},
+            ),
+            mock.patch.object(
+                docker_tool,
+                "remove_container_force",
+                side_effect=lambda cid: (removed_ids.append(cid) or True),
+            ),
+        ):
+            res = docker_tool.reap_stale_containers(include_running=False, target="faial")
+
+        self.assertEqual(removed_ids, ["abc123456789full"], msg=f"Stale-SHA pool container was not reaped: {res}")
+        self.assertEqual(res["removed"], ["gpu-triage-warm-faial-1000"])
+        self.assertEqual(res["remaining"], [])
+
+    def test_docker_exec_session_close_unregisters_atexit_callback(self) -> None:
+        sys.path.insert(0, str(DIAG.parent))
+        from gpu_diag_lib.docker_tool import DockerExecSession
+
+        unreg_calls: list[object] = []
+        orig_unreg = atexit.unregister
+        with (
+            mock.patch.object(atexit, "unregister", side_effect=lambda fn: (unreg_calls.append(fn), orig_unreg(fn))),
+            mock.patch("gpu_diag_lib.docker_tool.remove_container_force", return_value=True),
+        ):
+            sess = DockerExecSession(
+                target="faial", image="img", reuse_mode="session", container_id="cid123",
+                container_reused=False, role="session", mounted_roots=[], rw_roots=[], ro_roots=[], owns_container=True,
+            )
+            sess.close()
+        self.assertTrue(unreg_calls, "DockerExecSession.close() did not unregister its atexit handler")
 
 
 

@@ -417,16 +417,23 @@ def build_manifest(
             )
         smem_bw_warns = audit_data.get("smem_byte_wide_warnings") or []
         if smem_bw_warns:
+            ranked_bw: list[tuple[str, float, float, dict[str, Any]]] = []
+            for bw in smem_bw_warns:
+                mkey, tms, pct = _match_nsys_hot(bw)
+                ranked_bw.append((mkey, tms, pct, bw))
+            ranked_bw.sort(key=lambda x: (-x[1], -(int(x[3].get("lds_byte_ops") or 0) + int(x[3].get("sts_byte_ops") or 0))))
+            hot_bw = [x for x in ranked_bw if x[1] > 0.0]
+            bw_imp_ms = _dedup_hot_ms(hot_bw)
             sample_bw = ", ".join(
                 f"{_compact_kname(_audit_display_name(w), 44)}(LDS8={w['lds_byte_ops']},STS8={w['sts_byte_ops']})"
-                for w in smem_bw_warns[:5]
+                for _mk, _tms, _pct, w in (hot_bw or ranked_bw)[:5]
             )
             add(
                 "AUDIT_SMEM_BYTE_WIDE_ACCESS",
                 "HIGH",
-                0.0,
+                bw_imp_ms,
                 f"Byte-wide SMEM LDS.S8/U8/STS.U8 accesses ({len(smem_bw_warns)} kernel(s); 4x lower SMEM BW + sub-word bank conflicts): {sample_bw}",
-                {"kernels": smem_bw_warns[:15]},
+                {"kernels": [w for _mk, _tms, _pct, w in ranked_bw[:15]], "hot_match_count": len(hot_bw)},
             )
 
         imad_warns = imad_warns_raw

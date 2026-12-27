@@ -85,6 +85,51 @@ def _mask_cpp_comments_and_strings(src: str) -> str:
     return "".join(out)
 
 
+def _mask_cpp_comments_only(src: str) -> str:
+    """Replace C++/CUDA `//` and `/* ... */` comments with spaces while preserving string literals, length, and newlines."""
+    n = len(src)
+    out = list(src)
+    i = 0
+    while i < n:
+        ch = src[i]
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            out[i] = " "
+            out[i + 1] = " "
+            i += 2
+            while i < n and src[i] != "\n":
+                out[i] = " "
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            out[i] = " "
+            out[i + 1] = " "
+            i += 2
+            while i < n:
+                if src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    out[i] = " "
+                    out[i + 1] = " "
+                    i += 2
+                    break
+                if src[i] != "\n":
+                    out[i] = " "
+                i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            while i < n:
+                if src[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if src[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        i += 1
+    return "".join(out)
+
+
 def _strip_pp_lines_same_len(masked: str) -> str:
     """Mask preprocessor directive logical lines (`#...` incl. `\\` continuations) with spaces preserving offsets."""
     n = len(masked)

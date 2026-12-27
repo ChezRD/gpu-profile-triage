@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .common import get_work_tmp_root, run_cmd
+from .hygiene_lexer import _mask_cpp_comments_only
 from .hygiene_scanners import (
     _scan_dead_helpers,
     _scan_naming_recommendations,
@@ -188,13 +189,15 @@ def run_hygiene(
                 "snippet": f"LOC={loc} exceeds ceiling {limit}",
             })
 
+        code_lines = _mask_cpp_comments_only(txt).splitlines()
         for idx, ln in enumerate(lines, 1):
             if any(ord(ch) >= 128 for ch in ln):
                 non_ascii_lines.append(idx)
+            code_ln = code_lines[idx - 1] if idx - 1 < len(code_lines) else ""
             stripped = ln.strip()
-            if stripped.startswith("//"):
+            if not code_ln.strip():
                 continue
-            if check_arch_ifdef and is_cu and _ARCH_IFDEF_RE.search(ln):
+            if check_arch_ifdef and is_cu and _ARCH_IFDEF_RE.search(code_ln):
                 arch_lines.append(idx)
                 counts["arch_ifdef_hits"] += 1
                 violations.append({
@@ -205,7 +208,7 @@ def run_hygiene(
                     "snippet": stripped[:120],
                 })
             for rule_id, pat, desc in _STATIC_BANS:
-                if pat.search(ln):
+                if pat.search(code_ln):
                     ban_cnt += 1
                     counts["static_bans"] += 1
                     violations.append({
@@ -258,6 +261,15 @@ def run_hygiene(
     if audit_fn is not None and src_paths:
         aud = audit_fn(None, src_paths, ban_regex)
         counts["ozaki_fp32_boundaries"] = len(aud.get("verified_ozaki_fp32_boundaries") or [])
+        for b in aud.get("source_ban_hits", []):
+            counts["static_bans"] += 1
+            violations.append({
+                "rule": "BAN_REGEX",
+                "severity": "HIGH",
+                "file": b["file"],
+                "line": b["line"],
+                "snippet": f"Matched `--ban-regex` `{ban_regex}` | {b['snippet'][:100]}",
+            })
         for e in aud.get("fp_materialization_errors", []):
             counts["fp_mat_errors"] += 1
             violations.append({
