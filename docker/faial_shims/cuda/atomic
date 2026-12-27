@@ -1,0 +1,120 @@
+#pragma once
+/* Minimal libcu++ <cuda/atomic> shim for Faial static analysis (preserves real *ptr accesses for DRF). */
+#include <stddef.h>
+#include <stdint.h>
+
+namespace cuda {
+
+enum thread_scope {
+  thread_scope_system = 0,
+  thread_scope_device = 1,
+  thread_scope_block = 2,
+  thread_scope_thread = 3
+};
+
+namespace std {
+enum memory_order {
+  memory_order_relaxed = 0,
+  memory_order_consume = 1,
+  memory_order_acquire = 2,
+  memory_order_release = 3,
+  memory_order_acq_rel = 4,
+  memory_order_seq_cst = 5
+};
+}  // namespace std
+
+using std::memory_order;
+using std::memory_order_relaxed;
+using std::memory_order_consume;
+using std::memory_order_acquire;
+using std::memory_order_release;
+using std::memory_order_acq_rel;
+using std::memory_order_seq_cst;
+
+__host__ __device__ __forceinline__ void atomic_thread_fence(
+    memory_order order, thread_scope scope = thread_scope_system) {
+  (void)order;
+  (void)scope;
+}
+
+template <typename T, thread_scope Scope = thread_scope_system>
+class atomic_ref {
+ public:
+  __host__ __device__ __forceinline__ explicit atomic_ref(T& obj) : val_(obj) {}
+  __host__ __device__ __forceinline__ T load(memory_order order = memory_order_seq_cst) const {
+    (void)order;
+    return val_;
+  }
+  __host__ __device__ __forceinline__ void store(T val, memory_order order = memory_order_seq_cst) {
+    (void)order;
+    val_ = val;
+  }
+  __host__ __device__ __forceinline__ T exchange(T val, memory_order order = memory_order_seq_cst) {
+    (void)order;
+    T old = val_;
+    val_ = val;
+    return old;
+  }
+  __host__ __device__ __forceinline__ T fetch_add(T val, memory_order order = memory_order_seq_cst) {
+    (void)order;
+    T old = val_;
+    val_ = old + val;
+    return old;
+  }
+  __host__ __device__ __forceinline__ T fetch_sub(T val, memory_order order = memory_order_seq_cst) {
+    (void)order;
+    T old = val_;
+    val_ = old - val;
+    return old;
+  }
+  __host__ __device__ __forceinline__ bool compare_exchange_strong(
+      T& expected, T desired, memory_order succ = memory_order_seq_cst,
+      memory_order fail = memory_order_seq_cst) {
+    (void)succ;
+    (void)fail;
+    if (val_ == expected) {
+      val_ = desired;
+      return true;
+    }
+    expected = val_;
+    return false;
+  }
+  __host__ __device__ __forceinline__ bool compare_exchange_weak(
+      T& expected, T desired, memory_order succ = memory_order_seq_cst,
+      memory_order fail = memory_order_seq_cst) {
+    return compare_exchange_strong(expected, desired, succ, fail);
+  }
+ private:
+  T val_;
+};
+
+template <typename T, thread_scope Scope = thread_scope_system>
+class atomic {
+ public:
+  __host__ __device__ __forceinline__ atomic() : val_() {}
+  __host__ __device__ __forceinline__ explicit atomic(T v) : val_(v) {}
+  __host__ __device__ __forceinline__ T load(memory_order order = memory_order_seq_cst) const {
+    (void)order;
+    return val_;
+  }
+  __host__ __device__ __forceinline__ void store(T v, memory_order order = memory_order_seq_cst) {
+    (void)order;
+    val_ = v;
+  }
+  __host__ __device__ __forceinline__ T fetch_add(T v, memory_order order = memory_order_seq_cst) {
+    (void)order;
+    T old = val_;
+    val_ = old + v;
+    return old;
+  }
+  __host__ __device__ __forceinline__ T fetch_sub(T v, memory_order order = memory_order_seq_cst) {
+    (void)order;
+    T old = val_;
+    val_ = old - v;
+    return old;
+  }
+ private:
+  T val_;
+};
+
+}  // namespace cuda

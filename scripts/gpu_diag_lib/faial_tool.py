@@ -39,6 +39,7 @@ from .docker_tool import DockerExecSession, acquire_docker_session, run_in_docke
 
 from .faial_ast import (
     _CAT_JSON_SHIM_SH,
+    _EXTRA_BUILTIN_SHIMS_H,
     _FAIAL_COST_UNDEF_VAR_RE,
     _FAIAL_COST_UNKNOWN_CALL_RE,
     _FAIAL_COST_UNKNOWN_READ_RE,
@@ -141,6 +142,18 @@ def run_faial(
         warp_shim_file = work_dir / "faial_warp_shims.h"
         warp_shim_file.write_text(_WARP_SHIMS_CUH, encoding="utf-8")
 
+        extra_shims_dir = work_dir / "faial_extra_shims"
+        extra_shims_dir.mkdir(parents=True, exist_ok=True)
+        builtin_shim_file = extra_shims_dir / "faial_builtin_shims.h"
+        builtin_shim_file.write_text(_EXTRA_BUILTIN_SHIMS_H, encoding="utf-8")
+        # Mirror repo-bundled `<cuda/atomic>` shim into `work_dir` so warm Docker containers pick it up immediately
+        # without requiring an image rebuild.
+        src_cuda_atomic = (DOCKER_DIR / "faial_shims" / "cuda" / "atomic").resolve()
+        if src_cuda_atomic.is_file():
+            dst_cuda_dir = extra_shims_dir / "cuda"
+            dst_cuda_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_cuda_atomic, dst_cuda_dir / "atomic")
+
         actual_target = target.resolve()
         wrapper_used: str | None = None
         if instantiations:
@@ -220,6 +233,7 @@ def run_faial(
                             clang_flags.extend(["-include", str(shim_hdr)])
                 for d in inc_dirs:
                     clang_flags.extend(["-I", str(d)])
+                clang_flags.extend(["-I", str(extra_shims_dir), "-include", str(builtin_shim_file)])
                 clang_flags.extend(["-U__CUDA_ARCH__", f"-D__CUDA_ARCH__={arch_num}"])
                 for df in (defines or []):
                     clang_flags.append(f"-D{df}")

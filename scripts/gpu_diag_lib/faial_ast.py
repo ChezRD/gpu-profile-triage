@@ -177,6 +177,22 @@ _CAT_JSON_SHIM_SH = """#!/bin/sh
 exec cat "$GD_PRECOMPUTED_JSON"
 """
 
+_EXTRA_BUILTIN_SHIMS_H = """\
+#pragma once
+/* Runtime-injected builtin shims for cu-to-json so warm Docker containers avoid undefined-kernel crashes. */
+#include <stddef.h>
+#ifndef __gpu_triage_builtin_memcpy_shimmed
+#define __gpu_triage_builtin_memcpy_shimmed 1
+template <typename DstT, typename SrcT>
+__host__ __device__ __forceinline__ void* __gpu_triage_memcpy_shim(DstT* dst, const SrcT* src, size_t n) {
+  (void)src;
+  (void)n;
+  return (void*)dst;
+}
+#define __builtin_memcpy(dst, src, n) __gpu_triage_memcpy_shim((dst), (src), (n))
+#endif
+"""
+
 
 def _c_div(a: int, b: int) -> int | None:
     if b == 0:

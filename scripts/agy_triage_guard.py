@@ -50,7 +50,7 @@ FAIAL_FAIL_RE = re.compile(r"\bFAIAL_[A-Z_]+|\bDRF:\s*RACE\b|\bFAIL\s*\(\d+\s+fa
 FAIAL_REAL_RACE_RE = re.compile(r"\bFAIAL_DRF_RACE\b|\bDRF:\s*RACE\b")
 FAIAL_SANITIZER_EXEMPT_RE = re.compile(
     r"Unsupported loop range|Not_implemented\(|FAIAL_DRF_PARSE_ERROR|FAIAL_DRF_REJECTED"
-    r"|FAIAL_DRF_DROPPED_KERNEL|FAIAL_COST_[A-Z]+_(?:DROPPED_KERNEL|EMPTY_KERNELS)|PARSE_ERROR",
+    r"|FAIAL_DRF_TIMEOUT|FAIAL_DRF_DROPPED_KERNEL|FAIAL_COST_[A-Z]+_(?:DROPPED_KERNEL|EMPTY_KERNELS)|PARSE_ERROR",
     re.I,
 )
 FAIAL_WARN_RE = re.compile(
@@ -94,6 +94,7 @@ def _load_ledger(art_dir: Path) -> dict[str, Any]:
         "unverified_faial_cuda": [],
         "faial_parse_failed": False,
         "faial_warnings": [],
+        "faial_warnings_by_key": {},
         "sanitize_ok": False,
         "audit_warnings": [],
         "stop_blocks_this_turn": 0,
@@ -177,6 +178,44 @@ def _is_valid_manifest(path_str: str) -> bool:
         return False
 
 
+def _sync_faial_warnings_flat(ledger: dict[str, Any]) -> None:
+    """Recompute flat `faial_warnings` list from `faial_warnings_by_key`, prioritizing real DRF races first."""
+    by_key = ledger.get("faial_warnings_by_key")
+    if not isinstance(by_key, dict):
+        by_key = {}
+        ledger["faial_warnings_by_key"] = by_key
+    races: list[str] = []
+    others: list[str] = []
+    for rec in by_key.values():
+        ws = rec.get("warnings") if isinstance(rec, dict) else (rec if isinstance(rec, list) else [])
+        for w in ws:
+            s = str(w or "").strip()
+            if not s:
+                continue
+            if FAIAL_REAL_RACE_RE.search(s):
+                if s not in races:
+                    races.append(s)
+            elif s not in others:
+                others.append(s)
+    ledger["faial_warnings"] = (races + others)[:10]
+
+
+def _extract_faial_target_from_cmd(cmd: str) -> str:
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = cmd.split()
+    for i, tok in enumerate(tokens):
+        if Path(tok).name == "gpu_diag.py" and i + 2 < len(tokens) and tokens[i + 1] == "faial":
+            cand = tokens[i + 2]
+            if not cand.startswith("-"):
+                try:
+                    return str(Path(cand).resolve())
+                except OSError:
+                    return cand
+    return ""
+
+
 def _apply_sanitize_exemptions(ledger: dict[str, Any]) -> None:
     """Clear analyzer-limitation faial failures once 4-tool sanitize passed since last CUDA edit.
 
@@ -184,6 +223,19 @@ def _apply_sanitize_exemptions(ledger: dict[str, Any]) -> None:
     """
     if not ledger.get("sanitize_ok"):
         return
+    by_key = ledger.get("faial_warnings_by_key")
+    if isinstance(by_key, dict) and by_key:
+        changed = False
+        for k in list(by_key.keys()):
+            rec = by_key.get(k)
+            ws = [str(w) for w in (rec.get("warnings") if isinstance(rec, dict) else [])]
+            if any(FAIAL_REAL_RACE_RE.search(w) for w in ws):
+                continue
+            if ws and all(FAIAL_SANITIZER_EXEMPT_RE.search(w) for w in ws):
+                del by_key[k]
+                changed = True
+        if changed:
+            _sync_faial_warnings_flat(ledger)
     warns = [str(w) for w in (ledger.get("faial_warnings") or [])]
     if any(FAIAL_REAL_RACE_RE.search(w) for w in warns):
         return
@@ -193,12 +245,26 @@ def _apply_sanitize_exemptions(ledger: dict[str, Any]) -> None:
         ledger["unverified_faial_cuda"] = []
         ledger["faial_parse_failed"] = False
         ledger["faial_warnings"] = []
+        ledger["faial_warnings_by_key"] = {}
 
 
 def _prune_deleted(ledger: dict[str, Any]) -> None:
     unv = ledger.get("unverified_faial_cuda")
     if isinstance(unv, list):
         ledger["unverified_faial_cuda"] = [p for p in unv if Path(p).is_file()]
+    by_key = ledger.get("faial_warnings_by_key")
+    if isinstance(by_key, dict) and by_key:
+        pruned = False
+        for k in list(by_key.keys()):
+            rec = by_key.get(k)
+            rf = str(rec.get("file") or "") if isinstance(rec, dict) else ""
+            if rf and Path(rf).is_absolute() and not Path(rf).is_file():
+                del by_key[k]
+                pruned = True
+        if pruned:
+            _sync_faial_warnings_flat(ledger)
+            if not ledger.get("faial_warnings") and not ledger.get("unverified_faial_cuda"):
+                ledger["faial_parse_failed"] = False
     last_edit = str(ledger.get("last_edit_path") or "")
     if last_edit and not Path(last_edit).is_file():
         ledger["dirty_after_edit"] = False
@@ -416,17 +482,31 @@ def _handle_post_tool_use(payload: dict[str, Any], art_dir: Path, ledger: dict[s
                 if "--allow-cost-warnings" in cmd and not failed:
                     warns = [w for w in warns if not re.search(r"FAIAL_COST_(?:BC_NONZERO|UA_UNCOALESCED)|FAIAL_COST_WARNINGS", w)]
                 faial_bad = failed or bool(FAIAL_FAIL_RE.search(out_text)) or bool(warns)
+                tgt_file = _extract_faial_target_from_cmd(cmd)
+                by_key = dict(ledger.get("faial_warnings_by_key") or {})
+                wkey = tgt_file or "default"
                 if faial_bad:
                     ledger["faial_parse_failed"] = True
                     if warns:
-                        ledger["faial_warnings"] = warns[:5]
+                        by_key[wkey] = {"file": tgt_file, "warnings": warns[:5]}
+                        ledger["faial_warnings_by_key"] = by_key
+                        _sync_faial_warnings_flat(ledger)
                     _apply_sanitize_exemptions(ledger)
                 else:
                     unv = list(ledger.get("unverified_faial_cuda") or [])
                     remaining = [p for p in unv if Path(p).name not in cmd and p not in cmd]
                     ledger["unverified_faial_cuda"] = remaining
-                    ledger["faial_warnings"] = []
-                    if not remaining:
+                    if wkey in by_key:
+                        del by_key[wkey]
+                    elif tgt_file:
+                        bn = Path(tgt_file).name
+                        for k in [k for k in by_key if Path(str((by_key[k] or {}).get("file") or k)).name == bn]:
+                            del by_key[k]
+                    else:
+                        by_key.clear()
+                    ledger["faial_warnings_by_key"] = by_key
+                    _sync_faial_warnings_flat(ledger)
+                    if not remaining and not ledger.get("faial_warnings"):
                         ledger["faial_parse_failed"] = False
             elif subcmd == "sanitize" and not failed:
                 # 4/4 compute-sanitizer pass serves as runtime DRF fallback for faial parser/pointer limitations

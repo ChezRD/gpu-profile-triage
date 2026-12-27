@@ -37,6 +37,7 @@ from gpu_diag_lib.cli_format import (  # noqa: E402
     _print_recipes,
     _print_route_sim,
     _print_sanitize,
+    _print_sass_inspect,
     _print_sass_stalls,
     _print_sass_verify,
     _print_sync_check,
@@ -84,7 +85,7 @@ from gpu_diag_lib.ptxas_tool import run_ptxas_matrix  # noqa: E402
 from gpu_diag_lib.recipes_io import load_recipe_index, query_recipes, read_full_recipes  # noqa: E402
 from gpu_diag_lib.route_sim import simulate_router_cache  # noqa: E402
 from gpu_diag_lib.sanitize_tool import run_sanitize  # noqa: E402
-from gpu_diag_lib.sass_verify import list_sass_methods, verify_sass_binary  # noqa: E402
+from gpu_diag_lib.sass_verify import inspect_sass_binary, list_sass_methods, verify_sass_binary  # noqa: E402
 from gpu_diag_lib.sync_tool import run_sync_check  # noqa: E402
 from gpu_diag_lib.triage_manifest import build_manifest, scaffold_response  # noqa: E402
 from gpu_diag_lib.triage_pipeline import run_triage  # noqa: E402
@@ -125,7 +126,14 @@ def main() -> int:
         return 0
 
     if args.cmd == "ncu":
-        data = analyze_ncu(args.inputs, kernel_regex=args.kernel, per_launch=args.per_launch, kv_bytes=args.kv_bytes)
+        raw_m = [x.strip() for x in args.raw_metrics.split(",") if x.strip()] if args.raw_metrics else None
+        data = analyze_ncu(
+            args.inputs,
+            kernel_regex=args.kernel,
+            per_launch=args.per_launch,
+            kv_bytes=args.kv_bytes,
+            raw_metrics=raw_m,
+        )
         if args.out:
             _write_json_with_hint(args.out, data)
         _print_ncu_summary(data, show_all=args.full)
@@ -177,6 +185,9 @@ def main() -> int:
             raw_regex=args.raw_regex,
             launch_count=args.launch_count,
             launch_skip=args.launch_skip,
+            launch_skip_before_match=args.launch_skip_before_match,
+            target_processes=args.target_processes,
+            extra_ncu_args=list(args.extra_ncu_args or []),
             ncu_set=args.ncu_set,
             metrics=args.metrics,
             clock_control=args.clock_control,
@@ -370,6 +381,7 @@ def main() -> int:
             tools=tools,
             kernel_name=args.kernel_name,
             print_limit=args.print_limit,
+            launch_timeout=args.launch_timeout,
             timeout_secs=args.timeout,
             use_gpu_lock=not args.no_gpu_lock,
             gpu_idx=args.gpu,
@@ -463,6 +475,8 @@ def main() -> int:
             section=args.section,
             show_all=args.show_all,
             kernel_regex=args.kernel,
+            as_json=args.as_json,
+            fields=args.fields,
         )
         return 0
 
@@ -610,6 +624,19 @@ def main() -> int:
             _write_json_with_hint(args.out, data)
         _print_sass_verify(data, full=args.full)
         return 0 if data["passed"] else 1
+
+    if args.cmd == "sass-inspect":
+        data = inspect_sass_binary(
+            args.binary,
+            kernel_regex=args.kernel,
+            grep_regex=args.grep,
+            context_lines=args.context,
+            resources_only=args.resources_only,
+        )
+        if args.out:
+            _write_json_with_hint(args.out, data)
+        _print_sass_inspect(data, top=args.top, full=args.full)
+        return 0
 
     if args.cmd == "kb-lint":
         data = lint_kb(

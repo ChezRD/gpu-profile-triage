@@ -8,8 +8,32 @@ from .parsing import SKILL_DIR
 from .ptxas_tool import DEFAULT_RUNGS
 
 
+class _GpuDiagArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that cleanly accepts dash-prefixed values after `--extra` / `--extra-ncu-arg`."""
+
+    def parse_known_args(self, args=None, namespace=None):  # type: ignore[override]
+        if args is None:
+            import sys
+            args = sys.argv[1:]
+        norm: list[str] = []
+        i = 0
+        raw = list(args)
+        while i < len(raw):
+            tok = raw[i]
+            if tok == "--":
+                norm.extend(raw[i:])
+                break
+            if tok in ("--extra", "--extra-ncu-arg") and i + 1 < len(raw) and raw[i + 1].startswith("-"):
+                norm.append(f"{tok}={raw[i + 1]}")
+                i += 2
+                continue
+            norm.append(tok)
+            i += 1
+        return super().parse_known_args(norm, namespace)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Universal GPU profiler triage & 100%% coverage gate CLI.")
+    ap = _GpuDiagArgumentParser(description="Universal GPU profiler triage & 100%% coverage gate CLI.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_ns = sub.add_parser("nsys", help="Exhaustively analyze .nsys-rep or .sqlite trace.")
@@ -32,6 +56,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_nc.add_argument("--kernel", type=str, default=None)
     p_nc.add_argument("--per-launch", action="store_true")
     p_nc.add_argument("--kv-bytes", type=float, default=None, help="Theoretical single-pass KV bytes for exact KV_GQA_MULTI_READ (>1.5x) detection.")
+    p_nc.add_argument("--raw-metrics", type=str, default=None, help="Comma-separated metric name substrings/regexes to extract from raw/details NCU counters.")
     p_nc.add_argument("--full", action="store_true", help="Print full fix hints and NCU rule descriptions instead of compact 2-line digest.")
 
     p_nscap = sub.add_parser("nsys-capture", help="Clock-locked nsys capture (--cuda-graph-trace=node, --best-of N) with automatic JSON analysis.")
@@ -63,6 +88,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_cap.add_argument("--raw-regex", action="store_true", help="Pass `-k` straight through to `ncu -k regex:<k>` without template auto-translation.")
     p_cap.add_argument("-c", "--launch-count", type=int, default=1)
     p_cap.add_argument("-s", "--launch-skip", type=int, default=None)
+    p_cap.add_argument("--launch-skip-before-match", type=int, default=None, help="Forward `--launch-skip-before-match N` to `ncu`.")
+    p_cap.add_argument("--target-processes", choices=["application-only", "all"], default=None, help="Forward `--target-processes` to `ncu`.")
+    p_cap.add_argument("--extra-ncu-arg", "--extra", dest="extra_ncu_args", action="append", default=[], help="Repeatable raw flag forwarded to `ncu` (use `--extra-ncu-arg=--flag=val`).")
     p_cap.add_argument("--set", dest="ncu_set", type=str, default="full")
     p_cap.add_argument("--metrics", type=str, default=None, help="Optional metric list instead of `--set` (faster targeted probe).")
     p_cap.add_argument("--clock-control", type=str, default="none")
@@ -77,7 +105,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_au = sub.add_parser("audit", help="Audit binary (cuobjdump STACK=0) and CUDA source (Pure-INT FP materialization gate, bans, dead kernels).")
     p_au.add_argument("--binary", type=Path, default=None)
-    p_au.add_argument("--src-dir", type=Path, nargs="+", default=None, help="One or more source directories or CUDA files to audit.")
+    p_au.add_argument("--src-dir", "--src", dest="src_dir", type=Path, nargs="+", default=None, help="One or more source directories or CUDA files to audit.")
     p_au.add_argument("--ban-regex", type=str, default=None)
     p_au.add_argument("--strict-int", action="store_true", help="Fail closed (exit 1) if any mutable FP16/FP32 materialization, spill, or ban hit is found.")
     p_au.add_argument("--allow-warnings", action="store_true", help="Exit 0 instead of exit 2 when only SASS IMAD/MUFU warnings are present (hard --strict-int failures still exit 1).")
@@ -106,6 +134,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_sh.add_argument("--kernel", type=str, default=None, help="Regex filter on kernel name (for ncu / sass-stalls)")
     p_sh.add_argument("--section", type=str, default=None, help="Optional section selector (e.g. `all` to expand all rules/tables)")
     p_sh.add_argument("--all", "--full", action="store_true", dest="show_all", help="Expand full untruncated entries, rule descriptions, fixes, and sub-tables")
+    p_sh.add_argument("--json", "--summary-json", action="store_true", dest="as_json", help="Emit JSON output (optionally projected with `--fields`).")
+    p_sh.add_argument("--fields", type=str, default=None, help="Comma-separated dot-paths to extract when using `show --json`, e.g. `summary.max_reg,pure_int_gate_passed`.")
 
     p_cv = sub.add_parser("check-coverage", help="Fail-closed 100%% coverage gate verifying every F001..F0NN has a disposition.")
     p_cv.add_argument("manifest", type=Path)
@@ -113,6 +143,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_cv.add_argument("--headroom", type=Path, default=None, help="Optional diag_headroom.json to enforce anti-rubber-stamp against CONTINUE/FALSE_SATURATION.")
     p_cv.add_argument("--prev-manifest", type=Path, default=None, help="Optional prior diag_manifest.json to enforce NCU coverage continuity (forbids silently dropping --ncu).")
     p_cv.add_argument("--out", "--json-out", dest="out", type=Path, default=None, help="Optional JSON output path (kind=coverage, directly consumable by proof-packet --coverage).")
+    p_cv.add_argument("--full", action="store_true")
 
     p_df = sub.add_parser("diff", help="Compare two nsys/ncu JSON dumps (or a multi-context --matrix) and fail on regressions.")
     p_df.add_argument("before", type=Path, nargs="?", default=None)
@@ -124,6 +155,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_df.add_argument("--matrix", nargs="+", default=None, help="Multi-context pairs: 4K=b4.json:a4.json 16K=b16.json:a16.json")
     p_df.add_argument("--max-regress-pct", type=float, default=3.0)
     p_df.add_argument("--out", "--json-out", dest="out", type=Path, default=None)
+    p_df.add_argument("--full", action="store_true")
 
     sub.add_parser("env-check", help="Verify quiet GPU box (clocks, P-state, active processes, nvtop pollers, THP, perf_event_paranoid).")
 
@@ -138,8 +170,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_cf.add_argument("--decode-pos", type=float, default=None, help="Context position (in same units as --nsys x values) for matching --short-prompt-long-decode.")
     p_cf.add_argument("--allow-flat-sweep", action="store_true", help="Do not exit 1 when --nsys traces have identical launches/grids and flat timing (for genuinely O(1) benchmarks).")
 
-    p_rc = sub.add_parser("recipes", help="Search (BM25 full-text or regex), filter, or read full markdown cards from the 366-recipe index.")
-    p_rc.add_argument("--read", nargs="+", default=None, help="Print full markdown text of one or more recipe IDs")
+    p_rc = sub.add_parser("recipes", help="Search (BM25 full-text or regex), filter, or read full markdown cards from the recipe KB index.")
+    p_rc.add_argument("--read", "--id", "--show", dest="read", nargs="+", default=None, help="Print full markdown text of one or more recipe IDs")
     p_rc.add_argument("--search", type=str, default=None, help="BM25 full-text search across metadata + full markdown bodies of all recipes")
     p_rc.add_argument("--op", type=str, default=None, help="Filter by op substring (e.g. attention, gemm, rmsnorm, gdn, moe, e2e)")
     p_rc.add_argument("--bottleneck", type=str, default=None, help="Filter by bottleneck substring (e.g. memory-bandwidth, host-sync, launch-overhead)")
@@ -147,8 +179,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_rc.add_argument("--verdict", type=str, default=None, help="Filter by verdict: WIN | CONDITIONAL | ANTI (comma-separated)")
     p_rc.add_argument("--source", type=str, default=None, help="Filter by source: core | kb")
     p_rc.add_argument("--query", type=str, default=None, help="Regex search across id/op/bottleneck/hook")
-    p_rc.add_argument("--top", type=int, default=25)
+    p_rc.add_argument("--top", "--limit", dest="top", type=int, default=25)
     p_rc.add_argument("--json", action="store_true", dest="as_json")
+    p_rc.add_argument("--full", action="store_true")
 
     p_hr = sub.add_parser("headroom", help="Build conserved 4-bucket headroom ledger (physical_floor + kernel_excess + idle + unattributed == ref) & detect GPU-busy 99%% false saturation.")
     p_hr.add_argument("--nsys", type=Path, required=True)
@@ -160,6 +193,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_hr.add_argument("--rounds", type=int, default=None)
     p_hr.add_argument("--constraint-tax-pct", type=float, default=0.0)
     p_hr.add_argument("--out", "--json-out", dest="out", type=Path, default=None)
+    p_hr.add_argument("--full", action="store_true")
 
     p_ad = sub.add_parser("advise", help="Generate deduplicated action plan, ANTI trap warnings, and CONTINUE/DIAGNOSE/PIVOT/STOP verdict.")
     p_ad.add_argument("input", type=Path, help="Path to diag_manifest.json, diag_nsys.json, diag_ncu.json, or diag_audit.json")
@@ -272,6 +306,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_san.add_argument("--tools", type=str, default="memcheck,initcheck,racecheck,synccheck")
     p_san.add_argument("--kernel-name", type=str, default=None)
     p_san.add_argument("--print-limit", type=int, default=20)
+    p_san.add_argument("--launch-timeout", type=int, default=60, help="Per-kernel launch timeout in seconds passed to compute-sanitizer (default: 60).")
     p_san.add_argument("--timeout", type=int, default=180)
     p_san.add_argument("--no-gpu-lock", action="store_true", help="Disable cross-process fcntl GPU lock.")
     p_san.add_argument("--gpu", type=int, default=0, help="GPU index for cross-process lock (default: 0).")
@@ -331,6 +366,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_sv.add_argument("--list-methods", action="store_true", help="List all built-in SASS verification method IDs and exit.")
     p_sv.add_argument("--out", "--json-out", dest="out", type=Path, default=None)
     p_sv.add_argument("--full", action="store_true")
+
+    p_si = sub.add_parser("sass-inspect", help="Inspect per-kernel SASS resources (REG/STACK/SMEM), opcode histogram, and filtered SASS snippets.")
+    p_si.add_argument("binary", type=Path, help="Compiled CUDA executable, .so, or .cubin.")
+    p_si.add_argument("--kernel", type=str, default=None, help="Regex filter on mangled/demangled kernel function name.")
+    p_si.add_argument("--grep", type=str, default=None, help="Optional regex filter to extract matching SASS lines with context.")
+    p_si.add_argument("--context", type=int, default=2, help="Context instructions before/after each --grep match (default: 2).")
+    p_si.add_argument("--resources-only", action="store_true", help="Only parse `--dump-resource-usage` without disassembling full SASS.")
+    p_si.add_argument("--top", "--limit", dest="top", type=int, default=25)
+    p_si.add_argument("--out", "--json-out", dest="out", type=Path, default=None)
+    p_si.add_argument("--full", action="store_true")
 
     p_kbl = sub.add_parser("kb-lint", help="Fail-closed integrity linter across recipes-index.md, recipe cards, cross-links, leaks, and doc counts.")
     p_kbl.add_argument("--skill-dir", type=Path, default=SKILL_DIR)

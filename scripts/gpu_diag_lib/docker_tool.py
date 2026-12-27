@@ -331,7 +331,12 @@ def reap_stale_containers(
     expected_shas: dict[str, str] = {}
     for t in VALID_TARGETS:
         try:
-            expected_shas[t] = compute_context_sha(t, docker_dir=docker_dir)
+            # Compare running pool containers against the currently built image's context SHA
+            # (fallback to local context SHA only when image label is missing) so editing a shim
+            # before running `docker build` does not cause infinite pool teardown/respawn churn.
+            img_info = inspect_docker_image(MANAGED_IMAGES[t]["default_tag"])
+            img_sha = (img_info or {}).get("context_sha256")
+            expected_shas[t] = str(img_sha) if img_sha else compute_context_sha(t, docker_dir=docker_dir)
         except Exception:
             pass
 

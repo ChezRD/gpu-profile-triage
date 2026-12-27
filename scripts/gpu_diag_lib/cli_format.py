@@ -203,6 +203,9 @@ def _print_ncu_summary(data: dict[str, Any], top: int = 25, show_all: bool = Fal
                 parts.append("rules: " + ", ".join(r_tags))
             if parts:
                 print("      " + " | ".join(parts))
+        if k.get("raw_metrics"):
+            rm_items = ", ".join(f"{rk}={rv}" for rk, rv in list(k["raw_metrics"].items())[: (50 if show_all else 8)])
+            print(f"      raw_metrics: {rm_items}")
 
 
 def _print_audit_summary(data: dict[str, Any], top: int = 15, full: bool = False, kernel_regex: str | None = None) -> None:
@@ -855,6 +858,63 @@ def _print_triage(data: dict[str, Any], full: bool = False) -> None:
         print(f"  Read recipes:     python3 gpu_diag.py recipes --read {top_ids}")
 
 
+def _print_sass_inspect(data: dict[str, Any], top: int = 25, full: bool = False) -> None:
+    funcs = data.get("functions") or []
+    eff_top = 10_000 if full else top
+    print(
+        f"SASS Inspect: {data.get('binary')} | matched={data.get('matched_function_count', len(funcs))} function(s)"
+        + (f" | kernel={data['kernel_regex']}" if data.get("kernel_regex") else "")
+        + (f" | grep={data['grep_regex']}" if data.get("grep_regex") else "")
+    )
+    for fn in funcs[:eff_top]:
+        kn = fn["demangled"] if full else _compact_kname(fn["demangled"], 72)
+        regs = fn.get("regs")
+        stk = fn.get("stack_bytes")
+        smem = fn.get("smem_bytes")
+        bar = fn.get("barriers")
+        insns = fn.get("insn_count")
+        res_s = (
+            f"reg={regs if regs is not None else '?'} stk={stk if stk is not None else '?'}B "
+            f"smem={smem if smem is not None else '?'}B bar={bar if bar is not None else '?'}"
+            + (f" insns={insns}" if insns is not None else "")
+        )
+        print(f"  {kn} | {res_s}")
+        ops = {k: v for k, v in (fn.get("opcodes") or {}).items() if v}
+        if ops:
+            op_s = " ".join(f"{k}={v}" for k, v in sorted(ops.items(), key=lambda kv: (-kv[1], kv[0]))[: (30 if full else 12)])
+            print(f"    opcodes: {op_s}")
+        gmatches = fn.get("grep_matches") or []
+        if gmatches:
+            lim = 200 if full else 30
+            for gm in gmatches[:lim]:
+                mark = ">" if gm.get("is_match") else " "
+                print(f"    {mark} [{gm['index']:4d}] {gm['address']} {gm['line']}")
+            if len(gmatches) > lim:
+                print(f"    ... (+{len(gmatches) - lim} more matched/context lines; pass --full)")
+    if not full and len(funcs) > eff_top:
+        print(f"  ... (+{len(funcs) - eff_top} more functions; pass --full or --top N)")
+
+
+def _project_dot_fields(data: dict[str, Any], fields_csv: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for raw_f in fields_csv.split(","):
+        f = raw_f.strip()
+        if not f:
+            continue
+        cur: Any = data
+        ok = True
+        for part in f.split("."):
+            if isinstance(cur, dict) and part in cur:
+                cur = cur[part]
+            elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
+                cur = cur[int(part)]
+            else:
+                ok = False
+                break
+        out[f] = cur if ok else None
+    return out
+
+
 def _show_json_report(
     path: Path,
     top: int = 25,
@@ -863,8 +923,14 @@ def _show_json_report(
     section: str | None = None,
     show_all: bool = False,
     kernel_regex: str | None = None,
+    as_json: bool = False,
+    fields: str | None = None,
 ) -> None:
     data = _load_json_report(path)
+    if as_json or fields:
+        payload = _project_dot_fields(data, fields) if fields else data
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
     kind = data.get("kind")
     if not kind and "findings" in data and "manifest_sha256" in data:
         kind = "manifest"
@@ -908,6 +974,8 @@ def _show_json_report(
         _print_triage(data, full=expand_all)
     elif kind == "sass_verify":
         _print_sass_verify(data, full=expand_all)
+    elif kind == "sass_inspect":
+        _print_sass_inspect(data, top=eff_top, full=expand_all)
     elif kind == "kb_lint":
         _print_kb_lint(data, full=expand_all)
     elif kind == "route_sim":

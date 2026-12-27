@@ -674,6 +674,9 @@ def capture_ncu(
     raw_regex: bool = False,
     launch_count: int = 1,
     launch_skip: int | None = None,
+    launch_skip_before_match: int | None = None,
+    target_processes: str | None = None,
+    extra_ncu_args: list[str] | None = None,
     ncu_set: str = "full",
     metrics: str | None = None,
     clock_control: str = "none",
@@ -723,6 +726,14 @@ def capture_ncu(
     ])
     if launch_skip is not None:
         argv.extend(["-s", str(launch_skip)])
+    if launch_skip_before_match is not None:
+        argv.extend(["--launch-skip-before-match", str(launch_skip_before_match)])
+    if target_processes:
+        argv.extend(["--target-processes", str(target_processes)])
+    for raw_arg in (extra_ncu_args or []):
+        s_arg = str(raw_arg).strip()
+        if s_arg:
+            argv.append(s_arg)
     argv.extend(["-c", str(launch_count)])
     if kill_target:
         # Stop the target cleanly right after capturing `launch_count` launches so long benchmarks don't hang under NCU.
@@ -942,6 +953,7 @@ def analyze_ncu(
     kernel_regex: str | None = None,
     per_launch: bool = False,
     kv_bytes: float | None = None,
+    raw_metrics: list[str] | None = None,
 ) -> dict[str, Any]:
     raw_paths = [input_paths] if isinstance(input_paths, Path) else list(input_paths)
     if not raw_paths:
@@ -1010,11 +1022,12 @@ def analyze_ncu(
     else:
         final_ents = [{**e, "launches": 1} for e in grouped.values()]
 
+    rm_pats = [re.compile(p, re.I) for p in (raw_metrics or []) if str(p).strip()]
     kernels_out: list[dict[str, Any]] = []
     for ent in final_ents:
         ent["ncu_rules"].sort(key=lambda x: -(x["est_speedup_pct"] or 0.0))
         ent["diagnoses"] = _classify_ncu_kernel(ent, theoretical_kv_bytes=kv_bytes)
-        kernels_out.append({
+        k_obj: dict[str, Any] = {
             "launch_id": ent["launch_id"],
             "launches": ent["launches"],
             "source_file": ent["source_file"],
@@ -1029,7 +1042,14 @@ def analyze_ncu(
             "headline": ent["headline"],
             "diagnoses": ent["diagnoses"],
             "ncu_rules": ent["ncu_rules"][:8],
-        })
+        }
+        if rm_pats:
+            k_obj["raw_metrics"] = {
+                mk: mv
+                for mk, mv in sorted(ent["metrics"].items())
+                if any(rp.search(mk) for rp in rm_pats)
+            }
+        kernels_out.append(k_obj)
 
     kernels_out.sort(key=lambda x: -(x["headline"]["duration_us"] or 0.0))
     return {

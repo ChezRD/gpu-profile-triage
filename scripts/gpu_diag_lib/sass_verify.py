@@ -390,3 +390,225 @@ def list_sass_methods(signatures_path: Path | None = None) -> list[dict[str, Any
         }
         for k, v in sorted(sigs.items())
     ]
+
+
+_RES_FUNC_RE = re.compile(r"^\s*Function\s+(\S+)\s*:\s*$")
+_RES_KV_RE = re.compile(r"\b(REG|STACK|SHARED|LOCAL|BAR|BARRIERS):(\d+)\b")
+_RES_CMEM_RE = re.compile(r"\bCONSTANT\[\d+\]:(\d+)\b")
+_SASS_ADDR_INSN_RE = re.compile(r"^\s*/\*([0-9a-fA-F]+)\*/\s+(.*)$")
+
+_OPCODE_BUCKETS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("IMMA", re.compile(r"\bIMMA\b")),
+    ("BMMA", re.compile(r"\bBMMA\b")),
+    ("HMMA", re.compile(r"\bHMMA\b")),
+    ("QMMA", re.compile(r"\bQ(?:G)?MMA\b|\bWGMMA\b|\bUMMA\b")),
+    ("IDP", re.compile(r"\bIDP\.4A\b")),
+    ("FFMA", re.compile(r"\bFFMA\b")),
+    ("FADD_FMUL", re.compile(r"\bF(?:ADD|MUL|SET|MNMX)\b")),
+    ("IMAD_WIDE_HI", re.compile(r"\bIMAD\.(?:WIDE|HI)\b")),
+    ("IADD3_IMAD", re.compile(r"\b(?:IADD3|IMAD(?:\.(?!WIDE|HI)))\b")),
+    ("BIT_PACK", re.compile(r"\b(?:LOP3|PRMT|SHF|SGXT|LEA)\b")),
+    ("MUFU", re.compile(r"\bMUFU\b")),
+    ("CVT_FP_INT", re.compile(r"\b(?:F2I|I2F|F2IP|I2FP)\b")),
+    ("LDG", re.compile(r"\bLDG(?:\.|\b)")),
+    ("STG", re.compile(r"\bSTG(?:\.|\b)")),
+    ("LDS", re.compile(r"\bLDS(?:\.|\b)")),
+    ("STS", re.compile(r"\bSTS(?:\.|\b)")),
+    ("LDSM", re.compile(r"\b(?:LDSM|STSM|MOVM)\b")),
+    ("LDGSTS", re.compile(r"\b(?:LDGSTS|UTMALDG|UTMASTG)\b")),
+    ("STL", re.compile(r"\bSTL(?:\.|\b)")),
+    ("LDL", re.compile(r"\bLDL(?:\.|\b)")),
+    ("SHFL", re.compile(r"\bSHFL\b")),
+    ("WARP_COLL", re.compile(r"\b(?:REDUX|VOTE|MATCH)\b")),
+    ("BAR", re.compile(r"\bBAR(?:\.|\b)")),
+    ("WARPSYNC_BSSY", re.compile(r"\b(?:WARPSYNC|BSSY|BSYNC)\b")),
+    ("ATOM_RED", re.compile(r"\b(?:ATOM|RED)(?:G|S)?(?:\.|\b)")),
+    ("CALL_RET", re.compile(r"\b(?:CALL|RET)\b")),
+    ("CCTL_MEMBAR", re.compile(r"\b(?:CCTL|MEMBAR)\b")),
+)
+
+
+def _parse_resource_usage(res_text: str) -> dict[str, dict[str, int]]:
+    """Parse `cuobjdump --dump-resource-usage` into `{mangled_name: {regs, stack_bytes, smem_bytes, local_bytes, cmem_bytes, barriers}}`."""
+    out: dict[str, dict[str, int]] = {}
+    cur: str | None = None
+    for ln in res_text.splitlines():
+        mf = _RES_FUNC_RE.match(ln)
+        if mf:
+            cur = mf.group(1)
+            out[cur] = {"regs": 0, "stack_bytes": 0, "smem_bytes": 0, "local_bytes": 0, "cmem_bytes": 0, "barriers": 0}
+            continue
+        if cur is None:
+            continue
+        if ln.strip().startswith("Common:") or ln.strip().startswith("Resource usage:"):
+            cur = None
+            continue
+        rec = out[cur]
+        for k, v in _RES_KV_RE.findall(ln):
+            iv = int(v)
+            if k == "REG":
+                rec["regs"] = iv
+            elif k == "STACK":
+                rec["stack_bytes"] = iv
+            elif k == "SHARED":
+                rec["smem_bytes"] = iv
+            elif k == "LOCAL":
+                rec["local_bytes"] = iv
+            elif k in ("BAR", "BARRIERS"):
+                rec["barriers"] = iv
+        cm = sum(int(v) for v in _RES_CMEM_RE.findall(ln))
+        if cm:
+            rec["cmem_bytes"] += cm
+    return out
+
+
+def _parse_sass_functions_with_addrs(sass_text: str) -> list[dict[str, Any]]:
+    matches = list(_FUNC_HDR_RE.finditer(sass_text))
+    if not matches:
+        return []
+    raw_names = [m.group(1) for m in matches]
+    demangled = _demangle_names(raw_names)
+    funcs: list[dict[str, Any]] = []
+    for idx, m in enumerate(matches):
+        start = m.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(sass_text)
+        block = sass_text[start:end]
+        insns: list[tuple[str, str]] = []
+        for ln in block.splitlines():
+            mi = _SASS_ADDR_INSN_RE.match(ln)
+            if mi:
+                insns.append((mi.group(1), mi.group(2).strip()))
+        raw_name = m.group(1)
+        funcs.append({
+            "mangled": raw_name,
+            "demangled": demangled.get(raw_name, raw_name),
+            "insns": insns,
+        })
+    return funcs
+
+
+def inspect_sass_binary(
+    binary_path: Path,
+    *,
+    kernel_regex: str | None = None,
+    grep_regex: str | None = None,
+    context_lines: int = 2,
+    resources_only: bool = False,
+    sass_text_override: str | None = None,
+    resource_text_override: str | None = None,
+) -> dict[str, Any]:
+    """Inspect per-kernel SASS resources, opcode histograms, and optional filtered SASS snippets."""
+    if resource_text_override is not None:
+        res_text = resource_text_override
+    else:
+        if not binary_path.is_file():
+            raise RuntimeError(f"Binary/cubin/fatbin not found: {binary_path}")
+        r_res = run_cuobjdump(binary_path, ["--dump-resource-usage"], timeout=120)
+        res_text = r_res.stdout or "" if r_res.returncode == 0 else ""
+
+    res_map = _parse_resource_usage(res_text)
+
+    if resources_only and sass_text_override is None and not grep_regex:
+        all_names = list(res_map.keys())
+        dem_map = _demangle_names(all_names)
+        kpat = re.compile(kernel_regex, re.I) if kernel_regex else None
+        funcs_out: list[dict[str, Any]] = []
+        for raw_name in all_names:
+            dem = dem_map.get(raw_name, raw_name)
+            if kpat and not (kpat.search(raw_name) or kpat.search(dem)):
+                continue
+            rc = res_map[raw_name]
+            funcs_out.append({
+                "mangled": raw_name,
+                "demangled": dem,
+                "insn_count": None,
+                **rc,
+                "opcodes": {},
+                "grep_matches": [],
+            })
+        if kernel_regex and not funcs_out:
+            raise RuntimeError(
+                f"Kernel regex `{kernel_regex}` matched 0 functions in `{binary_path}`."
+            )
+        return {
+            "kind": "sass_inspect",
+            "binary": str(binary_path),
+            "kernel_regex": kernel_regex,
+            "grep_regex": grep_regex,
+            "resources_only": True,
+            "matched_function_count": len(funcs_out),
+            "functions": funcs_out,
+        }
+
+    if sass_text_override is not None:
+        sass_text = sass_text_override
+    else:
+        if not binary_path.is_file():
+            raise RuntimeError(f"Binary/cubin/fatbin not found: {binary_path}")
+        r_sass = run_cuobjdump(binary_path, ["--dump-sass"], timeout=120)
+        if r_sass.returncode != 0:
+            raise RuntimeError(f"cuobjdump --dump-sass failed: {(r_sass.stderr or r_sass.stdout).strip()[:400]}")
+        sass_text = r_sass.stdout or ""
+
+    all_funcs = _parse_sass_functions_with_addrs(sass_text)
+    if not all_funcs:
+        raise RuntimeError(
+            f"No SASS functions found in `{binary_path}` (ensure it contains CUDA cubin code, not PTX-only)."
+        )
+
+    if kernel_regex:
+        kpat = re.compile(kernel_regex, re.I)
+        funcs = [f for f in all_funcs if kpat.search(f["mangled"]) or kpat.search(f["demangled"])]
+        if not funcs:
+            avail = [f["demangled"] for f in all_funcs[:12]]
+            raise RuntimeError(
+                f"Kernel regex `{kernel_regex}` matched 0 SASS functions in `{binary_path}`. "
+                f"Available: {avail}"
+            )
+    else:
+        funcs = all_funcs
+
+    gpat = re.compile(grep_regex, re.I) if grep_regex else None
+    ctx_n = max(0, int(context_lines))
+    funcs_out = []
+    for f in funcs:
+        insns: list[tuple[str, str]] = f["insns"]
+        insn_text = "\n".join(txt for _, txt in insns)
+        opcodes = {name: len(pat.findall(insn_text)) for name, pat in _OPCODE_BUCKETS}
+        grep_matches: list[dict[str, Any]] = []
+        if gpat is not None:
+            hit_idxs = {i for i, (_, txt) in enumerate(insns) if gpat.search(txt)}
+            include_idxs: set[int] = set()
+            for hi in hit_idxs:
+                for j in range(max(0, hi - ctx_n), min(len(insns), hi + ctx_n + 1)):
+                    include_idxs.add(j)
+            for j in sorted(include_idxs):
+                addr, txt = insns[j]
+                grep_matches.append({
+                    "index": j,
+                    "address": f"0x{addr}",
+                    "is_match": j in hit_idxs,
+                    "line": txt,
+                })
+        rc = res_map.get(
+            f["mangled"],
+            {"regs": None, "stack_bytes": None, "smem_bytes": None, "local_bytes": None, "cmem_bytes": None, "barriers": None},
+        )
+        funcs_out.append({
+            "mangled": f["mangled"],
+            "demangled": f["demangled"],
+            "insn_count": len(insns),
+            **rc,
+            "opcodes": opcodes,
+            "grep_matches": grep_matches,
+        })
+
+    return {
+        "kind": "sass_inspect",
+        "binary": str(binary_path),
+        "kernel_regex": kernel_regex,
+        "grep_regex": grep_regex,
+        "resources_only": False,
+        "matched_function_count": len(funcs_out),
+        "functions": funcs_out,
+    }

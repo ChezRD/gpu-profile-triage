@@ -106,6 +106,18 @@ __device__ float __exp10f(float x);
 __device__ float __tanf(float x);
 __device__ bool isfinite(float x);
 __device__ bool isfinite(double x);
+__host__ __device__ __forceinline__ float __gpu_triage_fmaxf(float a, float b) { return a > b ? a : b; }
+__host__ __device__ __forceinline__ float __gpu_triage_fminf(float a, float b) { return a < b ? a : b; }
+#ifndef __gpu_triage_builtin_memcpy_shimmed
+#define __gpu_triage_builtin_memcpy_shimmed 1
+template <typename DstT, typename SrcT>
+__host__ __device__ __forceinline__ void* __gpu_triage_memcpy_shim(DstT* dst, const SrcT* src, size_t n) {
+  (void)src;
+  (void)n;
+  return (void*)dst;
+}
+#define __builtin_memcpy(dst, src, n) __gpu_triage_memcpy_shim((dst), (src), (n))
+#endif
 
 __host__ __device__ unsigned short __half_as_ushort(__half h);
 __host__ __device__ __half __ushort_as_half(unsigned short u);
