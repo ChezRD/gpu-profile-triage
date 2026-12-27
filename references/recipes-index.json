@@ -1067,7 +1067,7 @@
       "verdict": "ANTI",
       "source": "kb",
       "rel_path": "recipes/exact-page-mass-oracle-closes-q4-sparsity.md",
-      "hook": "An exact zero-cost page-mass oracle yields 0/184 feasible points for page>=16 Q4-shared sparsity—even the tightest greedy top-p99 shared list requires 67.42% payload density before any index overhead (exceeding the 65% headroom ceiling), while the best <=65% point suffers 2.67% max rel-L2 error."
+      "hook": "An exact zero-cost page-mass oracle yields 0/184 feasible points for page>=16 Q4-shared sparsity\u2014even the tightest greedy top-p99 shared list requires 67.42% payload density before any index overhead (exceeding the 65% headroom ceiling), while the best <=65% point suffers 2.67% max rel-L2 error."
     },
     {
       "id": "exact-row-local-producer-consumer-fusion",
@@ -1599,7 +1599,7 @@
       "verdict": "CONDITIONAL",
       "source": "kb",
       "rel_path": "recipes-metal/mlx-cache-limit-bounds-reuse-not-residency.md",
-      "hook": "Capping a GPU runtime's allocator cache limit (e.g., 1 GiB) bounds only freed reusable buffers held in the allocator pool—not live tensor residency, total process RSS, or external NPU/coprocessor allocations—and shows host- and workload-sensitive latency variance that cannot be generalized across devices."
+      "hook": "Capping a GPU runtime's allocator cache limit (e.g., 1 GiB) bounds only freed reusable buffers held in the allocator pool\u2014not live tensor residency, total process RSS, or external NPU/coprocessor allocations\u2014and shows host- and workload-sensitive latency variance that cannot be generalized across devices."
     },
     {
       "id": "mlx-commit-policy-helps-only-long-context",
@@ -1679,7 +1679,7 @@
       "verdict": "CONDITIONAL",
       "source": "kb",
       "rel_path": "recipes-metal/mlx-lazy-node-construction-is-not-submission.md",
-      "hook": "In lazy-graph GPU runtimes, building graph nodes in host code order does not submit GPU work—explicit asynchronous submission before a host scalar drain is required to overlap execution (e.g., constructing 16K chunk-logits nodes measured -7.54 ms noise until explicit submission exposed their real +1906.80 ms / +14.21% cost, while async-submitting step t+1 before step t's host drain unlocked overlap); however, adding async boundaries around bandwidth-heavy Q4 dequantize-to-BF16 blocks does not win across all sequence lengths due to fence and memory-contention costs."
+      "hook": "In lazy-graph GPU runtimes, building graph nodes in host code order does not submit GPU work\u2014explicit asynchronous submission before a host scalar drain is required to overlap execution (e.g., constructing 16K chunk-logits nodes measured -7.54 ms noise until explicit submission exposed their real +1906.80 ms / +14.21% cost, while async-submitting step t+1 before step t's host drain unlocked overlap); however, adding async boundaries around bandwidth-heavy Q4 dequantize-to-BF16 blocks does not win across all sequence lengths due to fence and memory-contention costs."
     },
     {
       "id": "mlx-padded-batch-retains-m1-projection-reduction",
@@ -2036,7 +2036,7 @@
       "verdict": "ANTI",
       "source": "kb",
       "rel_path": "recipes-metal/prompt-lookup-speculation-acceptance-floor.md",
-      "hook": "Prompt n-gram lookup on greedy document continuation yields only 1.085, 1.103, and 1.280 effective tokens per target forward at 1K, 4K, and 16K contexts—too low to amortize multi-token verification, lookup, and KV rollback overhead."
+      "hook": "Prompt n-gram lookup on greedy document continuation yields only 1.085, 1.103, and 1.280 effective tokens per target forward at 1K, 4K, and 16K contexts\u2014too low to amortize multi-token verification, lookup, and KV rollback overhead."
     },
     {
       "id": "qk-norm-rope-fusion-under-graph",
@@ -2046,7 +2046,7 @@
       "verdict": "CONDITIONAL",
       "source": "kb",
       "rel_path": "recipes/qk-norm-rope-fusion-under-graph.md",
-      "hook": "Fusing Q/K head RMSNorm and RoPE collapses 368 launches/token (1,137 -> 769), yet under CUDA graph at B=1 saves only ~1% (2.80 -> 2.76 ms/tok); at B=64 the verdict flips—because norm+RoPE GPU-busy bytes scale 64x, the same fusion recovers ~0.28 ms/step (-7.6% short, -4.5% long)."
+      "hook": "Fusing Q/K head RMSNorm and RoPE collapses 368 launches/token (1,137 -> 769), yet under CUDA graph at B=1 saves only ~1% (2.80 -> 2.76 ms/tok); at B=64 the verdict flips\u2014because norm+RoPE GPU-busy bytes scale 64x, the same fusion recovers ~0.28 ms/step (-7.6% short, -4.5% long)."
     },
     {
       "id": "qknorm-per-head-standalone-c-abi",
@@ -2305,7 +2305,7 @@
       "verdict": "CONDITIONAL",
       "source": "kb",
       "rel_path": "recipes-metal/speculative-attention-arithmetic-changes-cycle-count.md",
-      "hook": "Replacing 84 attention GEMMs with native vector SDPA at verification width 8 cut per-call verification latency (70.98 -> 68.98 ms/call) and passed teacher-forced language parity (430/433), yet BF16 rounding differences at widths 5..8 perturbed hidden taps fed to the drafter—increasing verification cycles (9 -> 11) and slowing sensitive requests by +15.8% (1,015.8 -> 1,176.4 ms)."
+      "hook": "Replacing 84 attention GEMMs with native vector SDPA at verification width 8 cut per-call verification latency (70.98 -> 68.98 ms/call) and passed teacher-forced language parity (430/433), yet BF16 rounding differences at widths 5..8 perturbed hidden taps fed to the drafter\u2014increasing verification cycles (9 -> 11) and slowing sensitive requests by +15.8% (1,015.8 -> 1,176.4 ms)."
     },
     {
       "id": "sse-delivery-async-native-gil-decontention",
@@ -2472,7 +2472,7 @@
       "verdict": "ANTI",
       "source": "kb",
       "rel_path": "recipes/triton-flash-headdim256-sm87-shared-mem-floor.md",
-      "hook": "At head_dim=256 on sm_87 (164 KiB SMEM ceiling), a custom DSL FlashAttention-2 kernel overflows SMEM at BM=128 (~230 KiB > 164 KiB) and is forced down to 64x64 tiles that starve Tensor Cores—running 2x slower (1.85 ms vs 0.92 ms memory-efficient SDPA); meanwhile compiler-fused eager attention (236.5 ms) beats opaque SDPA (243.6 ms), and total attention is only 4.4% (~15 ms / 340.9 ms) of end-to-end wall."
+      "hook": "At head_dim=256 on sm_87 (164 KiB SMEM ceiling), a custom DSL FlashAttention-2 kernel overflows SMEM at BM=128 (~230 KiB > 164 KiB) and is forced down to 64x64 tiles that starve Tensor Cores\u2014running 2x slower (1.85 ms vs 0.92 ms memory-efficient SDPA); meanwhile compiler-fused eager attention (236.5 ms) beats opaque SDPA (243.6 ms), and total attention is only 4.4% (~15 ms / 340.9 ms) of end-to-end wall."
     },
     {
       "id": "tts-predictor-row4-packed-m1",
@@ -2532,7 +2532,7 @@
       "verdict": "WIN",
       "source": "kb",
       "rel_path": "recipes/walloss-sm100-layout-glue-tiny-grid.md",
-      "hook": "Deleting identity routing glue (zero-fills, slice copies, and long-index gathers) via cold-certified view aliasing removed 2,610 graph nodes (17,234 -> 14,624) and cut paired e2e latency by -5.97% (64.868 -> 60.993 ms) with 100% bit-exact parity; ncu confirms tiny glue grids hit 0.027 waves/SM and 1.6% memory BW, proving deletion—not kernel tuning—is the only valid lever."
+      "hook": "Deleting identity routing glue (zero-fills, slice copies, and long-index gathers) via cold-certified view aliasing removed 2,610 graph nodes (17,234 -> 14,624) and cut paired e2e latency by -5.97% (64.868 -> 60.993 ms) with 100% bit-exact parity; ncu confirms tiny glue grids hit 0.027 waves/SM and 1.6% memory BW, proving deletion\u2014not kernel tuning\u2014is the only valid lever."
     },
     {
       "id": "walloss-sm100-m32-gemm-portfolio",
@@ -2805,7 +2805,7 @@
       "verdict": "CONDITIONAL",
       "source": "kb",
       "rel_path": "recipes/attn-prefill-64k-compute-and-sfu-roofline.md",
-      "hook": "At 64K causal prefill on consumer Ada (`sm_89`), attention arithmetic intensity is ~26,214 FLOP/B (`149 ms` KV DRAM vs `25.51 s` `HMMA.F32`, `12.76 s` `HMMA.F16`, `6.38 s` `IMMA.S8`, and `1.59 s` SFU `MUFU.EX2` floor), making Tensor Core precision, causal block skipping, and `exp2` SFU count—not DRAM bandwidth—the sole determinants of prefill speed.",
+      "hook": "At 64K causal prefill on consumer Ada (`sm_89`), attention arithmetic intensity is ~26,214 FLOP/B (`149 ms` KV DRAM vs `25.51 s` `HMMA.F32`, `12.76 s` `HMMA.F16`, `6.38 s` `IMMA.S8`, and `1.59 s` SFU `MUFU.EX2` floor), making Tensor Core precision, causal block skipping, and `exp2` SFU count\u2014not DRAM bandwidth\u2014the sole determinants of prefill speed.",
       "triggers": [
         {
           "pattern": "(?:prefill|flash_attn|flashattn|sdpa).*?(?:attn|flash|sdpa|64k|softmax|sfu|mufu|compute)|(?:attn|flash).*?prefill",
@@ -2857,7 +2857,7 @@
       "verdict": "ANTI",
       "source": "kb",
       "rel_path": "recipes/int8-softmax-fixed-p127-underflow-collapse.md",
-      "hook": "Quantizing online-softmax probabilities to INT8 via `round(exp2(S - m) * 127)` without per-block dynamic scaling flushes `95%–100%` of diffuse long-context attention mass (`4K–64K`) to exact zero, while per-channel `V` scaling forces `S32->F32` rescale per `kBlockN` step and lacks 8-bit `LDSM.T` on `sm_80..sm_89`.",
+      "hook": "Quantizing online-softmax probabilities to INT8 via `round(exp2(S - m) * 127)` without per-block dynamic scaling flushes `95%\u2013100%` of diffuse long-context attention mass (`4K\u201364K`) to exact zero, while per-channel `V` scaling forces `S32->F32` rescale per `kBlockN` step and lacks 8-bit `LDSM.T` on `sm_80..sm_89`.",
       "triggers": [
         {
           "pattern": "(?:prefill|flash_attn|flashattn|sdpa).*?(?:attn|flash|sdpa|64k|softmax|sfu|mufu|compute)|(?:attn|flash).*?prefill",
@@ -2873,7 +2873,7 @@
       "verdict": "ANTI",
       "source": "kb",
       "rel_path": "recipes/kv-hadamard-rotation-requires-k-mean-removal-first.md",
-      "hook": "Applying Walsh-Hadamard rotation to cached Keys *without* subtracting the per-channel K mean $\\mu_K$ first spreads key-projection biases into every quantization block, increasing attention KL by `2.9×–18×` (`0.0493` vs `0.00217`); subtracting $\\mu_K$ first cancels identically in softmax at zero read-time cost.",
+      "hook": "Applying Walsh-Hadamard rotation to cached Keys *without* subtracting the per-channel K mean $\\mu_K$ first spreads key-projection biases into every quantization block, increasing attention KL by `2.9\u00d7\u201318\u00d7` (`0.0493` vs `0.00217`); subtracting $\\mu_K$ first cancels identically in softmax at zero read-time cost.",
       "triggers": [
         {
           "pattern": "(?:kv|fp4|nvfp4|int4|softmax).*?(?:hadamard|fwht|rotat|mean|quant|underflow|exponent.?shift)|(?:hadamard|fwht).*?kv",
@@ -2889,7 +2889,7 @@
       "verdict": "CONDITIONAL",
       "source": "kb",
       "rel_path": "recipes/bit-placement-e2m1-to-e4m3-fp8-tc-decode.md",
-      "hook": "On Hopper (`sm_90`) where FP8 Tensor Cores run full rate without native FP4 TC, converting 4-bit E2M1 KV codes to FP8 E4M3 via 5 register-only bitwise ops (`SHF` + `LOP3.LUT`) cuts decode instructions `6.42 -> 4.03` insts/B (`1.22–1.76×`); on consumer Ada (`sm_89`), where `QMMA.F32acc` is half-rate (`88.26T`) vs full-rate `IMMA.16832.S8` (`176.52T`), prefer E2M1->`int8x4` on `IMMA.S8` unless FP8 accumulation is required.",
+      "hook": "On Hopper (`sm_90`) where FP8 Tensor Cores run full rate without native FP4 TC, converting 4-bit E2M1 KV codes to FP8 E4M3 via 5 register-only bitwise ops (`SHF` + `LOP3.LUT`) cuts decode instructions `6.42 -> 4.03` insts/B (`1.22\u20131.76\u00d7`); on consumer Ada (`sm_89`), where `QMMA.F32acc` is half-rate (`88.26T`) vs full-rate `IMMA.16832.S8` (`176.52T`), prefer E2M1->`int8x4` on `IMMA.S8` unless FP8 accumulation is required.",
       "triggers": [
         {
           "pattern": "(?:e2m1|mxfp4|nvfp4|lloyd|codebook|prmt).*?(?:imma|dp4a|dequant|mio|fp8|e4m3)",
@@ -2921,7 +2921,7 @@
       "verdict": "WIN",
       "source": "kb",
       "rel_path": "recipes/dual-residual-query-stacked-mma-for-4bit-attn.md",
-      "hook": "Decomposing a 4-bit quantized query into $q^{(1)} + Q(q - q^{(1)})$ and stacking $q^{(2)}$ into the unused `N`-padding rows of a transposed `K @ Q^T` MMA cuts query logit MSE share from `~50%–60%` down to `<1%` inside **one** Tensor Core MMA per KV tile.",
+      "hook": "Decomposing a 4-bit quantized query into $q^{(1)} + Q(q - q^{(1)})$ and stacking $q^{(2)}$ into the unused `N`-padding rows of a transposed `K @ Q^T` MMA cuts query logit MSE share from `~50%\u201360%` down to `<1%` inside **one** Tensor Core MMA per KV tile.",
       "triggers": [
         {
           "pattern": "(?:kv|fp4|nvfp4|int4|softmax).*?(?:hadamard|fwht|rotat|mean|quant|underflow|exponent.?shift)|(?:hadamard|fwht).*?kv",
@@ -2937,7 +2937,7 @@
       "verdict": "CONDITIONAL",
       "source": "kb",
       "rel_path": "recipes/kv-collinearity-gate-for-dual-regime-rotation.md",
-      "hook": "Unconditional Hadamard rotation raises quantization error (`+8.1%` NMSE) on untied-projection KV caches while cutting it `2.21×` on tied-KV MoE caches; a 0-byte online per-channel collinearity gate $c_{kv} \\gtrless 0.50$ selects the optimal basis per 256-token block.",
+      "hook": "Unconditional Hadamard rotation raises quantization error (`+8.1%` NMSE) on untied-projection KV caches while cutting it `2.21\u00d7` on tied-KV MoE caches; a 0-byte online per-channel collinearity gate $c_{kv} \\gtrless 0.50$ selects the optimal basis per 256-token block.",
       "triggers": [
         {
           "pattern": "(?:kv|fp4|nvfp4|int4|softmax).*?(?:hadamard|fwht|rotat|mean|quant|underflow|exponent.?shift)|(?:hadamard|fwht).*?kv",
@@ -2953,7 +2953,7 @@
       "verdict": "WIN",
       "source": "kb",
       "rel_path": "recipes/split-kv-makespan-heuristic-and-warp-parallel-merge.md",
-      "hook": "Sizing Split-KV via integer makespan $\\lceil B H_{kv} S / \\text{SMs}\\rceil (\\lceil P_{\\max}/S\\rceil + 8)$ with a 20% combine gate prevents counterproductive splitting at `waves ~ 0.9`, while spreading Stage-2 split reduction across warps with coalesced SoA `part_ml` stores cuts `+0.5 us/split` merge latency—and prices tiny `8 B/row` `part_ml` sector flags (`<0.04%` bytes) before pointless refactors.",
+      "hook": "Sizing Split-KV via integer makespan $\\lceil B H_{kv} S / \\text{SMs}\\rceil (\\lceil P_{\\max}/S\\rceil + 8)$ with a 20% combine gate prevents counterproductive splitting at `waves ~ 0.9`, while spreading Stage-2 split reduction across warps with coalesced SoA `part_ml` stores cuts `+0.5 us/split` merge latency\u2014and prices tiny `8 B/row` `part_ml` sector flags (`<0.04%` bytes) before pointless refactors.",
       "triggers": [
         {
           "pattern": "kv_gqa_multi_read",
@@ -3090,7 +3090,7 @@
       "verdict": "WIN",
       "source": "kb",
       "rel_path": "recipes/gdn-algebraic-gate-factoring-and-decay-truncation.md",
-      "hook": "Factoring cumulative decay gates out of the WY triangular inverse ($A = \\Gamma A' \\Gamma^{-1}$) plus additive FP32 transition accumulation and online head-wise decay truncation ($D_h < e^{-10}$) eliminates `>50%` of GDN context-parallel preprocessing overhead (`1.7x–3.1x` single-GPU, `4.8x` 8-GPU speedup).",
+      "hook": "Factoring cumulative decay gates out of the WY triangular inverse ($A = \\Gamma A' \\Gamma^{-1}$) plus additive FP32 transition accumulation and online head-wise decay truncation ($D_h < e^{-10}$) eliminates `>50%` of GDN context-parallel preprocessing overhead (`1.7x\u20133.1x` single-GPU, `4.8x` 8-GPU speedup).",
       "triggers": [
         {
           "pattern": "(?:gdn|delta_?net|linear_?attn|householder|\\bwy\\b|kkt_solve|recurrent_?state)",
@@ -3106,7 +3106,7 @@
       "verdict": "ANTI",
       "source": "core",
       "rel_path": "recipes/host-usleep-polling-trap-and-cuda-event-or-mapped-wake.md",
-      "hook": "Using `usleep(50)` / `std::this_thread::sleep_for(100us)` host polling loops on mapped memory or CUDA events can still pass `nsys` `0 H2D` / `<1%` GPU idle checks while injecting `50–15,600 us` wakeup jitter and masking `185–397 ms` P8 idle clock-ramp bubbles.",
+      "hook": "Using `usleep(50)` / `std::this_thread::sleep_for(100us)` host polling loops on mapped memory or CUDA events can still pass `nsys` `0 H2D` / `<1%` GPU idle checks while injecting `50\u201315,600 us` wakeup jitter and masking `185\u2013397 ms` P8 idle clock-ramp bubbles.",
       "triggers": [
         {
           "pattern": "audit_host_polling_loop|\\busleep\\b|sleep_for|nanosleep|sched_yield",
@@ -3122,7 +3122,7 @@
       "verdict": "CONDITIONAL",
       "source": "core",
       "rel_path": "recipes/megakernel-grid-barrier-cctl-ivall-vs-cuda-graph-conditionals.md",
-      "hook": "Megakernel software grid barriers (`red.release.gpu` + `ld.acquire.gpu`) emit `MEMBAR.ALL.GPU` + `CCTL.IVALL` (`~0.51–0.55 us`/barrier + L1 wipe on every phase, costing `~0.18 ms/cycle` at 340 phases), losing to CUDA Graph Conditional `SWITCH`/`WHILE` on static/bounded graphs unless split-barrier work-stealing hides asymmetric tail latency.",
+      "hook": "Megakernel software grid barriers (`red.release.gpu` + `ld.acquire.gpu`) emit `MEMBAR.ALL.GPU` + `CCTL.IVALL` (`~0.51\u20130.55 us`/barrier + L1 wipe on every phase, costing `~0.18 ms/cycle` at 340 phases), losing to CUDA Graph Conditional `SWITCH`/`WHILE` on static/bounded graphs unless split-barrier work-stealing hides asymmetric tail latency.",
       "triggers": [
         {
           "pattern": "sync-07|grid_sync_without_coop|l1_wipe_in_spin_loop",
@@ -3142,7 +3142,7 @@
       "verdict": "WIN",
       "source": "kb",
       "rel_path": "recipes/mhc-birkhoff-3d-dual-newton-warp-registers.md",
-      "hook": "Solving `4x4` Manifold-Constrained Hyper-Connection (mHC) Birkhoff projection via an unconstrained 3D dual Newton solver (and implicit differentiation backward) packed 2 matrices per warp strictly in registers (`35` regs, `0 B` SMEM, `0 B` stack) converges to `<= 1.56e-6` marginal error in `3–5` iterations where 20-step Sinkhorn fails (`7.04e-2` error, `smax > 1`).",
+      "hook": "Solving `4x4` Manifold-Constrained Hyper-Connection (mHC) Birkhoff projection via an unconstrained 3D dual Newton solver (and implicit differentiation backward) packed 2 matrices per warp strictly in registers (`35` regs, `0 B` SMEM, `0 B` stack) converges to `<= 1.56e-6` marginal error in `3\u20135` iterations where 20-step Sinkhorn fails (`7.04e-2` error, `smax > 1`).",
       "triggers": [
         {
           "pattern": "birkhoff|sinkhorn|\\bmhc\\b|hyper.?connection",
@@ -3197,7 +3197,7 @@
       "verdict": "WIN",
       "source": "core",
       "rel_path": "recipes/moe-warp-match-aggregated-routing-atomics.md",
-      "hook": "Aggregating per-warp expert routing histogram and first-token updates via `__match_any_sync` + `__popc` + single-leader `atomicAdd`/`atomicMin` cuts skewed MoE routing latency 7.48× (`0.8104 -> 0.1084 ms` on `sm_89`) with 1.00× parity on uniform high-`E` routing.",
+      "hook": "Aggregating per-warp expert routing histogram and first-token updates via `__match_any_sync` + `__popc` + single-leader `atomicAdd`/`atomicMin` cuts skewed MoE routing latency 7.48\u00d7 (`0.8104 -> 0.1084 ms` on `sm_89`) with 1.00\u00d7 parity on uniform high-`E` routing.",
       "triggers": [
         {
           "pattern": "redux\\.sum|__reduce_add_sync|bar\\.red|b2r\\.result|__syncthreads_count|bar\\.arv|bar\\.arrive|match\\.all|__match_all_sync|atoms\\.popc\\.inc",
@@ -3272,7 +3272,7 @@
       "verdict": "WIN",
       "source": "kb",
       "rel_path": "recipes/speculative-block-diffusion-kv-conditioning.md",
-      "hook": "Generating an $M$-token draft block in one parallel bidirectional diffusion pass conditioned via target hidden-state K/V injection (and input-dependent gated path reduction on hyper-connection residuals, `65K` vs `67M` params) eliminates $M-1$ sequential draft launches and achieves `4.5–5.5×` greedy speedup.",
+      "hook": "Generating an $M$-token draft block in one parallel bidirectional diffusion pass conditioned via target hidden-state K/V injection (and input-dependent gated path reduction on hyper-connection residuals, `65K` vs `67M` params) eliminates $M-1$ sequential draft launches and achieves `4.5\u20135.5\u00d7` greedy speedup.",
       "triggers": [
         {
           "pattern": "(?:speculat|draft|tree|mtp|suffix|block.?diffusion).*?(?:cliff|tile|verify|vocab|kv|accept|quant|launch|bridge|anchor|stream|lattice|tree)",
@@ -3288,7 +3288,7 @@
       "verdict": "CONDITIONAL",
       "source": "kb",
       "rel_path": "recipes/speculative-hierarchical-drafter-kv-overlapped-fetch.md",
-      "hook": "Bounding a drafter to a 2K sliding window caps KV memory (`0.31` vs `40 GiB` at `256K`) yet loses `15–43%` acceptance on long-range tasks; scoring 64-token far pages at the target's middle layer and fetching top-$B$ unrotated KV pages from host DRAM overlapped with the second half of verification recovers up to `2.6×` speedup losslessly.",
+      "hook": "Bounding a drafter to a 2K sliding window caps KV memory (`0.31` vs `40 GiB` at `256K`) yet loses `15\u201343%` acceptance on long-range tasks; scoring 64-token far pages at the target's middle layer and fetching top-$B$ unrotated KV pages from host DRAM overlapped with the second half of verification recovers up to `2.6\u00d7` speedup losslessly.",
       "triggers": [
         {
           "pattern": "(?:speculat|draft|tree|mtp|suffix|block.?diffusion).*?(?:cliff|tile|verify|vocab|kv|accept|quant|launch|bridge|anchor|stream|lattice|tree)",
@@ -3336,7 +3336,7 @@
       "verdict": "CONDITIONAL",
       "source": "kb",
       "rel_path": "recipes/lookup-table-row-norm-quantization-over-ls.md",
-      "hook": "Compressing N-gram lookup tables to 2–4 bits per element in an independent per-row layout shrinks `203 GB -> 51 GB` (`1.65×` faster PCIe selective lookup than tiled layouts), provided per-row scales restore the original embedding L2 norm ($s_{\\text{norm}}$) rather than least-squares MSE ($s_{\\text{LS}}$), which shrinks norms and worsens output KL.",
+      "hook": "Compressing N-gram lookup tables to 2\u20134 bits per element in an independent per-row layout shrinks `203 GB -> 51 GB` (`1.65\u00d7` faster PCIe selective lookup than tiled layouts), provided per-row scales restore the original embedding L2 norm ($s_{\\text{norm}}$) rather than least-squares MSE ($s_{\\text{LS}}$), which shrinks norms and worsens output KL.",
       "triggers": [
         {
           "pattern": "engram|ngram|lookup_table|conditional_memory|prefetch_deadline|\\bnvme\\b",
@@ -3352,7 +3352,7 @@
       "verdict": "WIN",
       "source": "kb",
       "rel_path": "recipes/looped-transformer-cyclic-kv-and-shallow-decouple.md",
-      "hook": "Wavefront self-speculation across $R$ recurrent loops reads all $R$ loop KV caches per step (and fallback branching inflates batch size to `176–191`), collapsing long-context decode below AR; cyclic single-loop scheduling with selective shallow-layer decoupling cuts KV traffic up to `8×` (`4295 -> 527 MB/tok` @ `8K, R=4`) while keeping exact $R$-loop verification.",
+      "hook": "Wavefront self-speculation across $R$ recurrent loops reads all $R$ loop KV caches per step (and fallback branching inflates batch size to `176\u2013191`), collapsing long-context decode below AR; cyclic single-loop scheduling with selective shallow-layer decoupling cuts KV traffic up to `8\u00d7` (`4295 -> 527 MB/tok` @ `8K, R=4`) while keeping exact $R$-loop verification.",
       "triggers": [
         {
           "pattern": "(?:looped|cyclic.?kv|wavefront).*?(?:kv|loop|gemv)|ldg\\.e\\.u16|i2fp\\.f32",
@@ -4200,7 +4200,7 @@
       "verdict": "ANTI",
       "source": "kb",
       "rel_path": "recipes/ptxas-sm90-cp-async-cache-hint-and-tma-mispredication-traps.md",
-      "hook": "Two silent `ptxas` codegen bugs on `sm_90+`: (1) before CUDA `13.4`, `ptxas` can misencode `cp.async ... .L2::cache_hint` cache-policy registers on `sm_90+`; (2) updating a cached boolean loop predicate inside a persistent tile-scheduler branch can cause `ptxas` to mispredicate the current tile's TMA coordinates — derive predicates directly from the tile index (`idx < total`), and on `sm_90+` use `mbarrier.try_wait.parity` with `suspend_time_hint` instead of tight-spinning `test_wait`.",
+      "hook": "Two silent `ptxas` codegen bugs on `sm_90+`: (1) before CUDA `13.4`, `ptxas` can misencode `cp.async ... .L2::cache_hint` cache-policy registers on `sm_90+`; (2) updating a cached boolean loop predicate inside a persistent tile-scheduler branch can cause `ptxas` to mispredicate the current tile's TMA coordinates \u2014 derive predicates directly from the tile index (`idx < total`), and on `sm_90+` use `mbarrier.try_wait.parity` with `suspend_time_hint` instead of tight-spinning `test_wait`.",
       "triggers": [
         {
           "pattern": "l2::cache_hint|cp_async_evict_first|mispredicat.*tma|mbarrier\\.try_wait|suspend_time_hint|fence\\.mbarrier_init",
@@ -4444,7 +4444,7 @@
       "verdict": "WIN",
       "source": "kb",
       "rel_path": "recipes/three-way-hybrid-speculative-tree-mtp-diffusion-suffix.md",
-      "hook": "Splicing a GPU suffix/n-gram trie branch (for medium `4-6` token matches) directly into a fixed `M=24` verification tree alongside an MTP-anchored block-diffusion spine and top-K MTP root alternatives—instead of brittle binary either/or drafter switching—captures long-range verbatim repetitions beyond sliding-window attention (`> 8K`, past `SW=8192`) at `~0 ms` extra draft cost without sacrificing neural coverage.",
+      "hook": "Splicing a GPU suffix/n-gram trie branch (for medium `4-6` token matches) directly into a fixed `M=24` verification tree alongside an MTP-anchored block-diffusion spine and top-K MTP root alternatives\u2014instead of brittle binary either/or drafter switching\u2014captures long-range verbatim repetitions beyond sliding-window attention (`> 8K`, past `SW=8192`) at `~0 ms` extra draft cost without sacrificing neural coverage.",
       "triggers": [
         {
           "pattern": "(?:speculat|draft|tree|mtp|suffix|block.?diffusion).*?(?:cliff|tile|verify|vocab|kv|accept|quant|launch|bridge|anchor|stream|lattice|tree)",
@@ -4544,7 +4544,7 @@
       "verdict": "WIN",
       "source": "core",
       "rel_path": "recipes/sm120-256-uniform-regs-indexed-gpr-and-uniform-fp.md",
-      "hook": "Consumer Blackwell (`sm_120a`) expands the Uniform Register file (`64 -> 256` `UR`), adds native Uniform FP32 (`UFFMA`/`UFADD`/`UFMUL`/`UF2FP`, emitted by `nvcc 13.5` on `sm_120a` but NOT on `sm_100a`), and supports uniform-indexed GPRs (`R[URx]`) eliminating stack spills from runtime-indexed register arrays — with a strict `gap >= 2` no-forwarding hazard rule from UDP to SIMT ALU.",
+      "hook": "Consumer Blackwell (`sm_120a`) expands the Uniform Register file (`64 -> 256` `UR`), adds native Uniform FP32 (`UFFMA`/`UFADD`/`UFMUL`/`UF2FP`, emitted by `nvcc 13.5` on `sm_120a` but NOT on `sm_100a`), and supports uniform-indexed GPRs (`R[URx]`) eliminating stack spills from runtime-indexed register arrays \u2014 with a strict `gap >= 2` no-forwarding hazard rule from UDP to SIMT ALU.",
       "triggers": [
         {
           "pattern": "\\buffma\\b|\\bufadd\\b|\\bufmul\\b|\\buf2fp\\b|r\\[ur|256\\s*uniform|uniform.?fp|udp.?forwarding|(?:sm_?120|blackwell).*?(?:uniform.?reg|ur255|indexed.?gpr)",
@@ -4584,7 +4584,7 @@
       "verdict": "CONDITIONAL",
       "source": "core",
       "rel_path": "recipes/ftz-subnormal-div-sqrt-speedup-vs-underflow-trap.md",
-      "hook": "On `sm_89`, `FFMA` suffers `0%` hardware subnormal slowdown (`0.244` vs `0.297 ms`, debunking the x86 denormal myth), whereas `.ftz` cuts `div.rn.f32` `1.89x` (`208 -> 176` insns), `div.approx.ftz` (`__fdividef`) `71.65x` (`40` insns), and `sqrt.approx.ftz` `1.59x` (`120 -> 40` insns) — prefer targeted `.ftz` intrinsics over blanket `-ftz=true` to avoid `< 2^-126` underflow `NaN`/`Inf` traps.",
+      "hook": "On `sm_89`, `FFMA` suffers `0%` hardware subnormal slowdown (`0.244` vs `0.297 ms`, debunking the x86 denormal myth), whereas `.ftz` cuts `div.rn.f32` `1.89x` (`208 -> 176` insns), `div.approx.ftz` (`__fdividef`) `71.65x` (`40` insns), and `sqrt.approx.ftz` `1.59x` (`120 -> 40` insns) \u2014 prefer targeted `.ftz` intrinsics over blanket `-ftz=true` to avoid `< 2^-126` underflow `NaN`/`Inf` traps.",
       "triggers": [
         {
           "pattern": "\\bftz\\b|subnormal|denormal|div\\.rn\\.f32|div\\.approx\\.ftz|sqrt\\.rn\\.f32|use_fast_math|noftz|__fdividef",
@@ -4760,7 +4760,7 @@
       "verdict": "CONDITIONAL",
       "source": "core",
       "rel_path": "recipes/sparse-2to4-tc-fp8-kv-convert-and-bf16x2-simd-sm89-sm120.md",
-      "hook": "Live `sm_89 @ 2535 MHz` silicon measurements establish exact throughput and traps across 2:4 sparse Tensor Cores, hardware FP8 KV conversion, and BF16x2/FP16x2 SIMD: `IMMA.SP.S8` (`349.9T` peak / `273.0T` w/ SMEM+E, `1.68x`) and `IMMA.SP.S4` (`699.5T` / `546.5T`, `1.69x`, 4:8 nibble-pair granularity) deliver real 1.68x wins, whereas `sm_89` rejects F16-acc sparse FP8 (`QMMA.SP.F32` `175.0T` is `2x` slower than dense F16-acc `QMMA` `348.7T`), FP8 hardware KV pack/unpack (`F2FP.F8`) beats INT8 `1.28x–1.58x`, `HMNMX2` beats scalar `1.32x` while `HSETP2+selp` regresses `0.36x`, and `sm_120a` supports native `LDG.256`/`STSM`/`OMMA.SF.SP` but rejects FP4 stochastic rounding `cvt.rs`.",
+      "hook": "Live `sm_89 @ 2535 MHz` silicon measurements establish exact throughput and traps across 2:4 sparse Tensor Cores, hardware FP8 KV conversion, and BF16x2/FP16x2 SIMD: `IMMA.SP.S8` (`349.9T` peak / `273.0T` w/ SMEM+E, `1.68x`) and `IMMA.SP.S4` (`699.5T` / `546.5T`, `1.69x`, 4:8 nibble-pair granularity) deliver real 1.68x wins, whereas `sm_89` rejects F16-acc sparse FP8 (`QMMA.SP.F32` `175.0T` is `2x` slower than dense F16-acc `QMMA` `348.7T`), FP8 hardware KV pack/unpack (`F2FP.F8`) beats INT8 `1.28x\u20131.58x`, `HMNMX2` beats scalar `1.32x` while `HSETP2+selp` regresses `0.36x`, and `sm_120a` supports native `LDG.256`/`STSM`/`OMMA.SF.SP` but rejects FP4 stochastic rounding `cvt.rs`.",
       "triggers": [
         {
           "pattern": "imma\\.sp|hmma\\.sp|qmma\\.sp|omma\\.sf\\.sp|mma\\.sp|2:4\\s*spars|f2fp\\.satfinite\\.e4m3|f2fp\\.f16\\.e4m3|hmnmx2|hsetp2|hfma2\\.bf16|cvt\\.rs.*e2m1|ldg\\.e\\.enl2\\.256|\\bstsm\\b",
@@ -4776,7 +4776,7 @@
       "verdict": "WIN",
       "source": "core",
       "rel_path": "recipes/redux-sum-bar-red-split-bar-arv-and-vote-match-collectives.md",
-      "hook": "Live `sm_89 @ 2535 MHz` silicon measurements across hardware barrier and warp-collective pipes show: `REDUX.{SUM,MIN,MAX,AND,OR,XOR}` beats `5x SHFL.BFLY` `5.1x` solo and `2.28x–4.22x` behind `IMMA.16832` (escaping the `>2.0 LSU/MMA` SHFL cliff!), `BAR.RED.{POPC,AND,OR}` (`__syncthreads_count/and/or`, `0 B` SMEM) beats SMEM reductions `1.71x–2.47x` and SMEM `atomicAdd` `1.95x`, ping-pong `BAR.ARV + BAR.SYNC` speeds up `1 CTA/SM` producer-consumer loops `1.25x` (`-19.9%`), `__ballot_sync` (`VOTE.ANY`) packs 1-bit KV bit-planes `7.25x` faster than SMEM, and `__match_all_sync` wins `33.4x` on uniform global `+1` but regresses `0.64x–0.91x` on SMEM `+1` (already coalesced by `ATOMS.POPC.INC.32`).",
+      "hook": "Live `sm_89 @ 2535 MHz` silicon measurements across hardware barrier and warp-collective pipes show: `REDUX.{SUM,MIN,MAX,AND,OR,XOR}` beats `5x SHFL.BFLY` `5.1x` solo and `2.28x\u20134.22x` behind `IMMA.16832` (escaping the `>2.0 LSU/MMA` SHFL cliff!), `BAR.RED.{POPC,AND,OR}` (`__syncthreads_count/and/or`, `0 B` SMEM) beats SMEM reductions `1.71x\u20132.47x` and SMEM `atomicAdd` `1.95x`, ping-pong `BAR.ARV + BAR.SYNC` speeds up `1 CTA/SM` producer-consumer loops `1.25x` (`-19.9%`), `__ballot_sync` (`VOTE.ANY`) packs 1-bit KV bit-planes `7.25x` faster than SMEM, and `__match_all_sync` wins `33.4x` on uniform global `+1` but regresses `0.64x\u20130.91x` on SMEM `+1` (already coalesced by `ATOMS.POPC.INC.32`).",
       "triggers": [
         {
           "pattern": "redux\\.sum|__reduce_add_sync|bar\\.red|b2r\\.result|__syncthreads_count|bar\\.arv|bar\\.arrive|match\\.all|__match_all_sync|atoms\\.popc\\.inc",
@@ -4792,7 +4792,7 @@
       "verdict": "WIN",
       "source": "core",
       "rel_path": "recipes/udp-upopc-uflo-mufu-avoidance-sgxt-lea-prmt-and-fp64-seed-sfu.md",
-      "hook": "Live `sm_89 @ 2535 MHz` silicon proofs across the Uniform Datapath (`UDP`), sub-byte integer unpack, and SFU/FP64 seed math show: true kernel-arg `UDP` (`UPOPC`/`UFLO`/`UBREV`) avoids the `MUFU.EX2` collision (`+0.17%..+2.47%` vs `+19%..+133%` SIMT, `-35%..-44%` runtime under saturation, `5.75x` speedup at `maxrregcount=48` by eliminating `88 B` stack), C++ shift-pair unpack (`IMAD.SHL + LEA.HI.SX32`) beats `bfe.s32` `+41%..+47%`, `PRMT` beats shifts `1.73x` on SoA byte interleave, `MUFU.SQRT` beats `sqrtf` `1.66x` (`<=1 ULP`), `MUFU.{RCP64H,RSQ64H} + 1–2 NR` beats IEEE FP64 `1.12x–2.50x`, and `clock64()` (`CS2R`, `2 cyc` delta) beats `clock()` (`S2UR`, `40 cyc` delta).",
+      "hook": "Live `sm_89 @ 2535 MHz` silicon proofs across the Uniform Datapath (`UDP`), sub-byte integer unpack, and SFU/FP64 seed math show: true kernel-arg `UDP` (`UPOPC`/`UFLO`/`UBREV`) avoids the `MUFU.EX2` collision (`+0.17%..+2.47%` vs `+19%..+133%` SIMT, `-35%..-44%` runtime under saturation, `5.75x` speedup at `maxrregcount=48` by eliminating `88 B` stack), C++ shift-pair unpack (`IMAD.SHL + LEA.HI.SX32`) beats `bfe.s32` `+41%..+47%`, `PRMT` beats shifts `1.73x` on SoA byte interleave, `MUFU.SQRT` beats `sqrtf` `1.66x` (`<=1 ULP`), `MUFU.{RCP64H,RSQ64H} + 1\u20132 NR` beats IEEE FP64 `1.12x\u20132.50x`, and `clock64()` (`CS2R`, `2 cyc` delta) beats `clock()` (`S2UR`, `40 cyc` delta).",
       "triggers": [
         {
           "pattern": "\\bupopc\\b|\\buflo\\b|\\bubrev\\b|\\bvoteu\\b|\\bsgxt\\b|lea\\.hi\\.sx32|prmt\\.rc16|prmt\\.ecl|mufu\\.rcp64h|mufu\\.rsq64h|mufu\\.sqrt|cs2r.*sr_clock|s2ur.*sr_clock",
@@ -4808,7 +4808,7 @@
       "verdict": "WIN",
       "source": "core",
       "rel_path": "recipes/l2-discard-cctl-rml2-fire-and-forget-red-prefetch-and-evict-hints.md",
-      "hook": "Live `sm_89 @ 2535 MHz` (`32 MiB` L2, `288 GB/s` DRAM) cache-control & reduction proofs: `discard.global.L2` (`CCTL.E.RML2`) eliminates dirty scratch writeback for `+18.76%` total pipeline speedup (`16 MiB` scratch, `-56.3 us` = exact `16 MiB / 288 GB/s`), `LDG.E.EF`/`LDG.E.LU` weight streaming preserves a `16 MiB` hot KV cache in L2 at `703.7 GB/s` (`3.13x`, `-19.0%` total), fire-and-forget `RED.E.ADD` beats dependent `ATOMG.E.ADD` `1.42x–2.09x` at low occupancy, `CCTL.E.PF1/PF2` (`K+1`) boosts low-occupancy paged KV `+7.6%..+10.4%`, whereas Surface `SULD`/`SUST` and Vulkan `SER` (`compute` unavailable) are `ANTI` for LLM compute.",
+      "hook": "Live `sm_89 @ 2535 MHz` (`32 MiB` L2, `288 GB/s` DRAM) cache-control & reduction proofs: `discard.global.L2` (`CCTL.E.RML2`) eliminates dirty scratch writeback for `+18.76%` total pipeline speedup (`16 MiB` scratch, `-56.3 us` = exact `16 MiB / 288 GB/s`), `LDG.E.EF`/`LDG.E.LU` weight streaming preserves a `16 MiB` hot KV cache in L2 at `703.7 GB/s` (`3.13x`, `-19.0%` total), fire-and-forget `RED.E.ADD` beats dependent `ATOMG.E.ADD` `1.42x\u20132.09x` at low occupancy, `CCTL.E.PF1/PF2` (`K+1`) boosts low-occupancy paged KV `+7.6%..+10.4%`, whereas Surface `SULD`/`SUST` and Vulkan `SER` (`compute` unavailable) are `ANTI` for LLM compute.",
       "triggers": [
         {
           "pattern": "cctl\\.e\\.rml2|discard\\.global\\.l2|cctl\\.e\\.pf[12]|prefetch\\.global\\.l2|red\\.e\\.add|redg\\.e\\.add|atomg\\.e\\.add|ldg\\.e\\.lu|\\bsuld\\b|\\bsust\\b|surf2d|invocation_reorder|reorderthread",
@@ -4834,7 +4834,7 @@
       "verdict": "CONDITIONAL",
       "source": "kb",
       "rel_path": "recipes/moe-speculative-expert-budgeting-cache-aware-pruning-and-skew-entropy.md",
-      "hook": "Auxiliary-loss-free MoE balancing flattens global corpus skew (static hot-expert lists drop to `~64%` vs `61%` random while session-local decaying-heat VRAM caches hit `94–98%` within `1–2` turns), and under weak skew $M$-token verification explodes unique experts as $E(1-(1-k/E)^M)$: gate cache policy with `route-sim`, keep `draft_len = 1` or lossless cache-aware draft-tree pruning on offload, and reserve lossy verification expert budgeting (`MoE-Spec`/`CoPrune`/`HOBBIT`) strictly behind `2K` KL + 2-turn parity."
+      "hook": "Auxiliary-loss-free MoE balancing flattens global corpus skew (static hot-expert lists drop to `~64%` vs `61%` random while session-local decaying-heat VRAM caches hit `94\u201398%` within `1\u20132` turns), and under weak skew $M$-token verification explodes unique experts as $E(1-(1-k/E)^M)$: gate cache policy with `route-sim`, keep `draft_len = 1` or lossless cache-aware draft-tree pruning on offload, and reserve lossy verification expert budgeting (`MoE-Spec`/`CoPrune`/`HOBBIT`) strictly behind `2K` KL + 2-turn parity."
     },
     {
       "id": "pcie-multi-gpu-tp-decode-pp-prefill-and-posted-write-p2p",
@@ -4844,7 +4844,7 @@
       "verdict": "CONDITIONAL",
       "source": "kb",
       "rel_path": "recipes/pcie-multi-gpu-tp-decode-pp-prefill-and-posted-write-p2p.md",
-      "hook": "On NVLink-less PCIe multi-GPU rigs, `TP=N` wins decode (`1.35x` plain, `1.54x` spec) while `TP=1` pipeline wins long prefill (`1.97x–2.46x` by avoiding ~172 TP collectives/chunk); direct posted-write 2-hop P2P beats host bounce up to `2.13x`, but must be gated by a bidirectional startup `cudaMemcpyPeer` + `__threadfence_system()` write probe because IOMMU/ACS can make `cudaDeviceCanAccessPeer` lie and hang."
+      "hook": "On NVLink-less PCIe multi-GPU rigs, `TP=N` wins decode (`1.35x` plain, `1.54x` spec) while `TP=1` pipeline wins long prefill (`1.97x\u20132.46x` by avoiding ~172 TP collectives/chunk); direct posted-write 2-hop P2P beats host bounce up to `2.13x`, but must be gated by a bidirectional startup `cudaMemcpyPeer` + `__threadfence_system()` write probe because IOMMU/ACS can make `cudaDeviceCanAccessPeer` lie and hang."
     },
     {
       "id": "nvme-moe-streaming-buffered-vs-odirect-btrfs-zstd-and-tmpfs-traps",
@@ -4870,7 +4870,7 @@
       "verdict": "ANTI",
       "source": "kb",
       "rel_path": "recipes/resident-moe-identity-slot-order-and-cross-gpu-boundary-fusion-parity.md",
-      "hook": "Permuting VRAM expert slots by hot-profile frequency when `100%` resident (`n_res == n_expert`) breaks identity-indexed fast paths (`KL = 5.399`, `top-1 = 11.5%`; guard with `if (n_res < n_expert)`), and fusing `add2 + rmsnorm` in FP32 interior layers while splitting `BF16/FP16` at GPU stage boundaries flips `22.3%` of elements by `1–2 ULP`, breaking 1-GPU vs `N`-GPU greedy hashes unless disabled in repeatable parity mode."
+      "hook": "Permuting VRAM expert slots by hot-profile frequency when `100%` resident (`n_res == n_expert`) breaks identity-indexed fast paths (`KL = 5.399`, `top-1 = 11.5%`; guard with `if (n_res < n_expert)`), and fusing `add2 + rmsnorm` in FP32 interior layers while splitting `BF16/FP16` at GPU stage boundaries flips `22.3%` of elements by `1\u20132 ULP`, breaking 1-GPU vs `N`-GPU greedy hashes unless disabled in repeatable parity mode."
     },
     {
       "id": "nvfp4-ampere-tc-two-limb-fp16-input-and-warp-splitk",
@@ -4880,7 +4880,7 @@
       "verdict": "CONDITIONAL",
       "source": "kb",
       "rel_path": "recipes/nvfp4-ampere-tc-two-limb-fp16-input-and-warp-splitk.md",
-      "hook": "On pre-Blackwell GPUs (`sm_80..89`), `NVFP4` (`E2M1 × UE4M3` block-16) unpacks exactly into FP16 registers (`0.0` error) for `mma.m16n8k16.f32.f16`; splitting decode activation into 2 FP16 limbs (`x_hi + x_lo`) across 2 idle MMA columns cuts `rel_L2` `506x` (`KL` `43,000x`) at `0` extra MMA cycles/weight bytes, while 8-warp split-K over 16 rows saturates DRAM (`745 GB/s`)."
+      "hook": "On pre-Blackwell GPUs (`sm_80..89`), `NVFP4` (`E2M1 \u00d7 UE4M3` block-16) unpacks exactly into FP16 registers (`0.0` error) for `mma.m16n8k16.f32.f16`; splitting decode activation into 2 FP16 limbs (`x_hi + x_lo`) across 2 idle MMA columns cuts `rel_L2` `506x` (`KL` `43,000x`) at `0` extra MMA cycles/weight bytes, while 8-warp split-K over 16 rows saturates DRAM (`745 GB/s`)."
     },
     {
       "id": "lent-vram-block-streaming-vision-and-side-encoders",
@@ -4890,7 +4890,7 @@
       "verdict": "WIN",
       "source": "kb",
       "rel_path": "recipes/lent-vram-block-streaming-vision-and-side-encoders.md",
-      "hook": "Keeping intermittent `ViT`/`mmproj` encoders (`~0.8–2 GiB`) resident steals MoE/KV VRAM while CPU takes `~4.5 s/img`; borrowing a `~32 MiB` tail slice of the GPU pool to stream `mmap`'d ViT blocks over PCIe achieves `0.00 GiB` permanent VRAM, `~225 ms/img` (`20x` faster than CPU, `cos = 0.9991`), and restores evicted expert slots before decode."
+      "hook": "Keeping intermittent `ViT`/`mmproj` encoders (`~0.8\u20132 GiB`) resident steals MoE/KV VRAM while CPU takes `~4.5 s/img`; borrowing a `~32 MiB` tail slice of the GPU pool to stream `mmap`'d ViT blocks over PCIe achieves `0.00 GiB` permanent VRAM, `~225 ms/img` (`20x` faster than CPU, `cos = 0.9991`), and restores evicted expert slots before decode."
     },
     {
       "id": "decode-attention-reg-kv-tensor-cores-and-v-skip-sparsity-anti",
@@ -4900,7 +4900,7 @@
       "verdict": "CONDITIONAL",
       "source": "kb",
       "rel_path": "recipes/decode-attention-reg-kv-tensor-cores-and-v-skip-sparsity-anti.md",
-      "hook": "Streaming `K`/`V` straight from KV cache into Tensor Core registers with split-K (`0` SMEM staging, GQA `R <= 8` or MLA `TILE=32`) hits `776–846 GB/s` and `+22%..+64%` long-context decode; conversely, skipping `V` reads on 16-key blocks with tiny softmax mass is `ANTI` on diffuse real `64K` text (`0.0%` skippable blocks at `sum < 1e-5` vs `49%–96%` only on sharp `sigma >= 3` peaks)."
+      "hook": "Streaming `K`/`V` straight from KV cache into Tensor Core registers with split-K (`0` SMEM staging, GQA `R <= 8` or MLA `TILE=32`) hits `776\u2013846 GB/s` and `+22%..+64%` long-context decode; conversely, skipping `V` reads on 16-key blocks with tiny softmax mass is `ANTI` on diffuse real `64K` text (`0.0%` skippable blocks at `sum < 1e-5` vs `49%\u201396%` only on sharp `sigma >= 3` peaks)."
     },
     {
       "id": "turboquant-fwht-rotated-kv-and-qjl-1bit-residual-softmax-trap",
@@ -4910,7 +4910,7 @@
       "verdict": "CONDITIONAL",
       "source": "kb",
       "rel_path": "recipes/turboquant-fwht-rotated-kv-and-qjl-1bit-residual-softmax-trap.md",
-      "hook": "Randomized FWHT/orthogonal KV rotation spreads outlier channels so calibration-free `3–4`-bit rotated Lloyd-Max beats unrotated `4`-bit (`3.1x–3.2x` lower KL even at 3 bits); while properly normalized 1-bit `QJL` improves 3-bit KL `1.5x–2.0x`, spending that same `+1` bit on rotated `4`-bit Lloyd-Max beats `3b + 1b QJL` by `1.41x–2.21x` in `softmax KL` (`1.43x` lower logit std) with zero extra projection matrix or per-token norm overhead."
+      "hook": "Randomized FWHT/orthogonal KV rotation spreads outlier channels so calibration-free `3\u20134`-bit rotated Lloyd-Max beats unrotated `4`-bit (`3.1x\u20133.2x` lower KL even at 3 bits); while properly normalized 1-bit `QJL` improves 3-bit KL `1.5x\u20132.0x`, spending that same `+1` bit on rotated `4`-bit Lloyd-Max beats `3b + 1b QJL` by `1.41x\u20132.21x` in `softmax KL` (`1.43x` lower logit std) with zero extra projection matrix or per-token norm overhead."
     },
     {
       "id": "batch-invariant-fixed-split-kv-and-deterministic-reduction-order",
@@ -4920,7 +4920,7 @@
       "verdict": "CONDITIONAL",
       "source": "kb",
       "rel_path": "recipes/batch-invariant-fixed-split-kv-and-deterministic-reduction-order.md",
-      "hook": "Dynamic-batching `temperature = 0` diverges because variable Split-KV `num_splits` mutates the FP32 reduction tree (`97.7%–98.4%` outputs shift up to `857 ULP`); enforcing constant KV `split_size` (`0/128` diffs, `0 ULP`) plus fixed `RMSNorm`/GEMM reductions restores 100% bitwise batch invariance for evals and on-policy RL."
+      "hook": "Dynamic-batching `temperature = 0` diverges because variable Split-KV `num_splits` mutates the FP32 reduction tree (`97.7%\u201398.4%` outputs shift up to `857 ULP`); enforcing constant KV `split_size` (`0/128` diffs, `0 ULP`) plus fixed `RMSNorm`/GEMM reductions restores 100% bitwise batch invariance for evals and on-policy RL."
     },
     {
       "id": "flashattention4-conditional-softmax-rescaling-and-fma-exp2-offload",
@@ -4940,7 +4940,7 @@
       "verdict": "CONDITIONAL",
       "source": "kb",
       "rel_path": "recipes/piecewise-cuda-graph-pool-vram-bloat-and-exec-update.md",
-      "hook": "Capturing fine-grained piecewise CUDA graph batch buckets pins unshrinkable VRAM in per-bucket pools (post-profiling OOM on 16–24 GB GPUs), while `cudaGraphExecUpdate` beats re-instantiation `4.5x` (`24.0` vs `109.1 us` on `sm_89`); share one pre-allocated static workspace across sparse power-of-2 buckets and update params in place."
+      "hook": "Capturing fine-grained piecewise CUDA graph batch buckets pins unshrinkable VRAM in per-bucket pools (post-profiling OOM on 16\u201324 GB GPUs), while `cudaGraphExecUpdate` beats re-instantiation `4.5x` (`24.0` vs `109.1 us` on `sm_89`); share one pre-allocated static workspace across sparse power-of-2 buckets and update params in place."
     },
     {
       "id": "hierarchical-kv-offload-layer-first-vs-page-first-pcie-dma-coalescing",
@@ -4950,7 +4950,7 @@
       "verdict": "WIN",
       "source": "kb",
       "rel_path": "recipes/hierarchical-kv-offload-layer-first-vs-page-first-pcie-dma-coalescing.md",
-      "hook": "Keep `layer-first` KV in GPU HBM for attention, but GPU-gather small slices (`<= 16–32 KiB`) into contiguous `page-first` staging chunks before PCIe/RDMA offload: live `sm_89` silicon measured `5.10x` E2E speedup at `4 KiB` (`2.46 -> 12.76 GB/s`) and `1.52x–1.87x` at `16 KiB` (`7.75 -> 13.09 GB/s`).",
+      "hook": "Keep `layer-first` KV in GPU HBM for attention, but GPU-gather small slices (`<= 16\u201332 KiB`) into contiguous `page-first` staging chunks before PCIe/RDMA offload: live `sm_89` silicon measured `5.10x` E2E speedup at `4 KiB` (`2.46 -> 12.76 GB/s`) and `1.52x\u20131.87x` at `16 KiB` (`7.75 -> 13.09 GB/s`).",
       "triggers": [
         {
           "pattern": "pcie_small_slice_fragmentation|4\\s*kib.*(?:pad|align)|page_pad_waste|dram.?less.*(?:nvme|ssd|fsync)|l-?3.*prefetch|nvme_tail_ratio|prefetch_headroom",
@@ -5034,7 +5034,7 @@
       "verdict": "CONDITIONAL",
       "source": "core",
       "rel_path": "recipes/pragma-unroll-sra-mlp-icache-rf-and-smem-rules.md",
-      "hook": "Silicon-verified `#pragma unroll` laws on `sm_89`: partial `#pragma unroll 4` on `acc[8]` still spills `32 B` local stack (only full `#pragma unroll` achieves SRA), streaming `dp4a` peaks at `UF=8` (`270.3 GB/s`, `+13.9%` vs `UF=1`, regressing `-5.0%` at `UF=16`), unrolling past `64–128 KB` (`>4096` 16B SASS insts) hits a `+50.5%` L1 I-cache cliff (`stall_no_instruction`), and bare `#pragma unroll` on runtime `i < N` silently auto-unrolls `4x` in `nvcc 13.5` (use `#pragma unroll 1` explicitly on register-saturated outer loops).",
+      "hook": "Silicon-verified `#pragma unroll` laws on `sm_89`: partial `#pragma unroll 4` on `acc[8]` still spills `32 B` local stack (only full `#pragma unroll` achieves SRA), streaming `dp4a` peaks at `UF=8` (`270.3 GB/s`, `+13.9%` vs `UF=1`, regressing `-5.0%` at `UF=16`), unrolling past `64\u2013128 KB` (`>4096` 16B SASS insts) hits a `+50.5%` L1 I-cache cliff (`stall_no_instruction`), and bare `#pragma unroll` on runtime `i < N` silently auto-unrolls `4x` in `nvcc 13.5` (use `#pragma unroll 1` explicitly on register-saturated outer loops).",
       "triggers": [
         {
           "pattern": "icache_fetch_stall|icache_bloat|stall_no_instruction|no_instruction|pragma.?unroll|unroll-0[12]|scalar.?replacement|\\bsra\\b.*spill|spill_bound|local_mem_spill",
@@ -5050,7 +5050,7 @@
       "verdict": "WIN",
       "source": "core",
       "rel_path": "recipes/smsp-occupancy-staircase-1cta-vs-2cta-barrier-staggering.md",
-      "hook": "At identical `8 warps/SM` (`2 warps/SMSP`, `16.7%` theoretical occupancy) on `sm_89 @ 2535 MHz`, splitting `1 CTA/SM × 256t (56 KiB)` into `2 CTAs/SM × 128t (48 KiB)` boosts `IMMA.16832 + cp.async + MUFU` throughput `+27.8%` (`98.82 -> 126.30 TOPS`, NCU `TC`: `47.2% -> 67.3%`, `mio_throttle`: `2.5% -> 1.0%`) and beats `2 CTAs/SM × 256t (16w/SM)` (`123.57 TOPS`) by decoupling barrier/epilogue stalls across independent CTAs while avoiding `88..120`/`136..168` register dead zones.",
+      "hook": "At identical `8 warps/SM` (`2 warps/SMSP`, `16.7%` theoretical occupancy) on `sm_89 @ 2535 MHz`, splitting `1 CTA/SM \u00d7 256t (56 KiB)` into `2 CTAs/SM \u00d7 128t (48 KiB)` boosts `IMMA.16832 + cp.async + MUFU` throughput `+27.8%` (`98.82 -> 126.30 TOPS`, NCU `TC`: `47.2% -> 67.3%`, `mio_throttle`: `2.5% -> 1.0%`) and beats `2 CTAs/SM \u00d7 256t (16w/SM)` (`123.57 TOPS`) by decoupling barrier/epilogue stalls across independent CTAs while avoiding `88..120`/`136..168` register dead zones.",
       "triggers": [
         {
           "pattern": "1\\s*cta/sm|2\\s*ctas?/sm|barrier.?stagger|occupancy.?staircase|dead.?zone.*reg|theoreticaloccupancy|warps/smsp|1\\s*w/smsp|2\\s*w/smsp",
@@ -5074,7 +5074,7 @@
       "verdict": "CONDITIONAL",
       "source": "core",
       "rel_path": "recipes/warp-specialization-pingpong-ada-named-bar-vs-hopper-setmaxnreg.md",
-      "hook": "On consumer `sm_86`/`sm_89` without `setmaxnreg`/TMA, naive producer/consumer warp specialization regresses `-16.6%` (`82.4` vs `98.8 TOPS`, `barrier=23.7%`) by wasting `25%` of TC warps and full consumer RF per producer, whereas intra-CTA named-barrier ping-pong (`bar.sync 1/2, 128` with literal IDs) boosts `1 CTA/SM × 256t` by `+11.4%` (`TC: 47.2% -> 59.5%`), register double-buffering (`frag0`/`frag1`) pays off only at `warps/SMSP <= 2` (`0 B` compile-time unroll), and `sm_90a`/`sm_100a` unlock true `setmaxnreg.dec 24..40` + `setmaxnreg.inc 232` TMA/WGMMA ping-pong.",
+      "hook": "On consumer `sm_86`/`sm_89` without `setmaxnreg`/TMA, naive producer/consumer warp specialization regresses `-16.6%` (`82.4` vs `98.8 TOPS`, `barrier=23.7%`) by wasting `25%` of TC warps and full consumer RF per producer, whereas intra-CTA named-barrier ping-pong (`bar.sync 1/2, 128` with literal IDs) boosts `1 CTA/SM \u00d7 256t` by `+11.4%` (`TC: 47.2% -> 59.5%`), register double-buffering (`frag0`/`frag1`) pays off only at `warps/SMSP <= 2` (`0 B` compile-time unroll), and `sm_90a`/`sm_100a` unlock true `setmaxnreg.dec 24..40` + `setmaxnreg.inc 232` TMA/WGMMA ping-pong.",
       "triggers": [
         {
           "pattern": "warp.?specializ|setmaxnreg|named.?bar.*ping.?pong|ping.?pong.*(?:bar\\.sync|wgmma|cta)|producer.?consumer.*warp|frag0|frag1|register.?double.?buffer",
@@ -5090,7 +5090,7 @@
       "verdict": "WIN",
       "source": "core",
       "rel_path": "recipes/wave-quantization-sm-quantum-lpt-and-hybrid-streamk.md",
-      "hook": "Live `sm_89` silicon (`34 SMs`, `2 CTAs/SM`, `P=68`) proves that under multi-CTA compute-bound execution, hardware backfills vacated SM slots so the true wave quantum is `N_SM` (`34`), NOT `P = N_SM × CTAs/SM` (`68`): `T = 102` (`1.50×P = 3.00×N_SM`) hits `97.9%` of peak (`166.98 TOPS`) while `T = 35/69/103/137` (`k·N_SM + 1`) are the real `-20%..-49%` cliffs; for skewed causal/MoE workloads, LPT reverse launch order wins `+10.1%` (`0` sync/regs) and `hi+lo` folded pairing wins `+43.2%` on single-wave grids.",
+      "hook": "Live `sm_89` silicon (`34 SMs`, `2 CTAs/SM`, `P=68`) proves that under multi-CTA compute-bound execution, hardware backfills vacated SM slots so the true wave quantum is `N_SM` (`34`), NOT `P = N_SM \u00d7 CTAs/SM` (`68`): `T = 102` (`1.50\u00d7P = 3.00\u00d7N_SM`) hits `97.9%` of peak (`166.98 TOPS`) while `T = 35/69/103/137` (`k\u00b7N_SM + 1`) are the real `-20%..-49%` cliffs; for skewed causal/MoE workloads, LPT reverse launch order wins `+10.1%` (`0` sync/regs) and `hi+lo` folded pairing wins `+43.2%` on single-wave grids.",
       "triggers": [
         {
           "pattern": "wave.?quant|tail.?wave|eta_sm|lpt.*(?:sched|causal|reverse)|reverse.*(?:causal|tile).*sched|hi\\+lo|folded.*pair|two.?tile.*stream.?k",
@@ -5106,7 +5106,7 @@
       "verdict": "WIN",
       "source": "core",
       "rel_path": "recipes/ncu-multipipe-stall-to-lever-balance-matrix.md",
-      "hook": "Closed-loop NCU warp-stall to orthogonal pipeline-balance matrix pairing `stall_barrier`, `stall_long_scoreboard`, `stall_short_scoreboard`, `stall_mio_throttle`, `stall_math_pipe_throttle`, `stall_not_selected`, `stall_lg_throttle`, and `stall_no_instruction` with `TC`/`ALU`/`FMA`/`LSU`/`XU`/`DRAM%` ceilings — separating healthy TC saturation (`TC >= 80%`, `math_pipe_throttle > 80%` -> PIVOT) from helper-pipe choking (`TC < 65%` -> UDP/LOP3/2-CTA/named-bar/LDSM rebalance).",
+      "hook": "Closed-loop NCU warp-stall to orthogonal pipeline-balance matrix pairing `stall_barrier`, `stall_long_scoreboard`, `stall_short_scoreboard`, `stall_mio_throttle`, `stall_math_pipe_throttle`, `stall_not_selected`, `stall_lg_throttle`, and `stall_no_instruction` with `TC`/`ALU`/`FMA`/`LSU`/`XU`/`DRAM%` ceilings \u2014 separating healthy TC saturation (`TC >= 80%`, `math_pipe_throttle > 80%` -> PIVOT) from helper-pipe choking (`TC < 65%` -> UDP/LOP3/2-CTA/named-bar/LDSM rebalance).",
       "triggers": [
         {
           "pattern": "1\\s*cta/sm|2\\s*ctas?/sm|barrier.?stagger|occupancy.?staircase|dead.?zone.*reg|theoreticaloccupancy|warps/smsp|1\\s*w/smsp|2\\s*w/smsp",
@@ -5126,7 +5126,7 @@
       "verdict": "WIN",
       "source": "core",
       "rel_path": "recipes/kv-page-4kib-alignment-and-tiered-dramless-nvme-l3-prefetch.md",
-      "hook": "Sub-byte quantized KV with non-4 KiB-aligned blocks (`704 B/tok`, `4 tok = 2,816 B`) wastes `31.25%` (`1,280 B`) per `4 KiB` slot, erasing disk compression, whereas exact `4 KiB`-multiple pages (`K5V4` `640 B/tok`, `32 tok = 20,480 B = 5 × 4 KiB`, `0 B` pad) preserve `1.60×` savings, cut LRU lookups `8×`, speed sparse decode `+4.2%..+7%`, and pair with `L-3` lookahead prefetch over `VRAM LRU -> OS Buffered Page Cache -> NVMe` (`9.58×` over `O_DIRECT` at `96.8%` hit, avoiding DRAM-less post-`fsync` `12.8 ms` `p99` cliffs).",
+      "hook": "Sub-byte quantized KV with non-4 KiB-aligned blocks (`704 B/tok`, `4 tok = 2,816 B`) wastes `31.25%` (`1,280 B`) per `4 KiB` slot, erasing disk compression, whereas exact `4 KiB`-multiple pages (`K5V4` `640 B/tok`, `32 tok = 20,480 B = 5 \u00d7 4 KiB`, `0 B` pad) preserve `1.60\u00d7` savings, cut LRU lookups `8\u00d7`, speed sparse decode `+4.2%..+7%`, and pair with `L-3` lookahead prefetch over `VRAM LRU -> OS Buffered Page Cache -> NVMe` (`9.58\u00d7` over `O_DIRECT` at `96.8%` hit, avoiding DRAM-less post-`fsync` `12.8 ms` `p99` cliffs).",
       "triggers": [
         {
           "pattern": "pcie_small_slice_fragmentation|4\\s*kib.*(?:pad|align)|page_pad_waste|dram.?less.*(?:nvme|ssd|fsync)|l-?3.*prefetch|nvme_tail_ratio|prefetch_headroom",
@@ -5162,7 +5162,7 @@
       "verdict": "WIN",
       "source": "core",
       "rel_path": "recipes/direct-quantized-q-zero-smem-stage-and-gqa-rcap-read-amplification.md",
-      "hook": "Direct `int32` (`char4`) loading of pre-rotated quantized `Q` into `dp4a` registers plus a zero-`F2I` Pure-INT epilogue (`REDUX.MAX` + `+12582912.0f` + `cvt.pack.sat.s8.s32.b32`, reversed `(a,b)` order) cuts SMEM `3.0×` (`1,632 -> 544 B`), BC `636×` (`1,273 -> 2`), and latency `-6.0%`; raising SIMT `R_CAP` to `rep` wins up to `rep = 8` (`89 -> 138.4 GB/s` on `D = 256, 256K`), whereas at `rep = 16` (`D = 128`) SIMT is compute-bound (`DRAM = 19.7%, fp32_fma = 25.1%, 5.75×` above DRAM floor) so widening `R_CAP` or adding SMEM `BAR.SYNC` regresses `-32%..-41%` and requires Tensor Core `IMMA.16832.S8` (`M = 16`).",
+      "hook": "Direct `int32` (`char4`) loading of pre-rotated quantized `Q` into `dp4a` registers plus a zero-`F2I` Pure-INT epilogue (`REDUX.MAX` + `+12582912.0f` + `cvt.pack.sat.s8.s32.b32`, reversed `(a,b)` order) cuts SMEM `3.0\u00d7` (`1,632 -> 544 B`), BC `636\u00d7` (`1,273 -> 2`), and latency `-6.0%`; raising SIMT `R_CAP` to `rep` wins up to `rep = 8` (`89 -> 138.4 GB/s` on `D = 256, 256K`), whereas at `rep = 16` (`D = 128`) SIMT is compute-bound (`DRAM = 19.7%, fp32_fma = 25.1%, 5.75\u00d7` above DRAM floor) so widening `R_CAP` or adding SMEM `BAR.SYNC` regresses `-32%..-41%` and requires Tensor Core `IMMA.16832.S8` (`M = 16`).",
       "triggers": [
         {
           "pattern": "kv_gqa_multi_read",
@@ -5202,7 +5202,7 @@
       "verdict": "CONDITIONAL",
       "source": "core",
       "rel_path": "recipes/rotated-kv-sqrt-whitening-3bit-splitplane-and-sink-seeded-block-skip.md",
-      "hook": "In sub-4-bit rotated KV (`K4V2`/`K3V2`/`K2V2`), block-level `sqrt`-whitening (`var^{1/4}`) folded once per block into `Q` cuts softmax KL `2.89x–3.06x` vs unwhitened and `1.23x–1.24x` vs full `1/sigma` (`0` per-token ops), and `3`-bit `2b u32 + 1b u16` split-planes cut L1TEX load sectors `6.0x` (`1.23x` fewer SM cycles on `sm_89`); `norm_match` regresses 2-bit `K`/`V`, and Cauchy-Schwarz block-skip (`q*mu + kappa*||q*sigma||`) skips `0.0%–1.6%` on diffuse text and requires strong learned sinks (`>= 10–12 nat`) plus `sink`-seeded `out.max` in every Split-K partition (`9.5% -> 31.7%` skip at `relL2 = 9.22e-4`)."
+      "hook": "In sub-4-bit rotated KV (`K4V2`/`K3V2`/`K2V2`), block-level `sqrt`-whitening (`var^{1/4}`) folded once per block into `Q` cuts softmax KL `2.89x\u20133.06x` vs unwhitened and `1.23x\u20131.24x` vs full `1/sigma` (`0` per-token ops), and `3`-bit `2b u32 + 1b u16` split-planes cut L1TEX load sectors `6.0x` (`1.23x` fewer SM cycles on `sm_89`); `norm_match` regresses 2-bit `K`/`V`, and Cauchy-Schwarz block-skip (`q*mu + kappa*||q*sigma||`) skips `0.0%\u20131.6%` on diffuse text and requires strong learned sinks (`>= 10\u201312 nat`) plus `sink`-seeded `out.max` in every Split-K partition (`9.5% -> 31.7%` skip at `relL2 = 9.22e-4`)."
     },
     {
       "id": "trellis-fine-ladder-gcd-hole-trap-and-row-scale-heal",
@@ -5212,7 +5212,7 @@
       "verdict": "WIN",
       "source": "kb",
       "rel_path": "recipes/trellis-fine-ladder-gcd-hole-trap-and-row-scale-heal.md",
-      "hook": "In two-plane modular/planar integer quantizers (`q = sc * base + delta * fine`), non-coprime parameters (`gcd(sc, delta) > 1`) collapse distinct levels and lose `5.0–9.8 dB` SQNR (`(4,2)` `46/256` unique `26.74 dB` vs coprime `(4,3)`/`(2,5)` `33.15–33.17 dB`, `(8,4)` vs `(8,5)` `+9.76 dB`); enforce `gcd(sc, delta) == 1`, gate synthetic Gaussian claims by Shannon's `6.0206 * R dB` ceiling, and fold zero-byte closed-form `row_scale_heal` on calibration activations to cut disjoint-holdout MSE by `3.4%–19.8%` (`-38%` on 4-bit 2D VQ)."
+      "hook": "In two-plane modular/planar integer quantizers (`q = sc * base + delta * fine`), non-coprime parameters (`gcd(sc, delta) > 1`) collapse distinct levels and lose `5.0\u20139.8 dB` SQNR (`(4,2)` `46/256` unique `26.74 dB` vs coprime `(4,3)`/`(2,5)` `33.15\u201333.17 dB`, `(8,4)` vs `(8,5)` `+9.76 dB`); enforce `gcd(sc, delta) == 1`, gate synthetic Gaussian claims by Shannon's `6.0206 * R dB` ceiling, and fold zero-byte closed-form `row_scale_heal` on calibration activations to cut disjoint-holdout MSE by `3.4%\u201319.8%` (`-38%` on 4-bit 2D VQ)."
     },
     {
       "id": "moe-monolithic-4kib-expert-block-and-gate-up-vs-down-fusion",
@@ -5222,7 +5222,7 @@
       "verdict": "WIN",
       "source": "kb",
       "rel_path": "recipes/moe-monolithic-4kib-expert-block-and-gate-up-vs-down-fusion.md",
-      "hook": "Fuse SwiGLU `gate_proj + up_proj` into one `w13` matrix while keeping `down_proj` mathematically separate across `SiLU(gate) * up`, and store each cold MoE expert (weights + scales) as one contiguous `4096 B`-aligned monolithic block — cutting random incompressible `O_DIRECT` NVMe fetch latency `2.69x–2.72x` for `100 KiB` sub-4b experts (`136.7` vs `371.4 us`) and `1.64x–2.15x` for `388 KiB` experts (`202.9` vs `332.7–436.4 us`)."
+      "hook": "Fuse SwiGLU `gate_proj + up_proj` into one `w13` matrix while keeping `down_proj` mathematically separate across `SiLU(gate) * up`, and store each cold MoE expert (weights + scales) as one contiguous `4096 B`-aligned monolithic block \u2014 cutting random incompressible `O_DIRECT` NVMe fetch latency `2.69x\u20132.72x` for `100 KiB` sub-4b experts (`136.7` vs `371.4 us`) and `1.64x\u20132.15x` for `388 KiB` experts (`202.9` vs `332.7\u2013436.4 us`)."
     },
     {
       "id": "speculative-drafter-kv-head-pruning-breaks-acceptance",
@@ -5242,7 +5242,7 @@
       "verdict": "CONDITIONAL",
       "source": "kb",
       "rel_path": "recipes/dfloat11-huffman-int8-decode-vs-fused-imma-and-pcie-streaming.md",
-      "hook": "Unfused Huffman/DFloat11 weight decompression (`read -> materialize DRAM -> read`) amplifies DRAM traffic to `22.5 bpw` and runs `2.91x` slower than direct INT8 GEMV on cold DRAM (`1,528.6` vs `525.0 us`), whereas a fused on-the-fly 2-level SMEM LUT decode (`6.5 bpw -> __dp4a`) hides behind cold DRAM latency for `1.28x` speedup (`410.6 us`, `326.9 GB/s` effective BW) — reversing to `2.53x` slower when weights fit in L2."
+      "hook": "Unfused Huffman/DFloat11 weight decompression (`read -> materialize DRAM -> read`) amplifies DRAM traffic to `22.5 bpw` and runs `2.91x` slower than direct INT8 GEMV on cold DRAM (`1,528.6` vs `525.0 us`), whereas a fused on-the-fly 2-level SMEM LUT decode (`6.5 bpw -> __dp4a`) hides behind cold DRAM latency for `1.28x` speedup (`410.6 us`, `326.9 GB/s` effective BW) \u2014 reversing to `2.53x` slower when weights fit in L2."
     },
     {
       "id": "vq-2d-4d-smem-lut-occupancy-vs-interleave-and-signvq-u7-avx2",
@@ -5288,7 +5288,7 @@
       "verdict": "WIN",
       "source": "kb",
       "rel_path": "recipes/q8-to-fp16x2-byte-perm-hsub2-vs-hfma2-precision-trap.md",
-      "hook": "Unpacking signed `int8x2 -> fp16x2` via `__byte_perm(x ^ 0x80808080u, 0x64646464u, sel)` + `__hsub2(1152.0f)` + `__hmul2(scale)` eliminates all scalar `I2F` instructions (`0` vs `40` `I2F`), runs `1.96x` faster on `sm_89` (`2,582.7` vs `1,317.3 Gelems/s`, `32` vs `38` regs), and is `0`-ULP bit-exact across all `256` `int8` values and scales (`1e-5..100.0`) — whereas naively fusing into `HFMA2(bits, scale, -1152*scale)` gives `0%` speedup and corrupts `256/256` values via FP16 overflow/cancellation.",
+      "hook": "Unpacking signed `int8x2 -> fp16x2` via `__byte_perm(x ^ 0x80808080u, 0x64646464u, sel)` + `__hsub2(1152.0f)` + `__hmul2(scale)` eliminates all scalar `I2F` instructions (`0` vs `40` `I2F`), runs `1.96x` faster on `sm_89` (`2,582.7` vs `1,317.3 Gelems/s`, `32` vs `38` regs), and is `0`-ULP bit-exact across all `256` `int8` values and scales (`1e-5..100.0`) \u2014 whereas naively fusing into `HFMA2(bits, scale, -1152*scale)` gives `0%` speedup and corrupts `256/256` values via FP16 overflow/cancellation.",
       "triggers": [
         {
           "pattern": "(?:q8|int8).*?(?:fp16|half2|hsub2|hfma2|i2f|dequant|0x6464)",
@@ -5304,7 +5304,7 @@
       "verdict": "CONDITIONAL",
       "source": "kb",
       "rel_path": "recipes/moe-lockfree-2ballot-route-dedup-small-batch.md",
-      "hook": "For small-batch MoE decode/verify (`T * topK <= 64` route slots), replacing a separate `coalesce`/histogram kernel + global `Tile` buffer with inline lock-free `2x __ballot_sync + __ffsll + __popcll` route deduplication eliminates 1 launch and `100%` of SMEM/Tile overhead, beating `coalesce+gemv` by `1.12x-1.27x` (`12.13` vs `15.46 us`) and uncoalesced `M=1` by `1.92x` (`12.13` vs `23.32 us`) under high expert collision (`14/40` unique) — while regressing vs L2-warm `M=1` when low collision creates `n=4` straggler CTAs (`39.73` vs `33.64 us` at `22/40` unique).",
+      "hook": "For small-batch MoE decode/verify (`T * topK <= 64` route slots), replacing a separate `coalesce`/histogram kernel + global `Tile` buffer with inline lock-free `2x __ballot_sync + __ffsll + __popcll` route deduplication eliminates 1 launch and `100%` of SMEM/Tile overhead, beating `coalesce+gemv` by `1.12x-1.27x` (`12.13` vs `15.46 us`) and uncoalesced `M=1` by `1.92x` (`12.13` vs `23.32 us`) under high expert collision (`14/40` unique) \u2014 while regressing vs L2-warm `M=1` when low collision creates `n=4` straggler CTAs (`39.73` vs `33.64 us` at `22/40` unique).",
       "triggers": [
         {
           "pattern": "(?:moe|expert).*?(?:dedup|coalesce|ballot|route|launch_overhead|small.?batch)",
@@ -5320,7 +5320,7 @@
       "verdict": "CONDITIONAL",
       "source": "kb",
       "rel_path": "recipes/gdn-wy-binary-block-inversion-log-depth.md",
-      "hook": "Inverting the chunked GDN WY lower-triangular matrix `(I + L)^-1` via recursive Binary Block Inversion (`[A 0; C D]^-1` cross-block `-D^-1 C A^-1`) cuts CTA barrier depth from `O(C)` (`126-190` barriers) to `O(log C)` (`12-14` barriers) with zero cumulative-decay divisions, speeding `sm_89` inversion `1.39x` at `C = 64` (`0.452 -> 0.324 ms`) and `1.36x` at `C = 96` (`0.844 -> 0.621 ms`) at `1e-6` FP64 residual — while amplifying round-off `~3.8-4.5x` more than sequential substitution on severely ill-conditioned (`cond >> 100`) chunks.",
+      "hook": "Inverting the chunked GDN WY lower-triangular matrix `(I + L)^-1` via recursive Binary Block Inversion (`[A 0; C D]^-1` cross-block `-D^-1 C A^-1`) cuts CTA barrier depth from `O(C)` (`126-190` barriers) to `O(log C)` (`12-14` barriers) with zero cumulative-decay divisions, speeding `sm_89` inversion `1.39x` at `C = 64` (`0.452 -> 0.324 ms`) and `1.36x` at `C = 96` (`0.844 -> 0.621 ms`) at `1e-6` FP64 residual \u2014 while amplifying round-off `~3.8-4.5x` more than sequential substitution on severely ill-conditioned (`cond >> 100`) chunks.",
       "triggers": [
         {
           "pattern": "(?:gdn|wy|triangular|tri_solve).*?(?:invert|inversion|barrier_bound|forward.?sub|block.?inv)",
@@ -5340,6 +5340,311 @@
       "triggers": [
         {
           "pattern": "(?:ldg\\.e\\.u8|ldg_u8|unaligned|34.?byte|q8_0|byte_perm|prmt\\.b32).*?(?:storm|funnelshift|planar|bit.?3|sign)",
+          "weight": 4
+        }
+      ]
+    },
+    {
+      "id": "cuda-host-callback-lazy-worker-affinity-starvation",
+      "op": "e2e.pipeline",
+      "bottleneck": "host-sync",
+      "backend": "cuda",
+      "verdict": "ANTI",
+      "source": "kb",
+      "rel_path": "recipes/cuda-host-callback-lazy-worker-affinity-starvation.md",
+      "hook": "Pinning the host decode thread to one CPU (`sched_setaffinity`) *before* the first `cudaLaunchHostFunc` causes CUDA's lazy internal callback worker thread to inherit that single-CPU mask, causing `200-943 us` preemption spikes (`943.05 us` max on Linux `sm_89`); replacing `cudaLaunchHostFunc` signaling with a stream-ordered 4-byte pinned `cudaMemcpyAsync` D2H flag cuts median handshake latency `2.9-5.2x` (`16.63-30.05 us -> 5.76 us`) and max tail latency `21-84x` (`238.9-943.1 us -> 11.18 us`).",
+      "triggers": [
+        {
+          "pattern": "(?:cudaLaunchHostFunc|cudaStreamAddCallback|sched_setaffinity|callback.?worker).*?(?:affinity|starv|pin|spin|d2h|latency)",
+          "weight": 4
+        }
+      ]
+    },
+    {
+      "id": "multivalue-half-split-warp-butterfly-sum",
+      "op": "attention.decode",
+      "bottleneck": "mio-throttle",
+      "backend": "cuda",
+      "verdict": "WIN",
+      "source": "kb",
+      "rel_path": "recipes/multivalue-half-split-warp-butterfly-sum.md",
+      "hook": "Reducing $P$ independent FP32 accumulators across 32 warp lanes via a half-split scatter-reduce butterfly requires only $P - 1 + (5 - \\log_2 P)$ `SHFL.BFLY` instructions instead of $5P$ (`P=4`: `6` reduce + `3` gather = `9` vs `20`; `P=8`: `9` vs `40` = `4.44x` fewer shuffles) while staying **100% bitwise `0-ULP` identical** (`bit_diffs = 0`), speeding `P=8` warp reductions `4.77x` (`2,403 -> 504 us`) and 4-head multi-query block scoring `1.40-1.71x` on `sm_89`.",
+      "triggers": [
+        {
+          "pattern": "(?:warp.?sum|shfl\\.bfly|half.?split|scatter.?reduce|multi.?query|4.?head).*?(?:butterfly|shfl|reduce|nq|mio)",
+          "weight": 4
+        }
+      ],
+      "checklists": [
+        {
+          "op": "attention.verify",
+          "role": "win",
+          "order": 4
+        }
+      ]
+    },
+    {
+      "id": "byte-perm-16entry-register-lut-and-packed-3bit-sign-fold",
+      "op": "gemm.quant",
+      "bottleneck": "smem-bank-conflict",
+      "backend": "cuda",
+      "verdict": "WIN",
+      "source": "kb",
+      "rel_path": "recipes/byte-perm-16entry-register-lut-and-packed-3bit-sign-fold.md",
+      "hook": "Decoding 8 packed 4-bit nonlinear codebook weights (`IQ4_NL`, `FP4`, custom 16-entry `int8` LUTs) via 8 branchless `__byte_perm` (`PRMT`) instructions over 4 register words (`table16`: `0` SMEM, `0` `LDC`) runs `1.29x` faster than branchy 4-nibble `PRMT`, `1.46x` faster than SMEM `int32_t[16]` LUTs, and **`11.0x` faster than `__constant__` LUTs** (`451.6` vs `40.9 GB/s` L2-warm on `sm_89`); for 3-bit `Q3_K` weights x 6-bit signed scales, `fold3_u32` packs `-s * q in [-128..124]` into signed `int8x4` with `0` overflow at `(-32, -4)` (`0/512` errors).",
+      "triggers": [
+        {
+          "pattern": "(?:table16|byte_perm|prmt|lut16|fold3|q3_k|iq4_nl|__constant__).*?(?:lut|codebook|3.?bit|scale.?fold|ldc)",
+          "weight": 4
+        }
+      ],
+      "checklists": [
+        {
+          "op": "gemm.quant",
+          "role": "win",
+          "order": 4
+        }
+      ]
+    },
+    {
+      "id": "quarter-warp-flipped-sts128-and-stride40-epilogue",
+      "op": "attention.prefill",
+      "bottleneck": "smem-bank-conflict",
+      "backend": "cuda",
+      "verdict": "WIN",
+      "source": "kb",
+      "rel_path": "recipes/quarter-warp-flipped-sts128-and-stride40-epilogue.md",
+      "hook": "Rotating two `uint4` write halves across quarter-warps (`flip = ((lane >> 2) & 1) << 2`) eliminates 2-way `STS.128` SMEM bank conflicts on XOR-swizzled 128B tiles at `+0 B` SMEM (`ncu` store bank conflicts **`2,228,224 -> 1`**, **`1.68x` speedup** on `sm_89`); for `float2` (`STS.64`) epilogue buffers, classic `+1` (`stride=33`) padding **crashes with `CUDA_ERROR_MISALIGNED_ADDRESS`** - use `+2` (`stride=34`) or 16B-aligned `+8` (`stride=40`, **`3.87x` speedup** vs `stride=32`).",
+      "triggers": [
+        {
+          "pattern": "(?:sts\\.128|sts\\.64|quarter.?warp|stride.?40|stride.?33|float2).*?(?:bank.?conflict|flip|swizzle|misalign|epilogue)",
+          "weight": 4
+        }
+      ]
+    },
+    {
+      "id": "anti-licm-volatile-lds-and-hash-spill-barrier",
+      "op": "gdn.prefill",
+      "bottleneck": "register-pressure",
+      "backend": "cuda",
+      "verdict": "WIN",
+      "source": "kb",
+      "rel_path": "recipes/anti-licm-volatile-lds-and-hash-spill-barrier.md",
+      "hook": "When `ptxas` CSE/LICM hoists loop-invariant SMEM scalars (`float4` per-token parameters) or hash offsets across register-heavy phases (e.g., 64-reg recurrent state or trellis Viterbi), register pressure blows past 255 regs into local-memory `STL`/`LDL` spills; blocking hoisting with `asm volatile(\"ld.shared.v4.f32 ...\")` (or `asm volatile(\"\" : \"+r\"(x))`) slashes register usage **`255 -> 130` (`-125` regs)**, eliminates **`96 B` stack / `256 B` spills -> `0 B`**, and delivers a **`2.16x` speedup** (`122.04 -> 56.40 us`) on `sm_89`.",
+      "triggers": [
+        {
+          "pattern": "(?:licm|anti.?hoist|asm.?volatile|ld\\.shared\\.v4|spill|255.?reg|viterbi).*?(?:hoist|spill|barrier|register|cse)",
+          "weight": 4
+        }
+      ],
+      "checklists": [
+        {
+          "op": "ssm.gdn",
+          "role": "win",
+          "order": 5
+        }
+      ]
+    },
+    {
+      "id": "heavy-child-last-dfs-and-liveness-smem-recurrent-tree-verify",
+      "op": "gdn.speculative-verify",
+      "bottleneck": "smem-capacity",
+      "backend": "cuda",
+      "verdict": "WIN",
+      "source": "kb",
+      "rel_path": "recipes/heavy-child-last-dfs-and-liveness-smem-recurrent-tree-verify.md",
+      "hook": "Speculative tree verification of recurrent/GDN states (`S=128`) using **heavy-child-last DFS** bounds live SMEM state checkpoints to `<= floor(log2 T)` (`<= 2` slots = `8 KiB` SMEM for all `T <= 14`, `0 B` DRAM snapshots); combined with **16-way single-warp split-CTA** mapping (`<<<dim3(hv, 16), 32>>>`, `512` CTAs vs `32`, `0` `__syncthreads()`), it delivers a **`17.52x` speedup** (`497.94 -> 28.43 us`, `relL2 = 1.66e-7`, `24 MiB -> 0 B` DRAM snapshots) on `sm_89`.",
+      "triggers": [
+        {
+          "pattern": "(?:heavy.?child|dfs|tree.?verify|split.?cta|recurrent|gdn|ssm).*?(?:checkpoint|smem|snapshot|liveness|warp|log2)",
+          "weight": 4
+        }
+      ],
+      "checklists": [
+        {
+          "op": "ssm.gdn",
+          "role": "win",
+          "order": 4
+        }
+      ]
+    },
+    {
+      "id": "linearized-atomicmax-top2-and-preshuffled-imma-lmhead-screen",
+      "op": "gemm.lm_head",
+      "bottleneck": "memory-bandwidth",
+      "backend": "cuda",
+      "verdict": "WIN",
+      "source": "kb",
+      "rel_path": "recipes/linearized-atomicmax-top2-and-preshuffled-imma-lmhead-screen.md",
+      "hook": "A lock-free 2-instruction `atomicMax` sequence (`old = atomicMax(&best[0], v); atomicMax(&best[1], min(old, v));`) tracks the **exact 2nd-largest lower bound** across any atomic linearization (including ties, `0` locks/SMEM); pairing warp-coalesced `FlatK16B` `uint4` bitplane loads + warp Top-2 pre-reduction beats 1-thread/row byte-strided `uint8_t` bitplane + per-thread `atomicCAS` by **`3.24x`** (`537.52 -> 166.03 us`, `72.4 -> 234.3 GB/s`) on `sm_89`.",
+      "triggers": [
+        {
+          "pattern": "(?:atomicMax|top.?2|runner.?up|bitplane|lm_head|preshuffl|atomicCAS).*?(?:lineariz|screen|coalesc|flatk16b|argmax)",
+          "weight": 4
+        }
+      ],
+      "checklists": [
+        {
+          "op": "lm_head",
+          "role": "win",
+          "order": 4
+        }
+      ]
+    },
+    {
+      "id": "register-cached-radix-topk-1024t-rf-spill-and-8bank-hist",
+      "op": "attention.sparse-index",
+      "bottleneck": "register-pressure",
+      "backend": "cuda",
+      "verdict": "ANTI",
+      "source": "kb",
+      "rel_path": "recipes/register-cached-radix-topk-1024t-rf-spill-and-8bank-hist.md",
+      "hook": "Declaring `uint32_t k_reg[66]` inside a `1024`-thread CTA radix Top-K kernel (`1024 x 66 = 67,584 > 65,536` physical SM registers on EVERY NVIDIA GPU) mathematically guarantees either `cudaErrorLaunchOutOfResources` (`89 regs` unconstrained) or forced local spills (`56 B` stack / `56 B` spill stores+loads under `__launch_bounds__(1024, 1)`); conversely, cutting to `512` threads while doubling `k_reg[128]` *still* spills `48 B` and runs **`1.43x` slower** (`103.2 vs 72.1 us`) - zero-spill register caching strictly requires `threads x (k_reg + ~24) <= 65,536` (`k_reg <= 40` at `1024t`, or `<= 100` at `512t`)!",
+      "triggers": [
+        {
+          "pattern": "(?:radix.?topk|k_reg|1024.?thread|65536|8.?bank|s_hist|envelope).*?(?:spill|rf|histogram|topk|launch.?out.?of)",
+          "weight": 4
+        }
+      ],
+      "checklists": [
+        {
+          "op": "attention.verify",
+          "role": "anti",
+          "order": 4
+        }
+      ]
+    },
+    {
+      "id": "prescaled-pow2-split-fp16-tc-and-nvfp4-scale-subnormal-cliff",
+      "op": "gemm.projection",
+      "bottleneck": "accuracy-parity",
+      "backend": "cuda",
+      "verdict": "ANTI",
+      "source": "kb",
+      "rel_path": "recipes/prescaled-pow2-split-fp16-tc-and-nvfp4-scale-subnormal-cliff.md",
+      "hook": "Algebraically folding an NVFP4 global down-projection scale ($s_{\\text{down}} \\approx 10^{-4}$) into SwiGLU's intermediate activation drives **`100%` (`20/20`) of `q8_1` FP16 block scales into FP16 subnormals** (`< 6.1e-5`); similarly, naive split-FP16 (`Q_hi + Q_lo`) loses `Q_lo` precision below `2^-14` (`1.71e-4` rel-L2 at `1e-4` scale), whereas exact power-of-2 prescaling ($2^{14 - q_e}$) cuts error **`2,068x`** (`8.27e-8`), and on heavy-tailed SwiGLU down projections `w4a4` suffers **`8.99x`** worse rel-L2 (`8.63%`) than `w4a8` (`0.96%`) while 2-limb `w4a4x2` achieves **`0.74%` (`1.29x` tighter than `w4a8`)**.",
+      "triggers": [
+        {
+          "pattern": "(?:subnormal|nvfp4|weight_scale_2|s_down|split.?fp16|w4a4x2|prescal|frexpf|ldexpf).*?(?:cliff|fold|swiglu|fp16|pow2)",
+          "weight": 4
+        }
+      ]
+    },
+    {
+      "id": "inplace-i32-to-f32-imma-epilogue-and-zero-vram-q8-repack",
+      "op": "gemm.prefill",
+      "bottleneck": "memory-capacity",
+      "backend": "cuda",
+      "verdict": "WIN",
+      "source": "kb",
+      "rel_path": "recipes/inplace-i32-to-f32-imma-epilogue-and-zero-vram-q8-repack.md",
+      "hook": "Eliminate 3 separate VRAM scratch allocations in INT8/FP16 prefill & quantized inference at `+0 B` steady-state VRAM: (1) alias `float* Y` directly as `int32_t*` for `CUBLAS_COMPUTE_32I` (`beta == 0, ldy == N, N % 4 == 0`) and convert in-place via `int4 -> float4` (`469.4 GB/s RW, 0 errs, 0 B scratch` on `sm_89`), (2) widen FP16 GEMM outputs (`ldc = 2*N` halves) to FP32 **backward from row end** (`356.5 GB/s RW, 0 errs, 0 B scratch`), and (3) repack resident `Q8_0` matrices **in-place** into 16B-aligned split-plane SoA (`+0 MiB` VRAM vs `+1.2 GiB` duplicate copy).",
+      "triggers": [
+        {
+          "pattern": "(?:in.?place|i32.?to.?f32|backward.*f16|q8_0.*repack|cublas_compute_32i).*?(?:alias|zero.?vram|widen|planar|scratch)",
+          "weight": 4
+        }
+      ]
+    },
+    {
+      "id": "split-k32-zero-half-mma-anti-and-adjacent-lane-half-load-prefetch",
+      "op": "gemm.quant",
+      "bottleneck": "compute-bound",
+      "backend": "cuda",
+      "verdict": "CONDITIONAL",
+      "source": "kb",
+      "rel_path": "recipes/split-k32-zero-half-mma-anti-and-adjacent-lane-half-load-prefetch.md",
+      "hook": "Splitting `K=16` scale groups (`Q6_K`, `NVFP4`, `IQ1_M`) by issuing `2x mma.m16n8k32` with half-zeroed operands (`ANTI`) wastes **`2.30x`** Tensor Core time (`253.24` vs `110.31 us`) and `+8` regs (`33` vs `25`) compared to `2x native mma.m16n8k16` on `sm_89`; separately, adjacent-lane 16B half-load + `__shfl_xor_sync(..., 1)` cuts K-quant prefetch registers **`-25%` (`64 -> 48` regs)** - apply ONLY when crossing a spill/occupancy boundary (`0.85x` slower when registers aren't tight), while 4-op IEEE-754 `UE8M0` bit-split + `E4M3` sign-XOR matches `frexpf` bit-for-bit (`0` diffs, `1.07x` faster).",
+      "triggers": [
+        {
+          "pattern": "(?:m16n8k32.*zero|m16n8k16|half.?load|adjacent.?lane|ue8m0|e4m3.*xor|k.?quant).*?(?:split|prefetch|shfl|transcode|sign)",
+          "weight": 4
+        }
+      ],
+      "checklists": [
+        {
+          "op": "gemm.quant",
+          "role": "anti",
+          "order": 4
+        }
+      ]
+    },
+    {
+      "id": "vmm-elastic-kv-expert-trading-and-incremental-eviction",
+      "op": "kv-cache",
+      "bottleneck": "memory-capacity",
+      "backend": "cuda",
+      "verdict": "WIN",
+      "source": "kb",
+      "rel_path": "recipes/vmm-elastic-kv-expert-trading-and-incremental-eviction.md",
+      "hook": "Using CUDA Driver VMM (`cuMemAddressReserve` / `cuMemUnmap` / `cuMemMap` at `2 MiB` granularity) lets KV cache grow zero-copy (`61.8 us / 2 MiB`, **`0 B` copy, `0 B` peak dual-VRAM spike** vs `+768 MiB` peak spike for `cudaMalloc+copy+free`) by dynamically reclaiming tail handles from the coldest MoE experts; pairing with **incremental pinned eviction segments** (allocating `cudaMallocHost` only for newly evicted slabs) cuts eviction pause **`26.02x`** (`737.62 -> 28.35 ms`) on `sm_89` vs a full-model pinned mirror, while a per-size-class VRAM floor (`floor_n = n_layers`) prevents mixed-quant expert starvation.",
+      "triggers": [
+        {
+          "pattern": "(?:cuMemMap|cuMemAddressReserve|cuMemUnmap|vmm|elastic.?kv|evict_segs|residency.?floor).*?(?:zero.?copy|kv|expert|evict|pin)",
+          "weight": 4
+        }
+      ]
+    },
+    {
+      "id": "copy-stream-sparse-events-deep-ring-and-memcpy-batch-crossover",
+      "op": "moe.offload",
+      "bottleneck": "io-bandwidth",
+      "backend": "cuda",
+      "verdict": "CONDITIONAL",
+      "source": "kb",
+      "rel_path": "recipes/copy-stream-sparse-events-deep-ring-and-memcpy-batch-crossover.md",
+      "hook": "CUDA 13+ `cudaMemcpyBatchAsync` slashes host submission overhead **`2.91-4.96x`** across all sizes, translating into real **`2.16x` / `1.36x`** wall-time speedups for small copies (`4 KiB / 32 KiB`) yet hitting a **PCIe wire wall (`0.87-1.11x`) at `>= 256 KiB..2 MiB`**; meanwhile, **zero-copy multi-size pinned pointer rotation** cuts `30 x 2 MiB` VRAM\u2194RAM expert exchange commits **`1.79x` (`8.67 -> 4.85 ms`, `-3.82 ms`)** on `sm_89`, and copy-stream sparse events (`1`/batch vs `1`/copy) are critical on WDDM (`-10..14%`) while nearly neutral on Linux (`10.59 -> 10.50 ms`).",
+      "triggers": [
+        {
+          "pattern": "(?:cudaMemcpyBatchAsync|sparse.?event|staging.?ring|exchange.?rotat|pointer.?swap|wddm).*?(?:pcie|wire|submit|batch|swap)",
+          "weight": 4
+        }
+      ]
+    },
+    {
+      "id": "cuda-graph-node-priority-and-busy-spin-utilization-illusion",
+      "op": "e2e.pipeline",
+      "bottleneck": "scheduling",
+      "backend": "cuda",
+      "verdict": "CONDITIONAL",
+      "source": "kb",
+      "rel_path": "recipes/cuda-graph-node-priority-and-busy-spin-utilization-illusion.md",
+      "hook": "Instantiating multi-branch CUDA Graphs with `cudaGraphInstantiateFlagUseNodePriority` preserves stream priorities (`low=0, high=-5` on `sm_89`), cutting a latency-critical serial branch's completion time **`3.13x`** (`2.323 -> 0.743 ms`) while sharing the GPU with a wide low-priority bandwidth kernel (`-2.5%` graph makespan); conversely, a **single-CTA 0-FLOP spin-poll kernel reports `nvidia-smi utilization.gpu = 100%`**, making `nvidia-smi` utilization a dangerous false proxy when evaluating overlap or cross-stream polling!",
+      "triggers": [
+        {
+          "pattern": "(?:cudaGraphInstantiateFlagUseNodePriority|node.?priority|busy.?spin|utilization\\.gpu|ld\\.acquire\\.gpu|st\\.release\\.gpu).*?(?:graph|stream|illusion|100%|sentinel|poll)",
+          "weight": 4
+        }
+      ]
+    },
+    {
+      "id": "inline-ptx-early-clobber-and-pdl-const-restrict-acqbulk-elimination",
+      "op": "e2e.pipeline",
+      "bottleneck": "coherence-and-sync",
+      "backend": "cuda",
+      "verdict": "ANTI",
+      "source": "kb",
+      "rel_path": "recipes/inline-ptx-early-clobber-and-pdl-const-restrict-acqbulk-elimination.md",
+      "hook": "Three verified silent-bug / perf traps in low-level CUDA PTX & MoE kernels: (1) multi-instruction inline PTX writing an in-out `\"+r\"(c)` operand before finishing reads of `%1/%2` (e.g., `sm_60` `vmad` `dp4a`) aliases `%0 == %1` when `c == a`, **silently corrupting `3,919 / 4,096` (`95.7%`) results** (`0 / 4,096` with fresh `\"=&r\"(r)` early-clobber); (2) on `sm_90+` PDL (`nvcc 13.5`), marking a dependent input `const __restrict__` before `griddepcontrol.wait` causes `ptxas` to **completely delete `ACQBULK`** and hoist `LDG.E.CONSTANT` above the wait; (3) uncoalesced per-lane MMA `atomicAdd` MoE scatter runs **`2.10x` slower** (`11.14` vs `5.30 us`) than SMEM-staged coalesced stores.",
+      "triggers": [
+        {
+          "pattern": "(?:early.?clobber|=&r|\\+r.*vmad|griddepcontrol|acqbulk|pdl.*restrict|atomicAdd.*scatter).*?(?:alias|corrupt|delete|hoist|pdl|moe)",
+          "weight": 4
+        }
+      ]
+    },
+    {
+      "id": "sparse-attn-certified-1xtf32-to-3xtf32-and-paired-gqa-merge",
+      "op": "attention.prefill",
+      "bottleneck": "compute-bound",
+      "backend": "cuda",
+      "verdict": "CONDITIONAL",
+      "source": "kb",
+      "rel_path": "recipes/sparse-attn-certified-1xtf32-to-3xtf32-and-paired-gqa-merge.md",
+      "hook": "Certified two-pass `1xTF32 -> 3xTF32` sparse-attention Top-K screening achieves **`0 / 64` Top-K mismatches** while rescoring only **`0.81%`** of blocks - **strictly requiring the two-sided `[tau_lo, tau_hi]` interval bracket** (single-threshold `tau_lo` misses `5-7/64` queries!) AND **TC compute-bound `M >= 64` tiling** (on DRAM-bound scalar dot products it is `0.94x` slower); similarly, **2-token paired GQA streaming merge** wins ONLY on `m16n8k16` TC kernels where `GQA=8` wastes half the 16-row M-tile (on SIMT without TC M-tile waste, serial `tid==0` merge + halved CTA count regresses **`0.36-0.46x`**!).",
+      "triggers": [
+        {
+          "pattern": "(?:1x.?tf32|3x.?tf32|tau_lo|tau_hi|paired.?gqa|two.?pointer.?merge|2.?token.*gqa).*?(?:certif|topk|rescore|merge|m16n8k16|overlap)",
           "weight": 4
         }
       ]
