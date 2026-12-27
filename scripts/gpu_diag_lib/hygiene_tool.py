@@ -9,19 +9,17 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .common import get_work_tmp_root, run_cmd
-from .hygiene_lexer import _mask_cpp_comments_only
+from .cuda_ast import mask_cpp, prefetch_cuda_asts
 from .hygiene_scanners import (
     _scan_dead_helpers,
     _scan_naming_recommendations,
-    _scan_smem_bank_conflicts,
     _scan_sync_hazards,
     _scan_tu_zoo_and_contracts,
-    _scan_unroll_hazards,
 )
 
 _STATIC_BANS: list[tuple[str, re.Pattern[str], str]] = [
-    ("BAN-14_MMA_H", re.compile(r"#\s*include\s*[<\"](?:mma\.h)[>\"]"), "Forbidden `<mma.h>` header (use direct PTX `mma.sync`)"),
-    ("BAN-14_WMMA", re.compile(r"\bnvcuda::wmma\b"), "Forbidden `nvcuda::wmma` API"),
+    ("BAN-14_MMA_H", re.compile(r"#\s*include\s*[<\"](?:[^>\"]*/)?mma\.h[>\"]"), "Forbidden `<mma.h>` header (use direct PTX `mma.sync`)"),
+    ("BAN-14_WMMA", re.compile(r"\b(?:nvcuda::)?wmma::|\busing\s+namespace\s+nvcuda(?:::wmma)?\b|\bnvcuda::wmma\b"), "Forbidden `nvcuda::wmma` API"),
     ("BAN-14_EXT_DSL", re.compile(r"#\s*include\s*[<\"](?:tl_templates|cutlass)/"), "Forbidden external CUTLASS/TileLang header"),
     ("BAN-17_CONST_LUT", re.compile(r"\b__constant__\b[^;\n]*\[\s*(?:3[2-9]|[4-9]\d|\d{3,})\s*\]"), "Large `__constant__` LUT (>=32 entries serializes divergent LDC up to 32x)"),
     ("BAN-18_FP16OUT", re.compile(r"\bfp16out\b|\bEP_HALF\b"), "Forbidden FP16 output epilogue (`fp16out`/`EP_HALF`)"),
@@ -42,6 +40,74 @@ def _find_jscpd_bin() -> str | None:
         if cand.is_file():
             return str(cand)
     return None
+
+
+_SIG_CLOSE_QUAL_RE = re.compile(r"^\s*(?:(?:const|noexcept|override|final)\s*)*\{")
+
+
+_CTRL_KW_BEFORE_PAREN_RE = re.compile(r"\b(?:if|for|while|switch|catch)(?:\s+constexpr)?\s*$")
+
+
+def _prev_open_paren_is_ctrl(code_lines: list[str], start: int) -> bool:
+    """Walk backwards from `start - 1` (up to 64 lines, stopping at top-level `;`/`{`/`}`) to see if an unmatched `(` belongs to `if`/`for`/`while`/`switch`/`catch`."""
+    prev_ctx = "\n".join(code_lines[max(0, start - 65) : start - 1])
+    depth = 0
+    for idx in range(len(prev_ctx) - 1, -1, -1):
+        ch = prev_ctx[idx]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            if depth == 0:
+                return bool(_CTRL_KW_BEFORE_PAREN_RE.search(prev_ctx[:idx]))
+            depth -= 1
+        elif depth == 0 and ch in (";", "{", "}"):
+            return False
+    return False
+
+
+def _span_is_sig_tail_short_prologue(code_lines: list[str], start: int, end: int, min_lines: int) -> bool:
+    """Return True if `[start..end]` (1-based) straddles an unmatched parameter-list `) {` with `< min_lines` body lines."""
+    if start < 1 or end < start or start > len(code_lines):
+        return False
+    # Reject control-flow conditions (`if ((a == 1) &&\n b == 2) {`) whose `(` opened on a preceding line
+    if _prev_open_paren_is_ctrl(code_lines, start):
+        return False
+    frag_lines = code_lines[start - 1 : min(end, len(code_lines))]
+    frag = "\n".join(frag_lines)
+    depth = 0
+    brace_pos: int | None = None
+    in_str: str | None = None
+    i = 0
+    while i < len(frag):
+        ch = frag[i]
+        if in_str is not None:
+            if ch == "\\" and i + 1 < len(frag):
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                m_open = _SIG_CLOSE_QUAL_RE.match(frag[i + 1 :])
+                if m_open:
+                    brace_pos = i + 1 + m_open.end()
+                    break
+                return False
+        i += 1
+    if brace_pos is None:
+        return False
+    tail = frag[brace_pos:]
+    body_lines = [ln.strip() for ln in tail.splitlines() if ln.strip() and ln.strip() != "}"]
+    return len(body_lines) < min_lines
 
 
 def _run_jscpd_clones(
@@ -84,27 +150,74 @@ def _run_jscpd_clones(
             }
         rep = json.loads(rep_path.read_text(encoding="utf-8", errors="replace"))
         tot = (rep.get("statistics") or {}).get("total") or {}
+        resolved_files = [f.resolve() for f in files]
+        by_name: dict[str, list[Path]] = {}
+        for rf in resolved_files:
+            by_name.setdefault(rf.name, []).append(rf)
+        code_cache: dict[str, list[str]] = {}
+
+        def _resolve_jscpd_path(path_str: str) -> Path | None:
+            cand = Path(path_str)
+            if cand.is_file():
+                return cand
+            norm = path_str.replace("\\", "/").lstrip("./")
+            for rf in resolved_files:
+                rstr = str(rf).replace("\\", "/")
+                if rstr == norm or rstr.endswith("/" + norm):
+                    return rf
+            hits = by_name.get(cand.name) or []
+            return hits[0] if len(hits) == 1 else None
+
+        def _get_code_lines(path_str: str) -> list[str]:
+            if path_str not in code_cache:
+                p = _resolve_jscpd_path(path_str)
+                if p is not None and p.is_file():
+                    code_cache[path_str] = mask_cpp(
+                        p.read_text(encoding="utf-8", errors="replace"),
+                        mask_strings=False,
+                    ).splitlines()
+                else:
+                    code_cache[path_str] = []
+            return code_cache[path_str]
+
         dups: list[dict[str, Any]] = []
+        filtered_sig_clones = 0
         for d in rep.get("duplicates") or []:
             f1 = d.get("firstFile") or {}
             f2 = d.get("secondFile") or {}
+            p1, s1, e1 = str(f1.get("name") or ""), int(f1.get("start") or 0), int(f1.get("end") or 0)
+            p2, s2, e2 = str(f2.get("name") or ""), int(f2.get("start") or 0), int(f2.get("end") or 0)
+            if (
+                _span_is_sig_tail_short_prologue(_get_code_lines(p1), s1, e1, min_lines)
+                and _span_is_sig_tail_short_prologue(_get_code_lines(p2), s2, e2, min_lines)
+            ):
+                filtered_sig_clones += 1
+                continue
             dups.append({
                 "kind": str(d.get("kind") or "exact"),
                 "lines": int(d.get("lines") or 0),
                 "tokens": int(d.get("tokens") or 0),
-                "first_file": str(f1.get("name") or ""),
-                "first_start": int(f1.get("start") or 0),
-                "first_end": int(f1.get("end") or 0),
-                "second_file": str(f2.get("name") or ""),
-                "second_start": int(f2.get("start") or 0),
-                "second_end": int(f2.get("end") or 0),
+                "first_file": p1,
+                "first_start": s1,
+                "first_end": e1,
+                "second_file": p2,
+                "second_start": s2,
+                "second_end": e2,
             })
         dups.sort(key=lambda x: (-x["lines"], -x["tokens"], x["first_file"], x["first_start"]))
+        total_lines = int(tot.get("lines") or 0)
+        dup_lines = sum(x["lines"] for x in dups) if filtered_sig_clones else int(tot.get("duplicatedLines") or 0)
+        dup_pct = (
+            round(100.0 * dup_lines / total_lines, 2)
+            if (filtered_sig_clones and total_lines > 0)
+            else (0.0 if filtered_sig_clones else float(tot.get("percentage") or 0.0))
+        )
         return {
             "tool_missing": False,
-            "clones": int(tot.get("clones") or len(dups)),
-            "duplicated_lines": int(tot.get("duplicatedLines") or 0),
-            "duplicated_pct": float(tot.get("percentage") or 0.0),
+            "clones": len(dups) if filtered_sig_clones else int(tot.get("clones") or len(dups)),
+            "duplicated_lines": dup_lines,
+            "duplicated_pct": dup_pct,
+            "filtered_signature_clones": filtered_sig_clones,
             "duplicates": dups,
         }
     finally:
@@ -125,6 +238,7 @@ def run_hygiene(
     min_dup_tokens: int = 50,
     max_dup_clones: int = 0,
     check_dead_helpers: bool | None = None,
+    check_naming: bool = True,
 ) -> dict[str, Any]:
     """Audit LOC limits, non-ASCII bytes, `#if __CUDA_ARCH__`, static bans, Pure-INT FP, dead helpers, and jscpd clones."""
     files: list[Path] = []
@@ -165,13 +279,14 @@ def run_hygiene(
         "naming_recommendations": 0,
     }
     file_stats: list[dict[str, Any]] = []
+    file_texts: dict[Path, str] = {f: f.read_bytes().decode("utf-8", errors="replace") for f in files}
+    prefetch_cuda_asts(list(file_texts.values()))
 
     for f in files:
-        raw = f.read_bytes()
-        txt = raw.decode("utf-8", errors="replace")
+        txt = file_texts[f]
         lines = txt.splitlines()
         loc = len(lines)
-        p_str = str(f).replace("\\", "/")
+        p_str = str(f.resolve()).replace("\\", "/")
         is_cu = f.suffix in (".cu", ".cuh")
         is_k0 = is_cu and ("/common/" in p_str or "/skeletons/" in p_str)
         limit = max_k0_loc if is_k0 else (max_cu_loc if is_cu else max_cpp_loc)
@@ -189,15 +304,17 @@ def run_hygiene(
                 "snippet": f"LOC={loc} exceeds ceiling {limit}",
             })
 
-        code_lines = _mask_cpp_comments_only(txt).splitlines()
+        code_lines = mask_cpp(txt, mask_strings=True).splitlines()
+        code_with_str_lines = mask_cpp(txt, mask_strings=False).splitlines()
         for idx, ln in enumerate(lines, 1):
             if any(ord(ch) >= 128 for ch in ln):
                 non_ascii_lines.append(idx)
             code_ln = code_lines[idx - 1] if idx - 1 < len(code_lines) else ""
+            code_str_ln = code_with_str_lines[idx - 1] if idx - 1 < len(code_with_str_lines) else ""
             stripped = ln.strip()
-            if not code_ln.strip():
+            if not code_str_ln.strip():
                 continue
-            if check_arch_ifdef and is_cu and _ARCH_IFDEF_RE.search(code_ln):
+            if check_arch_ifdef and is_cu and _ARCH_IFDEF_RE.search(code_str_ln):
                 arch_lines.append(idx)
                 counts["arch_ifdef_hits"] += 1
                 violations.append({
@@ -208,7 +325,9 @@ def run_hygiene(
                     "snippet": stripped[:120],
                 })
             for rule_id, pat, desc in _STATIC_BANS:
-                if pat.search(code_ln):
+                # `#include <...>` / `#include "..."` needs string/header path intact; other bans exclude strings
+                target_ln = code_str_ln if (rule_id in ("BAN-14_MMA_H", "BAN-14_EXT_DSL") and code_str_ln.lstrip().startswith("#")) else code_ln
+                if pat.search(target_ln):
                     ban_cnt += 1
                     counts["static_bans"] += 1
                     violations.append({
@@ -223,7 +342,7 @@ def run_hygiene(
             counts["non_ascii"] += len(non_ascii_lines)
             violations.append({
                 "rule": "NON_ASCII",
-                "severity": "MEDIUM",
+                "severity": "HIGH",
                 "file": str(f),
                 "line": non_ascii_lines[0],
                 "snippet": f"{len(non_ascii_lines)} non-ASCII line(s): {non_ascii_lines[:6]}",
@@ -240,10 +359,8 @@ def run_hygiene(
         })
 
     _scan_tu_zoo_and_contracts(files, violations, counts)
-    _scan_smem_bank_conflicts(files, violations, counts)
     _scan_sync_hazards(files, violations, counts)
-    _scan_unroll_hazards(files, violations, counts)
-    naming_recs = _scan_naming_recommendations(files)
+    naming_recs = _scan_naming_recommendations(files) if check_naming else []
     counts["naming_recommendations"] = len(naming_recs)
 
     auto_dead_eligible = any(sp.is_dir() for sp in src_paths) or any(f.suffix in (".cu", ".cpp") for f in files)

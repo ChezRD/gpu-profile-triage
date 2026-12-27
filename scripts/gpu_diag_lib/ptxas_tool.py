@@ -23,30 +23,57 @@ from .docker_tool import DockerExecSession, acquire_docker_session, run_in_docke
 DEFAULT_RUNGS = ["sm_61", "sm_70", "sm_75", "sm_80", "sm_86", "sm_89", "sm_90a", "sm_100a", "sm_120a"]
 LEGACY_RUNGS = {"sm_50", "sm_52", "sm_53", "sm_60", "sm_61", "sm_62", "sm_70", "sm_72"}
 
-# Per-SM hardware limits (max_regs_per_sm, max_warps_per_sm, max_ctas_per_sm, max_smem_bytes, reserved_smem_bytes)
-_SM_HW_CAPS: dict[str, tuple[int, int, int, int, int]] = {
-    "sm_61": (65536, 64, 32, 98304, 0),
-    "sm_70": (65536, 64, 32, 98304, 0),
-    "sm_75": (65536, 32, 16, 65536, 0),
-    "sm_80": (65536, 64, 32, 167936, 1024),
-    "sm_86": (65536, 48, 16, 102400, 1024),
-    "sm_87": (65536, 48, 16, 167936, 1024),
-    "sm_89": (65536, 48, 24, 102400, 1024),
-    "sm_90a": (65536, 64, 32, 233472, 1024),
-    "sm_100a": (65536, 64, 32, 233472, 1024),
-    "sm_120a": (65536, 48, 24, 131072, 1024),
-    "sm_121a": (65536, 48, 24, 131072, 1024),
+# Per-SM hardware limits:
+#   (max_regs_per_sm, max_warps_per_sm, max_ctas_per_sm, max_smem_bytes, reserved_smem_bytes, smem_align_bytes, max_barriers_per_sm, max_smem_per_block)
+# Verified verbatim against CUDA 13.5 `/opt/cuda/include/cuda_occupancy.h` & live `sm_89` silicon.
+_SM_HW_CAPS: dict[str, tuple[int, int, int, int, int, int, int, int]] = {
+    "sm_61": (65536, 64, 32, 98304, 0, 256, 64, 49152),
+    "sm_70": (65536, 64, 32, 98304, 0, 256, 64, 98304),
+    "sm_75": (65536, 32, 16, 65536, 0, 256, 32, 65536),
+    "sm_80": (65536, 64, 32, 167936, 1024, 128, 64, 166912),
+    "sm_86": (65536, 48, 16, 102400, 1024, 128, 16, 101376),
+    "sm_87": (65536, 48, 16, 167936, 1024, 128, 16, 166912),
+    "sm_88": (65536, 48, 16, 102400, 1024, 128, 16, 101376),
+    "sm_89": (65536, 48, 24, 102400, 1024, 128, 24, 101376),
+    "sm_90": (65536, 64, 32, 233472, 1024, 128, 64, 232448),
+    "sm_90a": (65536, 64, 32, 233472, 1024, 128, 64, 232448),
+    "sm_100": (65536, 64, 32, 233472, 1024, 128, 64, 232448),
+    "sm_100a": (65536, 64, 32, 233472, 1024, 128, 64, 232448),
+    "sm_103": (65536, 64, 32, 233472, 1024, 128, 64, 232448),
+    "sm_103a": (65536, 64, 32, 233472, 1024, 128, 64, 232448),
+    "sm_107": (65536, 64, 16, 335872, 1024, 128, 16, 334848),
+    "sm_107a": (65536, 64, 16, 335872, 1024, 128, 16, 334848),
+    "sm_110": (65536, 64, 24, 233472, 1024, 128, 24, 232448),
+    "sm_110a": (65536, 64, 24, 233472, 1024, 128, 24, 232448),
+    "sm_120": (65536, 48, 24, 102400, 1024, 128, 24, 101376),
+    "sm_120a": (65536, 48, 24, 102400, 1024, 128, 24, 101376),
+    "sm_121": (65536, 48, 24, 102400, 1024, 128, 24, 101376),
+    "sm_121a": (65536, 48, 24, 102400, 1024, 128, 24, 101376),
 }
 
+
+def _resolve_sm_hw_caps(arch: str) -> tuple[int, int, int, int, int, int, int, int]:
+    key = (arch or "").strip().lower()
+    if key in _SM_HW_CAPS:
+        return _SM_HW_CAPS[key]
+    base = key.rstrip("af")
+    if base in _SM_HW_CAPS:
+        return _SM_HW_CAPS[base]
+    if f"{base}a" in _SM_HW_CAPS:
+        return _SM_HW_CAPS[f"{base}a"]
+    raise ValueError(f"Unsupported/unknown SM architecture `{arch}` in _SM_HW_CAPS")
+
 _ENTRY_RE = re.compile(r"Compiling entry function '([^']+)' for '([^']+)'")
+_FUNC_PROPS_HDR_RE = re.compile(r"Function properties for\s+(\S+)")
 _PROPS_RE = re.compile(r"(\d+)\s+bytes stack frame,\s+(\d+)\s+bytes spill stores,\s+(\d+)\s+bytes spill loads")
 _USED_RE = re.compile(r"Used\s+(\d+)\s+registers")
 _BAR_RE = re.compile(r"used\s+(\d+)\s+barriers")
 _SMEM_RE = re.compile(r"(\d+)\s+bytes smem")
 _CUM_STACK_RE = re.compile(r"(\d+)\s+bytes cumulative stack size")
 _CMEM_RE = re.compile(r"(\d+)\s+bytes\s+(cmem\[\d+\])")
+_WARN_LINE_RE = re.compile(r"(?:ptxas|nvlink)\s+warning|:\s*warning\b", re.I)
 
-_SASS_LINE_RE = re.compile(r"/\*([0-9a-fA-F]+)\*/\s+(?:@!?P\d+\s+)?([A-Z][A-Z0-9_.]*)\s*(.*?);")
+_SASS_LINE_RE = re.compile(r"/\*([0-9a-fA-F]+)\*/\s+(?:\{\s*)?(?:@!?U?P(?:T|\d+)\s+)?([A-Z][A-Z0-9_.]*)\s*(.*?);")
 
 
 def parse_ptxas_stderr(stderr_text: str) -> tuple[list[dict[str, Any]], list[str]]:
@@ -54,10 +81,11 @@ def parse_ptxas_stderr(stderr_text: str) -> tuple[list[dict[str, Any]], list[str
     entries: list[dict[str, Any]] = []
     warnings: list[str] = []
     cur: dict[str, Any] | None = None
+    in_callee_props = False
 
     for raw in stderr_text.splitlines():
         ln = raw.strip()
-        if "ptxas warning" in ln.lower() or ": warning" in ln.lower():
+        if _WARN_LINE_RE.search(ln):
             warnings.append(ln)
         m_ent = _ENTRY_RE.search(ln)
         if m_ent:
@@ -74,17 +102,25 @@ def parse_ptxas_stderr(stderr_text: str) -> tuple[list[dict[str, Any]], list[str
                 "cmem": {},
             }
             entries.append(cur)
+            in_callee_props = False
             continue
         if cur is None:
             continue
+        m_fp = _FUNC_PROPS_HDR_RE.search(ln)
+        if m_fp:
+            callee = m_fp.group(1).strip("'\"")
+            in_callee_props = callee != cur["kernel"]
+            continue
         m_p = _PROPS_RE.search(ln)
         if m_p:
-            cur["stack_bytes"] = int(m_p.group(1))
-            cur["spill_stores"] = int(m_p.group(2))
-            cur["spill_loads"] = int(m_p.group(3))
+            if not in_callee_props:
+                cur["stack_bytes"] = int(m_p.group(1))
+                cur["spill_stores"] = int(m_p.group(2))
+                cur["spill_loads"] = int(m_p.group(3))
             continue
         m_u = _USED_RE.search(ln)
         if m_u:
+            in_callee_props = False
             cur["regs"] = int(m_u.group(1))
             mb = _BAR_RE.search(ln)
             if mb:
@@ -100,21 +136,18 @@ def parse_ptxas_stderr(stderr_text: str) -> tuple[list[dict[str, Any]], list[str
     return entries, warnings
 
 
-def _extract_cubin_c4_relocs(cubin_path: Path) -> dict[int, str]:
-    """Parse ELF64 `.rel.nv.constant4` / `.rela.nv.constant4` relocations directly from cubin bytes.
-
-    Returns `{c4_byte_offset: symbol_name}` with zero external tool dependency.
-    """
+def _read_elf64_sections(cubin_path: Path) -> tuple[bytes, bytes, list[tuple[int, str, int, int, int, int, int]]] | None:
+    """Parse ELF64 little-endian section headers once. Returns `(buf, shstr, [(idx, name, sh_type, sh_offset, sh_size, sh_link, sh_entsize)])`."""
     try:
         buf = cubin_path.read_bytes()
     except OSError:
-        return {}
+        return None
     if len(buf) < 64 or buf[:4] != b"\x7fELF" or buf[4] != 2 or buf[5] != 1:
-        return {}
+        return None
     e_shoff = struct.unpack_from("<Q", buf, 40)[0]
     e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", buf, 58)
-    if e_shoff == 0 or e_shnum == 0 or e_shentsize < 64 or e_shoff + e_shnum * e_shentsize > len(buf):
-        return {}
+    if e_shoff == 0 or e_shnum == 0 or e_shentsize < 64 or e_shstrndx >= e_shnum or e_shoff + e_shnum * e_shentsize > len(buf):
+        return None
 
     def _sh(idx: int) -> tuple[int, int, int, int, int, int]:
         off = e_shoff + idx * e_shentsize
@@ -124,42 +157,50 @@ def _extract_cubin_c4_relocs(cubin_path: Path) -> dict[int, str]:
         sh_entsize = struct.unpack_from("<Q", buf, off + 56)[0]
         return sh_name, sh_type, sh_offset, sh_size, sh_link, sh_entsize
 
-    def _cstr(table: bytes, off: int) -> str:
-        if off < 0 or off >= len(table):
-            return ""
-        end = table.find(b"\x00", off)
-        return table[off : (end if end != -1 else len(table))].decode("utf-8", errors="replace")
-
-    if e_shstrndx >= e_shnum:
-        return {}
     _, _, str_off, str_sz, _, _ = _sh(e_shstrndx)
     shstr = buf[str_off : str_off + str_sz]
-
-    out: dict[int, str] = {}
+    secs: list[tuple[int, str, int, int, int, int, int]] = []
     for idx in range(e_shnum):
         sh_name, sh_type, sh_offset, sh_size, sh_link, sh_entsize = _sh(idx)
-        sname = _cstr(shstr, sh_name)
-        if sname not in (".rel.nv.constant4", ".rela.nv.constant4"):
-            continue
-        if sh_type not in (4, 9) or sh_link >= e_shnum:
+        end = shstr.find(b"\x00", sh_name) if 0 <= sh_name < len(shstr) else -1
+        sname = shstr[sh_name : (end if end != -1 else len(shstr))].decode("utf-8", errors="replace") if 0 <= sh_name < len(shstr) else ""
+        secs.append((idx, sname, sh_type, sh_offset, sh_size, sh_link, sh_entsize))
+    return buf, shstr, secs
+
+
+def _elf_cstr(table: bytes, off: int) -> str:
+    if off < 0 or off >= len(table):
+        return ""
+    end = table.find(b"\x00", off)
+    return table[off : (end if end != -1 else len(table))].decode("utf-8", errors="replace")
+
+
+def _extract_cubin_c4_relocs(cubin_path: Path) -> dict[int, str]:
+    """Parse ELF64 `.rel.nv.constant4` / `.rela.nv.constant4` relocations directly from cubin bytes."""
+    parsed = _read_elf64_sections(cubin_path)
+    if parsed is None:
+        return {}
+    buf, _shstr, secs = parsed
+    out: dict[int, str] = {}
+    for _idx, sname, sh_type, sh_offset, sh_size, sh_link, sh_entsize in secs:
+        if sname not in (".rel.nv.constant4", ".rela.nv.constant4") or sh_type not in (4, 9) or sh_link >= len(secs):
             continue
         ent_sz = sh_entsize or (24 if sh_type == 4 else 16)
-        _, _, sym_off, sym_sz, sym_str_idx, sym_entsz = _sh(sh_link)
-        if sym_str_idx >= e_shnum:
+        _, _, _, sym_off, sym_sz, sym_str_idx, sym_entsz = secs[sh_link]
+        if sym_str_idx >= len(secs):
             continue
         sym_entsz = sym_entsz or 24
-        _, _, sstr_off, sstr_sz, _, _ = _sh(sym_str_idx)
+        _, _, _, sstr_off, sstr_sz, _, _ = secs[sym_str_idx]
         symtab = buf[sym_off : sym_off + sym_sz]
         strtab = buf[sstr_off : sstr_off + sstr_sz]
         pos = sh_offset
         end = min(len(buf), sh_offset + sh_size)
         while pos + ent_sz <= end:
             r_offset, r_info = struct.unpack_from("<QQ", buf, pos)
-            sym_idx = r_info >> 32
-            st_off = sym_idx * sym_entsz
+            st_off = (r_info >> 32) * sym_entsz
             if st_off + 4 <= len(symtab):
                 st_name = struct.unpack_from("<I", symtab, st_off)[0]
-                nm = _cstr(strtab, st_name)
+                nm = _elf_cstr(strtab, st_name)
                 if nm:
                     out[int(r_offset)] = nm
             pos += ent_sz
@@ -167,75 +208,33 @@ def _extract_cubin_c4_relocs(cubin_path: Path) -> dict[int, str]:
 
 
 def _extract_cubin_local_funcs(cubin_path: Path) -> dict[str, list[tuple[int, int, str]]]:
-    """Parse ELF64 `.symtab` local `STT_FUNC` symbols inside `.text.<entry>` sections.
-
-    Returns `{entry_mangled_sym: [(start_addr, end_addr, local_sym_name), ...]}` so
-    `CALL.REL.NOINC 0xADDR` targets are cryptographically classified as user `__noinline__`
-    helpers (`$<entry>$<user_sym>`) vs compiler math slowpaths (`$__internal_*` / `__cuda_sm*`).
-    """
-    try:
-        buf = cubin_path.read_bytes()
-    except OSError:
+    """Parse ELF64 `.symtab` local `STT_FUNC` symbols inside `.text.<entry>` sections."""
+    parsed = _read_elf64_sections(cubin_path)
+    if parsed is None:
         return {}
-    if len(buf) < 64 or buf[:4] != b"\x7fELF" or buf[4] != 2 or buf[5] != 1:
-        return {}
-    e_shoff = struct.unpack_from("<Q", buf, 40)[0]
-    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", buf, 58)
-    if e_shoff == 0 or e_shnum == 0 or e_shentsize < 64 or e_shoff + e_shnum * e_shentsize > len(buf):
-        return {}
-
-    def _sh(idx: int) -> tuple[int, int, int, int, int, int]:
-        off = e_shoff + idx * e_shentsize
-        sh_name, sh_type = struct.unpack_from("<II", buf, off)
-        sh_offset, sh_size = struct.unpack_from("<QQ", buf, off + 24)
-        sh_link = struct.unpack_from("<I", buf, off + 40)[0]
-        sh_entsize = struct.unpack_from("<Q", buf, off + 56)[0]
-        return sh_name, sh_type, sh_offset, sh_size, sh_link, sh_entsize
-
-    def _cstr(table: bytes, off: int) -> str:
-        if off < 0 or off >= len(table):
-            return ""
-        end = table.find(b"\x00", off)
-        return table[off : (end if end != -1 else len(table))].decode("utf-8", errors="replace")
-
-    if e_shstrndx >= e_shnum:
-        return {}
-    _, _, str_off, str_sz, _, _ = _sh(e_shstrndx)
-    shstr = buf[str_off : str_off + str_sz]
-
-    sec_to_entry: dict[int, str] = {}
-    for idx in range(e_shnum):
-        sh_name, _, _, _, _, _ = _sh(idx)
-        sname = _cstr(shstr, sh_name)
-        if sname.startswith(".text."):
-            sec_to_entry[idx] = sname[len(".text."):]
-
+    buf, _shstr, secs = parsed
+    sec_to_entry = {idx: sname[len(".text."):] for idx, sname, *_ in secs if sname.startswith(".text.")}
     out: dict[str, list[tuple[int, int, str]]] = {}
-    for idx in range(e_shnum):
-        _, sh_type, sh_offset, sh_size, sh_link, sh_entsize = _sh(idx)
-        if sh_type != 2 or sh_link >= e_shnum:  # SHT_SYMTAB == 2
+    for _idx, _sname, sh_type, sh_offset, sh_size, sh_link, sh_entsize in secs:
+        if sh_type != 2 or sh_link >= len(secs):  # SHT_SYMTAB == 2
             continue
         ent_sz = sh_entsize or 24
-        _, _, sstr_off, sstr_sz, _, _ = _sh(sh_link)
+        _, _, _, sstr_off, sstr_sz, _, _ = secs[sh_link]
         strtab = buf[sstr_off : sstr_off + sstr_sz]
         pos = sh_offset
         end = min(len(buf), sh_offset + sh_size)
         while pos + ent_sz <= end:
             st_name, st_info, _st_other, st_shndx, st_value, st_size = struct.unpack_from("<IBBHQQ", buf, pos)
             pos += ent_sz
-            st_bind = st_info >> 4
-            st_type = st_info & 0xF
-            if st_bind != 0 or st_type != 2:  # STB_LOCAL (0) & STT_FUNC (2)
+            if (st_info >> 4) != 0 or (st_info & 0xF) != 2:  # STB_LOCAL (0) & STT_FUNC (2)
                 continue
             entry = sec_to_entry.get(st_shndx)
             if not entry:
                 continue
-            nm = _cstr(strtab, st_name)
-            if not nm:
-                continue
-            lo = int(st_value)
-            hi = lo + max(16, int(st_size))
-            out.setdefault(entry, []).append((lo, hi, nm))
+            nm = _elf_cstr(strtab, st_name)
+            if nm:
+                lo = int(st_value)
+                out.setdefault(entry, []).append((lo, lo + max(16, int(st_size)), nm))
     return out
 
 
@@ -328,6 +327,7 @@ def inspect_cubin_sass_metrics(
         sym = lines[0].strip()
         addr_to_op: dict[int, str] = {}
         addr_to_ops: dict[int, str] = {}
+        addr_to_idx: dict[int, int] = {}
         insts: list[tuple[int, str, str]] = []
         for ln in lines[1:]:
             m = _SASS_LINE_RE.search(ln)
@@ -338,6 +338,7 @@ def inspect_cubin_sass_metrics(
             ops = m.group(3)
             addr_to_op[addr] = op
             addr_to_ops[addr] = ops
+            addr_to_idx[addr] = len(insts)
             insts.append((addr, op, ops))
         stl = ldl = ldg_u8 = lds_u8 = real_calls = exit_tramps = graph_cond_calls = shfl_tramp_spills = 0
         noinline_calls = noinline_allowed_calls = slowpath_calls = 0
@@ -486,94 +487,101 @@ def inspect_cubin_sass_metrics(
                 #       and <=4-inst bare `__syncwarp()` thunks (`WARPSYNC + IMAD/MOV/NOP + RET`).
                 # Filter all four while keeping real outlined calls (fdiv/__frcp_rn slowpath, __noinline__, CALL.ABS).
                 m_tgt = re.search(r"0x([0-9a-fA-F]+)", ops)
-                if "REL.NOINC" in op and m_tgt:
-                    tgt = int(m_tgt.group(1), 16)
-                    if not has_ret and tgt in addr_to_op:
-                        exit_tramps += 1
-                        continue
-                    tgt_op = addr_to_op.get(tgt, "")
-                    is_jump_over_bra = (tgt == _addr + 32) and addr_to_op.get(_addr + 16, "").startswith("BRA")
-                    is_warpsync_thunk = False
-                    is_shfl_tramp_spill = False
-                    if not is_jump_over_bra:
-                        thunk_ops: list[tuple[str, str]] = []
-                        for step in range(12):
-                            ta = tgt + step * 16
-                            top = addr_to_op.get(ta)
-                            if top is None:
-                                break
-                            thunk_ops.append((top, addr_to_ops.get(ta, "")))
-                            if top.startswith("RET"):
-                                break
-
-                        def _is_collective_thunk_ok(x_op: str, x_ops: str) -> bool:
-                            base_op = x_op.split(".", 1)[0]
-                            if base_op in (
-                                "IMAD", "MOV", "ISETP", "LOP3", "SEL", "WARPSYNC",
-                                "SHFL", "VOTE", "MATCH", "REDUX", "RET", "NOP",
-                            ):
-                                return True
-                            if base_op == "S2R" and re.search(r"\bSR_(?:TID|LANEID)\b", x_ops):
-                                return True
-                            return x_op == "HFMA2.MMA" and bool(re.fullmatch(r"R\d+,\s*-RZ,\s*RZ,\s*0,\s*0", x_ops.strip()))
-
-                        def _is_bare_syncwarp_ok(x_op: str) -> bool:
-                            return x_op.split(".", 1)[0] in ("IMAD", "MOV", "WARPSYNC", "RET", "NOP")
-
-                        def _is_conv_stub_ok(x_op: str) -> bool:
-                            return x_op.startswith(("IMAD.MOV", "MOV", "RET", "NOP"))
-
-                        def _is_bpt_trap_stub_ok(x_op: str) -> bool:
-                            return x_op.startswith(("BPT.TRAP", "IMAD.MOV", "MOV", "RET", "NOP"))
-
-                        if thunk_ops and thunk_ops[-1][0].startswith("RET"):
-                            has_ws = any(x[0].startswith("WARPSYNC") for x in thunk_ops)
-                            has_collective = any(x[0].startswith(("SHFL", "VOTE", "MATCH", "REDUX")) for x in thunk_ops)
-                            has_local_spill = any(x[0].split(".", 1)[0] in ("STL", "LDL") for x in thunk_ops)
-                            if has_local_spill and (has_ws or has_collective):
-                                is_shfl_tramp_spill = True
-                            has_bra_conv_prefix = (
-                                addr_to_op.get(_addr - 16, "").startswith("BRA.CONV")
-                                or addr_to_op.get(_addr - 32, "").startswith("BRA.CONV")
-                            )
-                            # ptxas 13.4+ may hoist WARPSYNC before CALL.REL.NOINC and outline a <=8-inst
-                            # pure warp-collective thunk (e.g. IMAD.MOV + SHFL.BFLY + RET.REL.NODEC),
-                            # or emit a <=3-inst BRA.CONV convergence stub (IMAD.MOV + RET.REL.NODEC).
-                            # NEVER filter a trampoline containing STL/LDL spills.
-                            if (not has_local_spill) and len(thunk_ops) <= 8 and has_collective and all(_is_collective_thunk_ok(x[0], x[1]) for x in thunk_ops):
-                                is_warpsync_thunk = True
-                            elif (not has_local_spill) and has_ws and (not has_collective) and len(thunk_ops) <= 4 and all(_is_bare_syncwarp_ok(x[0]) for x in thunk_ops):
-                                is_warpsync_thunk = True
-                            elif (not has_local_spill) and has_bra_conv_prefix and len(thunk_ops) <= 3 and all(_is_conv_stub_ok(x[0]) for x in thunk_ops):
-                                is_warpsync_thunk = True
-                            # Blackwell sm_100a+ tcgen05.alloc/tcgen05.dealloc cold trap stub:
-                            # `BPT.TRAP 0x1 ; IMAD.MOV.U32 R*, RZ, RZ, 0x0 ; RET.REL.NODEC` (<=4 insts, 0 spills).
-                            elif (
-                                (not has_local_spill)
-                                and len(thunk_ops) <= 4
-                                and thunk_ops[0][0].startswith("BPT.TRAP")
-                                and all(_is_bpt_trap_stub_ok(x[0]) for x in thunk_ops)
-                            ):
-                                is_warpsync_thunk = True
-                    if (
-                        is_jump_over_bra
-                        or is_warpsync_thunk
-                        or tgt_op.startswith(("EXIT", "BSYNC"))
-                        or addr_to_op.get(tgt + 16, "").startswith("EXIT")
-                    ):
-                        exit_tramps += 1
-                        continue
-                    if is_shfl_tramp_spill:
-                        shfl_tramp_spills += 1
+                is_shfl_tramp_spill = False
                 callee_kind = "unknown"
                 callee_disp = ""
-                if "REL.NOINC" in op and m_tgt and not is_shfl_tramp_spill:
+                if "REL.NOINC" in op and m_tgt:
                     tgt = int(m_tgt.group(1), 16)
+                    # Resolve ELF local callee spans FIRST so user __noinline__ callees are never
+                    # swallowed as exit trampolines even when `!has_ret` (tail-exit callee).
                     for lo, hi, rnm in fn_local_spans:
                         if lo <= tgt < hi:
                             callee_kind, cs = _classify_cubin_local_callee(sym, rnm)
                             callee_disp = callee_dmap.get(cs, cs)
                             break
+                    if callee_kind != "user_noinline":
+                        if callee_kind == "unknown" and not has_ret and tgt in addr_to_op:
+                            exit_tramps += 1
+                            continue
+                        tgt_idx = addr_to_idx.get(tgt)
+                        tgt_op = addr_to_op.get(tgt, "")
+                        is_jump_over_bra = (
+                            callee_kind == "unknown"
+                            and tgt_idx is not None
+                            and tgt_idx == idx_i + 2
+                            and idx_i + 1 < len(insts)
+                            and insts[idx_i + 1][1].startswith("BRA")
+                        )
+                        is_warpsync_thunk = False
+                        if not is_jump_over_bra and tgt_idx is not None:
+                            thunk_ops: list[tuple[str, str]] = []
+                            for step in range(12):
+                                if tgt_idx + step >= len(insts):
+                                    break
+                                _, top, tops = insts[tgt_idx + step]
+                                thunk_ops.append((top, tops))
+                                if top.startswith("RET"):
+                                    break
+
+                            def _is_collective_thunk_ok(x_op: str, x_ops: str) -> bool:
+                                base_op = x_op.split(".", 1)[0]
+                                if base_op in (
+                                    "IMAD", "MOV", "ISETP", "LOP3", "SEL", "WARPSYNC",
+                                    "SHFL", "VOTE", "MATCH", "REDUX", "CREDUX", "RET", "NOP",
+                                ):
+                                    return True
+                                if base_op == "S2R" and re.search(r"\bSR_(?:TID|LANEID)\b", x_ops):
+                                    return True
+                                return x_op == "HFMA2.MMA" and bool(re.fullmatch(r"R\d+,\s*-RZ,\s*RZ,\s*0,\s*0", x_ops.strip()))
+
+                            def _is_bare_syncwarp_ok(x_op: str) -> bool:
+                                return x_op.split(".", 1)[0] in ("IMAD", "MOV", "WARPSYNC", "RET", "NOP")
+
+                            def _is_conv_stub_ok(x_op: str) -> bool:
+                                return x_op.startswith(("IMAD.MOV", "MOV", "RET", "NOP"))
+
+                            def _is_bpt_trap_stub_ok(x_op: str) -> bool:
+                                return x_op.startswith(("BPT.TRAP", "IMAD.MOV", "MOV", "RET", "NOP"))
+
+                            if thunk_ops and thunk_ops[-1][0].startswith("RET"):
+                                has_ws = any(x[0].startswith("WARPSYNC") for x in thunk_ops)
+                                has_collective = any(x[0].startswith(("SHFL", "VOTE", "MATCH", "REDUX", "CREDUX")) for x in thunk_ops)
+                                has_local_spill = any(x[0].split(".", 1)[0] in ("STL", "LDL") for x in thunk_ops)
+                                if has_local_spill and (has_ws or has_collective):
+                                    is_shfl_tramp_spill = True
+                                has_bra_conv_prefix = (
+                                    (idx_i >= 1 and insts[idx_i - 1][1].startswith("BRA.CONV"))
+                                    or (idx_i >= 2 and insts[idx_i - 2][1].startswith("BRA.CONV"))
+                                )
+                                if callee_kind == "unknown" and (not has_local_spill) and len(thunk_ops) <= 8 and has_collective and all(_is_collective_thunk_ok(x[0], x[1]) for x in thunk_ops):
+                                    is_warpsync_thunk = True
+                                elif callee_kind == "unknown" and (not has_local_spill) and has_ws and (not has_collective) and len(thunk_ops) <= 4 and all(_is_bare_syncwarp_ok(x[0]) for x in thunk_ops):
+                                    is_warpsync_thunk = True
+                                elif callee_kind == "unknown" and (not has_local_spill) and has_bra_conv_prefix and len(thunk_ops) <= 3 and all(_is_conv_stub_ok(x[0]) for x in thunk_ops):
+                                    is_warpsync_thunk = True
+                                elif (
+                                    (not has_local_spill)
+                                    and len(thunk_ops) <= 4
+                                    and thunk_ops[0][0].startswith("BPT.TRAP")
+                                    and all(_is_bpt_trap_stub_ok(x[0]) for x in thunk_ops)
+                                ):
+                                    is_warpsync_thunk = True
+                        next_tgt_is_exit = (
+                            callee_kind == "unknown"
+                            and tgt_idx is not None
+                            and tgt_idx + 1 < len(insts)
+                            and insts[tgt_idx + 1][1].startswith("EXIT")
+                        )
+                        if (
+                            is_jump_over_bra
+                            or is_warpsync_thunk
+                            or (callee_kind == "unknown" and tgt_op.startswith(("EXIT", "BSYNC")))
+                            or next_tgt_is_exit
+                        ):
+                            exit_tramps += 1
+                            continue
+                        if is_shfl_tramp_spill:
+                            shfl_tramp_spills += 1
                 if callee_kind == "user_noinline":
                     noinline_calls += 1
                     if callee_disp and callee_disp not in noinline_callees:
@@ -592,7 +600,8 @@ def inspect_cubin_sass_metrics(
                         elif callee_kind == "compiler_slowpath" and callee_disp:
                             call_details.append(f"0x{_addr:x}->{callee_disp}[slowpath]")
                         else:
-                            snip = [addr_to_op[tgt + s * 16] for s in range(4) if (tgt + s * 16) in addr_to_op]
+                            tidx = addr_to_idx.get(tgt)
+                            snip = [insts[tidx + s][1] for s in range(4) if tidx is not None and tidx + s < len(insts)]
                             snip_s = ",".join(snip) if snip else "ext"
                             tag = "[SHFL_TRAMPOLINE_SPILL]" if is_shfl_tramp_spill else ""
                             call_details.append(f"0x{_addr:x}->0x{tgt:x}{tag}({snip_s})")
@@ -626,19 +635,40 @@ def inspect_cubin_sass_metrics(
     return per_fn
 
 
-def _estimate_occupancy(arch: str, regs: int, smem_bytes: int, block_threads: int) -> tuple[int, int, float]:
-    caps = _SM_HW_CAPS.get(arch, (65536, 48, 24, 102400, 1024))
-    max_regs_sm, max_warps_sm, max_ctas_sm, max_smem_sm, res_smem = caps
-    warps_per_cta = max(1, (block_threads + 31) // 32)
+def _estimate_occupancy(
+    arch: str,
+    regs: int,
+    smem_bytes: int,
+    block_threads: int,
+    barriers: int | None = None,
+) -> tuple[int, int, float]:
+    """Hardware-exact occupancy model (4-subpartition RF + 128B/256B SMEM alignment + barrier limit)."""
+    if block_threads <= 0 or block_threads > 1024:
+        return 0, 0, 0.0
+    max_regs_sm, max_warps_sm, max_ctas_sm, max_smem_sm, res_smem, smem_align, max_bars_sm, max_smem_blk = _resolve_sm_hw_caps(arch)
+    warps_per_cta = (block_threads + 31) // 32
     ctas_by_warps = max_warps_sm // warps_per_cta
+    max_regs_thread = 255 if arch.strip().lower().startswith("sm_6") else 256
+    if regs > max_regs_thread:
+        return 0, 0, 0.0
     if regs > 0:
         regs_per_warp = ((regs * 32 + 255) // 256) * 256
-        ctas_by_regs = max_regs_sm // max(1, regs_per_warp * warps_per_cta)
+        # Hardware allocates warp register slices per SM subpartition (4 schedulers/SM on sm_61..sm_121a).
+        warps_per_subp = (max_regs_sm // 4) // max(1, regs_per_warp)
+        max_warps_by_regs = warps_per_subp * 4
+        ctas_by_regs = max_warps_by_regs // warps_per_cta
     else:
         ctas_by_regs = max_ctas_sm
-    tot_smem = (smem_bytes + res_smem) if smem_bytes > 0 else res_smem
+    if smem_bytes > max_smem_blk:
+        return 0, 0, 0.0
+    if smem_bytes > 0:
+        raw_smem = smem_bytes + res_smem
+        tot_smem = ((raw_smem + smem_align - 1) // smem_align) * smem_align
+    else:
+        tot_smem = res_smem
     ctas_by_smem = (max_smem_sm // tot_smem) if tot_smem > 0 else max_ctas_sm
-    ctas = max(0, min(max_ctas_sm, ctas_by_warps, ctas_by_regs, ctas_by_smem))
+    ctas_by_bars = (max_bars_sm // barriers) if (barriers is not None and barriers > 0) else max_ctas_sm
+    ctas = max(0, min(max_ctas_sm, ctas_by_warps, ctas_by_regs, ctas_by_smem, ctas_by_bars))
     warps = ctas * warps_per_cta
     occ_pct = round(100.0 * warps / max(1, max_warps_sm), 1)
     return ctas, warps, occ_pct
@@ -697,10 +727,12 @@ def _host_nvcc_supported_archs(host_nvcc: str) -> frozenset[str] | None:
 
 
 def _arch_supported_by_host(arch: str, host_archs: frozenset[str] | set[str]) -> bool:
-    """Return True if `arch` (including `sm_90a`/`sm_100a`/`sm_120a`/`sm_121a` variants) is supported by host `nvcc`."""
+    """Return True if `arch` (including `sm_90a`/`sm_100a`/`sm_120a`/`sm_121a` variants) is supported by host `nvcc`.
+    Family-specific `f` targets (`sm_90f`, `sm_100f`, `sm_120f`, CUDA 12.9+) require exact membership in `host_archs`.
+    """
     if arch in host_archs:
         return True
-    if len(arch) > 4 and arch[-1] in ("a", "f") and arch[:-1] in host_archs:
+    if len(arch) > 4 and arch[-1] == "a" and arch[:-1] in host_archs:
         return True
     return False
 
@@ -725,10 +757,7 @@ def resolve_ptxas_arch_backends(
     for arch in target_archs:
         if prefer_docker_modern and arch not in LEGACY_RUNGS:
             out[arch] = "cuda-modern"
-        elif host_ready and (
-            (host_supported_archs is not None and _arch_supported_by_host(arch, host_supported_archs))
-            or (host_supported_archs is None and arch not in LEGACY_RUNGS)
-        ):
+        elif host_ready and host_supported_archs is not None and _arch_supported_by_host(arch, host_supported_archs):
             out[arch] = "host"
         elif arch in LEGACY_RUNGS:
             out[arch] = "cuda-legacy"
@@ -905,6 +934,9 @@ def run_ptxas_matrix(
                             allow_noinline=allow_noinline,
                             allow_noinline_regex=allow_noinline_regex,
                         )
+                    else:
+                        err_cu = (cres.stderr or cres.stdout or "").strip()[:200]
+                        failures.append(f"{arch}: CUOBJDUMP_FAILED(rc={cres.returncode}) | {err_cu}")
 
                 if not entries:
                     failures.append(f"{arch}: 0 entry kernels found in ptxas output")
@@ -930,7 +962,7 @@ def run_ptxas_matrix(
                     ldgsts_unawaited = list(sm.get("ldgsts_unawaited_bars") or [])
                     sass_inst_count = int(sm.get("sass_inst_count", 0))
                     text_kb = float(sm.get("text_kb", 0.0))
-                    ctas, warps, occ = _estimate_occupancy(arch, ent["regs"], ent["static_smem_bytes"], block_threads)
+                    ctas, warps, occ = _estimate_occupancy(arch, ent["regs"], ent["static_smem_bytes"], block_threads, ent.get("barriers"))
                     viols: list[str] = []
                     sync_warns: list[str] = []
                     icache_warns: list[str] = []

@@ -7,28 +7,15 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .hygiene_lexer import (
-    _IDENT_RE,
-    _extract_balanced_paren,
-    _has_top_level_assign,
-    _mask_cpp_comments_and_strings,
-    _mask_cpp_comments_only,
-    _parse_candidate_helper_sig,
-    _split_asm_sections,
-    _split_launch_top_level,
-    _strip_block_comments_preserve_lines,
-    _strip_leading_template,
-    _strip_pp_lines_same_len,
-)
+from .cuda_ast import parse_cuda_source, prefetch_cuda_asts
+
+_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+_PTX_COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
 
 _INCLUDE_RE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]')
 _PP_IF_RE = re.compile(r"^\s*#\s*(?:if|ifdef|ifndef)\b")
 _PP_ELIF_ELSE_RE = re.compile(r"^\s*#\s*(?:elif|else)\b")
 _PP_ENDIF_RE = re.compile(r"^\s*#\s*endif\b")
-_GLOBAL_KERNEL_DEF_RE = re.compile(
-    r"\b__global__\b(?:[^;{}()]*?)\bvoid\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*\{",
-    re.S,
-)
 _DISTINCT_ROLE_RE = re.compile(r"DISTINCT_KERNEL_ROLE\s*\(\s*reason\s*=\s*([^)]{15,})\)")
 _HARDCODED_SPLIT_DEF_RE = re.compile(
     r"(?:^\s*#\s*define\s+([A-Za-z0-9_]*SPLIT[A-Za-z0-9_]*)\s+(\d+)\b"
@@ -38,9 +25,8 @@ _HARDCODED_SPLIT_DEF_RE = re.compile(
 _CAP_NAME_SUFFIX_RE = re.compile(r"(?:_MAX|Max|_CAP|Cap|_LIMIT|Limit|_BUDGET|Budget)$")
 _CEIL_DIV_RE = re.compile(r"^\(\s*\d+\s*\+\s*\d+\s*\)\s*/\s*\d+$")
 _LAUNCH_MAGIC_OK_RE = re.compile(r"LAUNCH_MAGIC_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
-_LAUNCH_CFG_RE = re.compile(r"<<<\s*([^>]+?)\s*>>>")
 _DYNAMIC_LAUNCH_TOK_RE = re.compile(
-    r"\b(?:sm_?count|sms|live_?gpu|profile|top6|makespan|n_?splits|splits|d_?pos|d_?m_?ptr|"
+    r"\b(?:sm_?count|sms|gpu_?profile|policy|makespan|n_?splits|splits|pos_?ptr|m_?ptr|"
     r"blockDim|gridDim|sizeof|kBlock|kThreads|kTile|kWarps|kGQA|kNH|kNKV|ATTN_HD|HIDDEN|VOCAB|"
     r"n_?[a-z0-9_]+|num_[a-z0-9_]+|batch|seq|rows|cols|heads|layers|tiles|chunks|blocks|grid|"
     r"M|N|K|T|B|E|H|D|L|S|n|m|k)\b"
@@ -49,50 +35,40 @@ _PURE_NUMERIC_EXPR_RE = re.compile(r"^[\s0-9()+\-*/%uUlLxXa-fA-F]+$")
 _RUNG_DIR_RE = re.compile(r"/(r\d+[a-z]?_[a-z0-9_]+)/")
 _DEAD_HELPER_OK_RE = re.compile(r"(?:DEAD_HELPER_OK|FORWARD_API)\s*\(\s*reason\s*=\s*[^)]{15,}\)")
 
-_SMEM_2D_DECL_RE = re.compile(
-    r"\b__shared__\b\s*(?:(?:alignas\s*\([^)]*\)|volatile)\s+)*"
-    r"(?P<dtype>float4|int4|uint4|double|float2|int2|uint2|int64_t|uint64_t|float|int32_t|uint32_t|int|unsigned|__half|half|__nv_bfloat16|int16_t|uint16_t|short|ue8m7_t|int8_t|uint8_t)\s+"
-    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(?P<d0>\d+)\s*\]\s*\[\s*(?P<d1>\d+)\s*\]\s*;"
-)
-_SMEM_DTYPE_BYTES: dict[str, int] = {
-    "float4": 16, "int4": 16, "uint4": 16,
-    "double": 8, "float2": 8, "int2": 8, "uint2": 8, "int64_t": 8, "uint64_t": 8,
-    "float": 4, "int32_t": 4, "uint32_t": 4, "int": 4, "unsigned": 4,
-    "__half": 2, "half": 2, "__nv_bfloat16": 2, "int16_t": 2, "uint16_t": 2, "short": 2, "ue8m7_t": 2,
-    "int8_t": 1, "uint8_t": 1,
-}
-_SMEM_0BC_OK_RE = re.compile(r"SMEM_0BC_PROVEN\s*\(\s*proof\s*=\s*[^)]{15,}\)")
-_LANE_IDX_RE = re.compile(r"\b(?:tid|lane|threadIdx\.x|tx|lx|lt)\b")
-_SWIZZLE_HINT_RE = re.compile(r"\^|\bswz\b|swizzle|_xor\b", re.I)
-
 _SYNC_ASM_OK_RE = re.compile(r"SYNC_ASM_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
 _SYNC_MASK_OK_RE = re.compile(r"SYNC_MASK_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
-_SYNC_BAR_OK_RE = re.compile(r"SYNC_BAR_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
 _SYNC_MBAR_OK_RE = re.compile(r"SYNC_MBAR_LOOP_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
 _COOP_LAUNCH_OK_RE = re.compile(r"COOP_LAUNCH_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
-_ASM_KW_RE = re.compile(r"\b(?:__)?asm(?:__)?\b")
 _PTX_SYNC_INSN_RE = re.compile(
     r"\b(?:bar(?:\.cta)?\.(?:sync|arrive|red)|barrier(?:\.(?:cta|cluster))?\.(?:sync|arrive)"
-    r"|bar\.warp\.sync|cp\.async\.(?:wait_group|wait_all)|mbarrier\.\w+"
+    r"|bar\.warp\.sync|cp\.async\.(?:wait_group|wait_all|bulk\.\w+)|mbarrier\.\w+"
+    r"|wgmma\.(?:fence|wait_group)|tcgen05\.\w+|elect\.sync"
     r"|fence\.(?:proxy|mbarrier_init|sc|acq_rel)|membar\.\w+)\b"
 )
 _PTX_NAMED_BAR_LIT_RE = re.compile(
-    r"\b(?:bar|barrier(?:\.cta)?)\.(sync|arrive)(?:\.aligned)?\s+(\d+)(?:\s*,\s*(\d+))?\s*;"
+    r"\b(?:bar|barrier(?:\.cta)?)\.(sync|arrive)(?:\.aligned)?\s+(\d+)\s*,\s*(\d+)\s*;"
 )
 _LEGACY_WARP_OP_RE = re.compile(
-    r"(?<![A-Za-z0-9_.>])__(?:shfl|shfl_up|shfl_down|shfl_xor|ballot|any|all)\s*\("
+    r"(?<![A-Za-z0-9_.>:])__(?:shfl|shfl_up|shfl_down|shfl_xor|ballot|any|all)\s*\("
 )
 _ACTIVEMASK_COLLECTIVE_RE = re.compile(
     r"\b(?:__shfl(?:_up|_down|_xor)?_sync|__ballot_sync|__any_sync|__all_sync"
     r"|__match_(?:any|all)_sync|__reduce_(?:add|min|max|and|or|xor)_sync|__syncwarp)"
     r"\s*\(\s*__activemask\s*\(\s*\)"
 )
-_MBAR_TRY_WAIT_RE = re.compile(r"\bmbarrier\.try_wait\b|\bptx::mbarrier_try_wait\b")
+_MBAR_TRY_WAIT_RE = re.compile(r"\bmbarrier\.try_wait\b|\bptx::mbarrier_try_wait(?:_parity)?\b")
 _VOLATILE_VAR_DECL_RE = re.compile(
-    r"\bvolatile\s+(?:const\s+)?[A-Za-z_][A-Za-z0-9_:<>\s]*\*+\s*([A-Za-z_][A-Za-z0-9_]*)\b"
+    r"\bvolatile\s+(?:const\s+)?[A-Za-z_][A-Za-z0-9_:<>\s]*\*+\s*(?:(?:__restrict__|__restrict|restrict|const|volatile)\s+)*([A-Za-z_][A-Za-z0-9_]*)\b"
 )
 _GRID_SYNC_CALL_RE = re.compile(
     r"\b(?:this_grid\s*\(\s*\)\s*\.sync|grid\.sync|cooperative_groups::sync)\s*\("
+)
+_GRID_GROUP_VAR_RE = re.compile(
+    r"\b(?:(?:[A-Za-z_][A-Za-z0-9_]*::)*grid_group\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+    r"|(?:const\s+)?auto\s*&?\s*([A-Za-z_][A-Za-z0-9_]*)\s*"
+    r"(?:=\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*this_grid\s*\(\s*\)"
+    r"|\{\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*this_grid\s*\(\s*\)\s*\}"
+    r"|\(\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*this_grid\s*\(\s*\)\s*\)))"
 )
 
 
@@ -101,101 +77,75 @@ def _scan_sync_hazards(
     violations: list[dict[str, Any]],
     counts: dict[str, int],
 ) -> None:
-    """Tier 1 static CUDA synchronization guards (SYNC-01..07)."""
-    any_coop_launch = False
-    grid_sync_hits: list[tuple[Path, int, str]] = []
-
-    for f in files:
-        txt = f.read_bytes().decode("utf-8", errors="replace")
+    """Tier 1 static CUDA synchronization guards (SYNC-01..03, 05..07; named-bar ID/mult/NBD delegated to ptxas/faial-nbd/synccheck)."""
+    texts = [f.read_bytes().decode("utf-8", errors="replace") for f in files]
+    prefetch_cuda_asts(texts)
+    for f, txt in zip(files, texts, strict=True):
         orig_lines = txt.splitlines()
-        no_comments = _mask_cpp_comments_only(txt)
-        masked = _mask_cpp_comments_and_strings(txt)
+        parsed = parse_cuda_source(txt)
+        masked = parsed.masked_no_str
+        masked_lines = masked.splitlines()
+        tu_has_coop_launch = ("cudaLaunchCooperativeKernel" in masked or "cuLaunchCooperativeKernel" in masked)
 
-        if "cudaLaunchCooperativeKernel" in masked:
-            any_coop_launch = True
-
-        # SYNC-01 & SYNC-04 & SYNC-05 (inside inline PTX asm blocks)
-        named_bar_ops_in_file: list[tuple[int, str, int, int]] = []  # (offset, kind, bar_id, line_no)
-        for m_asm in _ASM_KW_RE.finditer(no_comments):
-            # Look ahead past optional qualifiers (`volatile`, `__volatile__`, `inline`, `goto`) to `(`
-            j = m_asm.end()
-            n_nc = len(no_comments)
-            while j < n_nc and no_comments[j] in " \t\r\n":
-                j += 1
-            qual_start = j
-            while j < n_nc and (no_comments[j].isalnum() or no_comments[j] in "_ \t\r\n"):
-                j += 1
-            if j >= n_nc or no_comments[j] != "(":
+        # SYNC-01, SYNC-04 (>1024 CTA overflow only — ptxas rejects ID>15 and cnt%32!=0), & SYNC-05 (inline PTX + C++ ptx::mbarrier_try_wait)
+        for asm_node in parsed.asms:
+            raw_tpl = str(asm_node.get("template") or "")
+            tpl_str = _PTX_COMMENT_RE.sub(" ", raw_tpl) if raw_tpl else ""
+            if not tpl_str.strip():
                 continue
-            quals = no_comments[qual_start:j]
-            close_idx = _extract_balanced_paren(no_comments, j)
-            if close_idx < 0:
-                continue
-            inner = no_comments[j + 1 : close_idx]
-            sections = _split_asm_sections(inner)
-            tpl_str = " ".join(re.findall(r'"((?:\\.|[^"\\])*)"', sections[0])) if sections else ""
-            if not tpl_str:
-                continue
-            line_no = txt.count("\n", 0, m_asm.start()) + 1
+            line_no = int(asm_node["line"])
             ctx_lines = "\n".join(orig_lines[max(0, line_no - 3) : min(len(orig_lines), line_no + 2)])
+            is_cpp_api = bool(asm_node.get("is_cpp_api"))
 
             # SYNC-01: inline PTX sync/barrier/fence/mbarrier MUST have both `volatile` AND `"memory"` clobber
-            m_sync = _PTX_SYNC_INSN_RE.search(tpl_str)
-            if m_sync and not _SYNC_ASM_OK_RE.search(ctx_lines):
-                has_volatile = bool(re.search(r"\b(?:__)?volatile(?:__)?\b", quals))
-                has_mem_clobber = len(sections) >= 4 and bool(re.search(r'"memory"', sections[3]))
-                if not has_volatile or not has_mem_clobber:
-                    missing = []
-                    if not has_volatile:
-                        missing.append("`volatile`")
-                    if not has_mem_clobber:
-                        missing.append('`"memory"` clobber (`::: "memory"`)')
-                    counts["sync_hazards"] += 1
-                    violations.append({
-                        "rule": "SYNC-01_INLINE_PTX_NO_VOLATILE_OR_MEM_CLOBBER",
-                        "severity": "HIGH",
-                        "file": str(f),
-                        "line": line_no,
-                        "snippet": (
-                            f"Inline PTX `{m_sync.group(0)}` missing {' and '.join(missing)} "
-                            "(compiler may reorder STS/LDS/LDG/STG across barrier)"
-                        ),
-                    })
-
-            # SYNC-04: named barrier ID (0..15) and participant count (% 32 == 0)
-            for mb in _PTX_NAMED_BAR_LIT_RE.finditer(tpl_str):
-                bkind = mb.group(1).lower()
-                bid = int(mb.group(2))
-                bcnt_s = mb.group(3)
-                named_bar_ops_in_file.append((m_asm.start(), bkind, bid, line_no))
-                if bid < 0 or bid > 15:
-                    counts["sync_hazards"] += 1
-                    violations.append({
-                        "rule": "SYNC-04_NAMED_BAR_ID_OUT_OF_RANGE",
-                        "severity": "HIGH",
-                        "file": str(f),
-                        "line": line_no,
-                        "snippet": f"Named barrier `bar.{bkind} {bid}` outside hardware range 0..15",
-                    })
-                if bcnt_s is not None:
-                    bcnt = int(bcnt_s)
-                    if bcnt == 0 or (bcnt % 32) != 0:
+            if not is_cpp_api:
+                m_sync = _PTX_SYNC_INSN_RE.search(tpl_str)
+                if m_sync and not _SYNC_ASM_OK_RE.search(ctx_lines):
+                    has_volatile = bool(asm_node.get("is_volatile"))
+                    has_mem_clobber = bool(re.search(r'"memory"', str(asm_node.get("clobbers") or "")))
+                    if not has_volatile or not has_mem_clobber:
+                        missing = []
+                        if not has_volatile:
+                            missing.append("`volatile`")
+                        if not has_mem_clobber:
+                            missing.append('`"memory"` clobber (`::: "memory"`)')
                         counts["sync_hazards"] += 1
                         violations.append({
-                            "rule": "SYNC-04_NAMED_BAR_COUNT_NOT_WARP_MULT",
+                            "rule": "SYNC-01_INLINE_PTX_NO_VOLATILE_OR_MEM_CLOBBER",
                             "severity": "HIGH",
                             "file": str(f),
                             "line": line_no,
-                            "snippet": f"Named barrier `bar.{bkind} {bid}, {bcnt}` participant count must be a non-zero multiple of 32",
+                            "snippet": (
+                                f"Inline PTX `{m_sync.group(0)}` missing {' and '.join(missing)} "
+                                "(compiler may reorder STS/LDS/LDG/STG across barrier)"
+                            ),
                         })
 
-            # SYNC-05: mbarrier.try_wait inside inline PTX without retry loop
+                # SYNC-04 (>1024 participant overflow — ptxas does not reject 2048!)
+                for mb in _PTX_NAMED_BAR_LIT_RE.finditer(tpl_str):
+                    bkind = mb.group(1).lower()
+                    bid = int(mb.group(2))
+                    bcnt = int(mb.group(3))
+                    if bcnt > 1024:
+                        counts["sync_hazards"] += 1
+                        violations.append({
+                            "rule": "SYNC-04_NAMED_BAR_COUNT_EXCEEDS_CTA",
+                            "severity": "HIGH",
+                            "file": str(f),
+                            "line": line_no,
+                            "snippet": f"Named barrier `bar.{bkind} {bid}, {bcnt}` exceeds max 1024 threads/CTA (deadlocks silently; ptxas accepts >1024)",
+                        })
+
+            # SYNC-05: mbarrier.try_wait / ptx::mbarrier_try_wait[_parity] without retry loop (PTX backward bra OR AST loop)
             if _MBAR_TRY_WAIT_RE.search(tpl_str) and not _SYNC_MBAR_OK_RE.search(ctx_lines):
-                has_ptx_loop = bool(re.search(r"\bbra\b", tpl_str) and re.search(r"[A-Za-z_$%][A-Za-z0-9_$]*\s*:", tpl_str))
-                # Only inspect enclosing/preceding lines (not an unrelated `while` statement on a later line!)
-                preceding = "\n".join(orig_lines[max(0, line_no - 6) : line_no])
-                has_c_loop = bool(re.search(r"\b(?:while|do|for|goto)\b", preceding))
-                if not has_ptx_loop and not has_c_loop:
+                has_ptx_loop = False
+                if not is_cpp_api:
+                    for mlbl in re.finditer(r"([A-Za-z_$%][A-Za-z0-9_$]*)\s*:", tpl_str):
+                        lbl = mlbl.group(1)
+                        if re.search(rf"\bbra\b[^;]*\b{re.escape(lbl)}\b", tpl_str[mlbl.end():]):
+                            has_ptx_loop = True
+                            break
+                if not has_ptx_loop and not bool(asm_node.get("in_loop")):
                     counts["sync_hazards"] += 1
                     violations.append({
                         "rule": "SYNC-05_MBARRIER_TRY_WAIT_NO_LOOP",
@@ -205,49 +155,9 @@ def _scan_sync_hazards(
                         "snippet": "`mbarrier.try_wait` without retry loop (PTX allows spurious timeout wakeups; wrap in `while` or `@!%p bra` loop)",
                     })
 
-        # SYNC-04 advisory: same barrier ID used for both arrive and sync within ~30 lines without another arrive ID
-        if named_bar_ops_in_file:
-            by_id: dict[int, list[tuple[str, int]]] = {}
-            for _off, bk, bid, lno in named_bar_ops_in_file:
-                by_id.setdefault(bid, []).append((bk, lno))
-            arrive_ids = {bid for bid, ops_l in by_id.items() if any(k == "arrive" for k, _ in ops_l)}
-            for bid, ops_list in by_id.items():
-                arrive_lines = [l for k, l in ops_list if k == "arrive"]
-                sync_lines = [l for k, l in ops_list if k == "sync"]
-                if arrive_lines and sync_lines and len(arrive_ids) < 2:
-                    if any(abs(al - sl) <= 30 for al in arrive_lines for sl in sync_lines):
-                        first_lno = min(arrive_lines + sync_lines)
-                        ctx_b = "\n".join(orig_lines[max(0, first_lno - 3) : min(len(orig_lines), first_lno + 3)])
-                        if not _SYNC_BAR_OK_RE.search(ctx_b):
-                            counts["sync_hazards"] += 1
-                            violations.append({
-                                "rule": "SYNC-04_DOUBLE_ARRIVE_RISK",
-                                "severity": "MEDIUM",
-                                "file": str(f),
-                                "line": first_lno,
-                                "snippet": (
-                                    f"Both `bar.arrive` and `bar.sync` target single barrier ID `{bid}` without ping-pong ID "
-                                    "(double-arrive on same ID deadlocks; alternate IDs or annotate `// SYNC_BAR_OK(reason=...)`)"
-                                ),
-                            })
-
-        # SYNC-05 C++ API: `ptx::mbarrier_try_wait` outside inline asm
-        for mm in re.finditer(r"\bptx::mbarrier_try_wait\b", masked):
-            line_no = txt.count("\n", 0, mm.start()) + 1
-            surrounding = "\n".join(orig_lines[max(0, line_no - 6) : min(len(orig_lines), line_no + 6)])
-            if not _SYNC_MBAR_OK_RE.search(surrounding) and not re.search(r"\b(?:while|do|for|goto)\b", surrounding):
-                counts["sync_hazards"] += 1
-                violations.append({
-                    "rule": "SYNC-05_MBARRIER_TRY_WAIT_NO_LOOP",
-                    "severity": "HIGH",
-                    "file": str(f),
-                    "line": line_no,
-                    "snippet": "`ptx::mbarrier_try_wait` without retry loop (PTX allows spurious timeout wakeups)",
-                })
-
         # SYNC-02: legacy unsynced Volta-deprecated warp ops
         for ml in _LEGACY_WARP_OP_RE.finditer(masked):
-            line_no = txt.count("\n", 0, ml.start()) + 1
+            line_no = masked.count("\n", 0, ml.start()) + 1
             op_tok = ml.group(0).rstrip("( \t\n")
             counts["sync_hazards"] += 1
             violations.append({
@@ -260,7 +170,7 @@ def _scan_sync_hazards(
 
         # SYNC-03: `__activemask()` passed directly into warp collective / `__syncwarp`
         for ma in _ACTIVEMASK_COLLECTIVE_RE.finditer(masked):
-            line_no = txt.count("\n", 0, ma.start()) + 1
+            line_no = masked.count("\n", 0, ma.start()) + 1
             ctx_a = "\n".join(orig_lines[max(0, line_no - 3) : min(len(orig_lines), line_no + 1)])
             if _SYNC_MASK_OK_RE.search(ctx_a):
                 continue
@@ -279,17 +189,17 @@ def _scan_sync_hazards(
         # SYNC-06: volatile spin-wait loop without atomic/acquire-release fence (advisory MEDIUM)
         vol_vars: list[tuple[str, int]] = []
         for mv in _VOLATILE_VAR_DECL_RE.finditer(masked):
-            vol_vars.append((mv.group(1), txt.count("\n", 0, mv.start()) + 1))
-        for idx_ln, ln in enumerate(masked.splitlines(), 1):
+            vol_vars.append((mv.group(1), masked.count("\n", 0, mv.start()) + 1))
+        for idx_ln, ln in enumerate(masked_lines, 1):
             if not re.search(r"\bwhile\s*\(", ln):
                 continue
             has_inline_vol = bool(re.search(r"\bwhile\s*\([^)]*\bvolatile\b", ln))
             matched_vvar = next(
-                (vn for vn, vl in vol_vars if vl <= idx_ln <= vl + 25 and re.search(rf"\b{re.escape(vn)}\b", ln)),
+                (vn for vn, vl in vol_vars if vl <= idx_ln <= vl + 40 and re.search(rf"\b{re.escape(vn)}\b", ln)),
                 None,
             )
             if has_inline_vol or matched_vvar:
-                win = "\n".join(orig_lines[max(0, idx_ln - 5) : min(len(orig_lines), idx_ln + 7)])
+                win = "\n".join(masked_lines[max(0, idx_ln - 5) : min(len(masked_lines), idx_ln + 7)])
                 if not re.search(r"atomic_ref|atomicAdd|atomicCAS|ld\.acquire|ld\.relaxed|__threadfence|cuda::atomic", win):
                     counts["sync_hazards"] += 1
                     violations.append({
@@ -303,206 +213,33 @@ def _scan_sync_hazards(
                         ),
                     })
 
-        # SYNC-07: collect grid.sync() call sites
-        for mg in _GRID_SYNC_CALL_RE.finditer(masked):
-            line_no = txt.count("\n", 0, mg.start()) + 1
-            ctx_g = "\n".join(orig_lines[max(0, line_no - 3) : min(len(orig_lines), line_no + 1)])
-            if not _COOP_LAUNCH_OK_RE.search(ctx_g):
-                grid_sync_hits.append((f, line_no, mg.group(0).strip()))
-
-    if grid_sync_hits and not any_coop_launch:
-        for gf, glno, gtok in grid_sync_hits:
-            counts["sync_hazards"] += 1
-            violations.append({
-                "rule": "SYNC-07_GRID_SYNC_WITHOUT_COOP_CHECK",
-                "severity": "MEDIUM",
-                "file": str(gf),
-                "line": glno,
-                "snippet": (
-                    f"`{gtok}` found without `cudaLaunchCooperativeKernel` in scanned TUs "
-                    "(deadlocks on oversubscribed grid; verify co-residency or annotate `// COOP_LAUNCH_OK(reason=...)`)"
-                ),
-            })
-
-
-def _scan_smem_bank_conflicts(
-    files: list[Path],
-    violations: list[dict[str, Any]],
-    counts: dict[str, int],
-) -> None:
-    """Flag unswizzled 2D `__shared__` pow2-128B tiles column-indexed by lane/tid (32-way / 8-way bank conflicts)."""
-    for f in files:
-        txt = f.read_bytes().decode("utf-8", errors="replace")
-        orig_lines = txt.splitlines()
-        masked = _mask_cpp_comments_and_strings(txt)
-        for m in _SMEM_2D_DECL_RE.finditer(masked):
-            dtype = m.group("dtype")
-            name = m.group("name")
-            d0 = int(m.group("d0"))
-            d1 = int(m.group("d1"))
-            elem_b = _SMEM_DTYPE_BYTES.get(dtype, 4)
-            row_bytes = d1 * elem_b
-            # 32 banks x 4B = 128B period; rows < 16 are typically warp-uniform (sm[warp][lane])
-            if d0 < 16 or row_bytes < 128 or (row_bytes % 128) != 0:
-                continue
-            line_no = txt.count("\n", 0, m.start()) + 1
-            ctx = "\n".join(orig_lines[max(0, line_no - 3) : min(len(orig_lines), line_no + 1)])
-            if _SMEM_0BC_OK_RE.search(ctx):
-                continue
-            # Extract enclosing function body from declaration until matching closing `}`
-            depth = 1
-            j = m.end()
-            n = len(masked)
-            while j < n and depth > 0:
-                if masked[j] == "{":
-                    depth += 1
-                elif masked[j] == "}":
-                    depth -= 1
-                j += 1
-            body = masked[m.end() : j]
-            acc_pat = re.compile(rf"\b{re.escape(name)}\s*\[([^\]]+)\]\s*\[([^\]]+)\]")
-            has_swizzle = False
-            has_lane_row_conflict = False
-            for am in acc_pat.finditer(body):
-                row_e = am.group(1)
-                col_e = am.group(2)
-                if _SWIZZLE_HINT_RE.search(row_e) or _SWIZZLE_HINT_RE.search(col_e):
-                    has_swizzle = True
-                    break
-                if _LANE_IDX_RE.search(row_e) and not re.search(r"\b(?:warp|wy|ty)\b", row_e):
-                    # Constant or loop-invariant column with lane-varying row hits same bank modulo 128B!
-                    if not _LANE_IDX_RE.search(col_e):
-                        has_lane_row_conflict = True
-            if has_lane_row_conflict and not has_swizzle:
-                pad_fix = (
-                    f"+16B pad (`[{d0}][{d1 + 1}]` for 16B alignment) or XOR swizzle `col ^ (row & 7)`"
-                    if elem_b == 16
-                    else f"+4B pad (`[{d0}][{d1 + (4 // elem_b)}]`) or XOR swizzle `col ^ row` (and verify via `faial --mode bc`)"
-                )
-                counts["smem_bank_conflict_risks"] += 1
-                violations.append({
-                    "rule": "SMEM_BANK_CONFLICT_UNSWIZZLED",
-                    "severity": "HIGH",
-                    "file": str(f),
-                    "line": line_no,
-                    "snippet": (
-                        f"Unswizzled 2D `__shared__ {dtype} {name}[{d0}][{d1}]` (row={row_bytes}B = {row_bytes // 4} banks, "
-                        f"exact multiple of 32 banks) column-indexed by lane/tid -> use {pad_fix}. "
-                        "See KB recipe `cute-swizzle-bms-xor-and-ldmatrix-stmatrix-cookbook`."
-                    ),
-                })
-
-
-_UNROLL_PRAGMA_RE = re.compile(
-    r"^\s*(?:#\s*pragma\s+unroll(?:\s+(\d+))?\b|(?:CUTE|CUTLASS_PRAGMA)_NO_UNROLL\b|(?:CUTE|CUTLASS_PRAGMA)_UNROLL\b)"
-)
-_LOCAL_ARR_DECL_RE = re.compile(
-    r"^\s*(?:const\s+)?(?:float|double|int|unsigned(?:\s+int)?|int(?:8|16|32|64)_t|uint(?:8|16|32|64)_t|__half|half|__nv_bfloat16)\s+([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]"
-)
-_FOR_LOOP_VAR_RE = re.compile(r"\bfor\s*\(\s*(?:(?:const|unsigned|signed|int|int32_t|uint32_t|size_t)\s+)+([A-Za-z_]\w*)\s*=")
-_SHFL_SYNC_RE = re.compile(r"\b__shfl(?:_up|_down|_xor)?_sync\s*\(|\bshfl\.sync\.")
-
-
-def _scan_unroll_hazards(
-    files: list[Path],
-    violations: list[dict[str, Any]],
-    counts: dict[str, int],
-) -> None:
-    """Advisory CUDA `#pragma unroll` hazard checks (UNROLL-01 local-array SRA spill, UNROLL-02 unrolled divergent shfl)."""
-    for f in files:
-        if f.suffix not in (".cu", ".cuh"):
-            continue
-        lines = f.read_text(encoding="utf-8", errors="ignore").splitlines()
-        local_arrays: dict[str, int] = {}
-        in_device_or_global = False
-        brace_depth = 0
-        for idx, raw_ln in enumerate(lines, 1):
-            code = re.sub(r"//.*", "", raw_ln)
-            if re.search(r"\b__(?:global|device)__\b", code):
-                in_device_or_global = True
-                if brace_depth == 0:
-                    local_arrays.clear()
-            if in_device_or_global and "__shared__" not in code and "static" not in code and "constexpr" not in code:
-                ma = _LOCAL_ARR_DECL_RE.match(code)
-                if ma:
-                    arr_nm = ma.group(1)
-                    arr_sz = int(ma.group(2))
-                    if 2 <= arr_sz <= 64:
-                        local_arrays[arr_nm] = arr_sz
-
-            mp = _UNROLL_PRAGMA_RE.match(code)
-            if mp and in_device_or_global:
-                is_no_unroll = ("NO_UNROLL" in code) or (mp.group(1) == "1")
-                uf_val = int(mp.group(1)) if mp.group(1) else (1 if is_no_unroll else 0)  # 0 = bare full unroll
-                # Find the immediately following `for (...)` within next 3 non-empty lines
-                for_idx: int | None = None
-                for j in range(idx, min(len(lines), idx + 4)):
-                    nxt = re.sub(r"//.*", "", lines[j]).strip()
-                    if not nxt:
-                        continue
-                    if nxt.startswith("for") and "(" in nxt:
-                        for_idx = j
-                    break
-                if for_idx is not None:
-                    # Extract loop header + bounded body window (up to matching brace or 25 lines)
-                    win_lines: list[str] = []
-                    ldepth = 0
-                    started_brace = False
-                    for j in range(for_idx, min(len(lines), for_idx + 28)):
-                        cl = re.sub(r"//.*", "", lines[j])
-                        win_lines.append(cl)
-                        ldepth += cl.count("{") - cl.count("}")
-                        if "{" in cl:
-                            started_brace = True
-                        if started_brace and ldepth <= 0:
-                            break
-                        if not started_brace and ";" in cl and j > for_idx:
-                            break
-                    loop_txt = "\n".join(win_lines)
-                    # UNROLL-01: `#pragma unroll 1` (or partial `#pragma unroll K` where K < arr_sz) on a loop
-                    # indexing a declared thread-local array by the loop variable -> guaranteed local stack spill!
-                    mf = _FOR_LOOP_VAR_RE.search(win_lines[0] if win_lines else "")
-                    if mf and (is_no_unroll or uf_val >= 2) and local_arrays:
-                        lvar = mf.group(1)
-                        for arr_nm, arr_sz in local_arrays.items():
-                            if (is_no_unroll or uf_val < arr_sz) and re.search(
-                                rf"\b{re.escape(arr_nm)}\s*\[\s*{re.escape(lvar)}\s*\]", loop_txt
-                            ):
-                                counts["unroll_hazards"] += 1
-                                violations.append({
-                                    "rule": "UNROLL-01_LOCAL_ARRAY_NO_FULL_UNROLL",
-                                    "severity": "MEDIUM",
-                                    "file": str(f),
-                                    "line": idx,
-                                    "snippet": (
-                                        f"`{code.strip()}` before loop indexing local array `{arr_nm}[{arr_sz}]` by `{lvar}` "
-                                        "blocks SRA and spills to local memory -> use full `#pragma unroll` or scalar vars. "
-                                        "See KB recipe `pragma-unroll-sra-mlp-icache-rf-and-smem-rules`."
-                                    ),
-                                })
-                                break
-                    # UNROLL-02: bare `#pragma unroll` (or `>= 8`) wrapping a divergent `if (...)` with `__shfl_*_sync`
-                    if (uf_val == 0 or uf_val >= 8) and _SHFL_SYNC_RE.search(loop_txt):
-                        if re.search(r"\bif\s*\([^)]*\b(?:threadIdx|lane|tid|warp)\b[^)]*\)[^{;]*\{[^}]*(?:__shfl|shfl\.sync)", loop_txt, re.S):
-                            counts["unroll_hazards"] += 1
-                            violations.append({
-                                "rule": "UNROLL-02_UNROLLED_DIVERGENT_SHFL",
-                                "severity": "MEDIUM",
-                                "file": str(f),
-                                "line": idx,
-                                "snippet": (
-                                    f"`{code.strip()}` around divergent `__shfl_*_sync` triggers `ptxas 13+` "
-                                    "CALL.REL.NOINC+STL trampoline spills -> hoist shfl uniform outside `if` or cap unroll. "
-                                    "See KB recipe `ptxas-warpsync-shfl-trampoline-outlining-and-stl-spill-trap`."
-                                ),
-                            })
-
-            brace_depth += code.count("{") - code.count("}")
-            if brace_depth <= 0:
-                brace_depth = 0
-                if "}" in code:
-                    in_device_or_global = False
-                    local_arrays.clear()
+        # SYNC-07: per-TU grid.sync() check (never silenced by unrelated cooperative launch in another file)
+        if not tu_has_coop_launch:
+            grid_vars = {"grid"}
+            for mgv in _GRID_GROUP_VAR_RE.finditer(masked):
+                vnm = mgv.group(1) or mgv.group(2)
+                if vnm:
+                    grid_vars.add(vnm)
+            grid_sync_re = re.compile(
+                r"\b(?:this_grid\s*\(\s*\)\s*\.sync|cooperative_groups::sync|(?:"
+                + "|".join(re.escape(v) for v in sorted(grid_vars))
+                + r")\s*\.\s*sync)\s*\("
+            )
+            for mg in grid_sync_re.finditer(masked):
+                line_no = masked.count("\n", 0, mg.start()) + 1
+                ctx_g = "\n".join(orig_lines[max(0, line_no - 3) : min(len(orig_lines), line_no + 1)])
+                if not _COOP_LAUNCH_OK_RE.search(ctx_g):
+                    counts["sync_hazards"] += 1
+                    violations.append({
+                        "rule": "SYNC-07_GRID_SYNC_WITHOUT_COOP_CHECK",
+                        "severity": "MEDIUM",
+                        "file": str(f),
+                        "line": line_no,
+                        "snippet": (
+                            f"`{mg.group(0).strip()}` found without `cudaLaunchCooperativeKernel` in `{f.name}` "
+                            "(deadlocks on oversubscribed grid; verify co-residency or annotate `// COOP_LAUNCH_OK(reason=...)`)"
+                        ),
+                    })
 
 
 def _scan_dead_helpers(
@@ -516,97 +253,33 @@ def _scan_dead_helpers(
     # Per-file sorted list of (span_start, span_end, kind, helper_name) for own-header/body/fwd-decl classification
     file_spans: list[list[tuple[int, int, str, str]]] = []
 
-    for fi, f in enumerate(files):
-        raw = f.read_bytes()
-        txt = raw.decode("utf-8", errors="replace")
+    texts = [f.read_bytes().decode("utf-8", errors="replace") for f in files]
+    prefetch_cuda_asts(texts)
+    for fi, (f, txt) in enumerate(zip(files, texts, strict=True)):
         orig_lines = txt.splitlines()
-        masked = _mask_cpp_comments_and_strings(txt)
-        masked_files.append(masked)
-        code = _strip_pp_lines_same_len(masked)
+        parsed = parse_cuda_source(txt)
+        masked_files.append(parsed.masked_no_str)
         spans: list[tuple[int, int, str, str]] = []
         file_spans.append(spans)
-
-        # Single-pass brace/scope walker over `code` (preprocessor & comment/string-free, 1:1 offsets with `txt`)
-        n = len(code)
-        scope_stack: list[str] = []  # "namespace", "extern_c", "record", "block"
-        stmt_start = 0
-        i = 0
-        while i < n:
-            ch = code[i]
-            at_free_scope = all(s == "namespace" for s in scope_stack)
-            if ch == ";" and at_free_scope:
-                hdr = code[stmt_start:i]
-                sig = _parse_candidate_helper_sig(hdr, stmt_start)
-                if sig is not None:
-                    sname, ns, ne = sig
-                    spans.append((ns, ne, "fwd_decl", sname))
-                stmt_start = i + 1
-                i += 1
+        for h in parsed.helpers:
+            sname = h["name"]
+            if h["kind"] == "fwd_decl":
+                spans.append((int(h["name_start"]), int(h["name_end"]), "fwd_decl", sname))
                 continue
-            if ch == "{":
-                if at_free_scope:
-                    hdr = code[stmt_start:i]
-                    hdr_l = hdr.lstrip()
-                    after_tpl = _strip_leading_template(hdr)
-                    if re.match(r"^(?:inline\s+)?namespace\b", hdr_l):
-                        scope_stack.append("namespace")
-                        stmt_start = i + 1
-                        i += 1
-                        continue
-                    if re.match(r"^extern\b", hdr_l) and not hdr.rstrip().endswith(")"):
-                        scope_stack.append("extern_c")
-                        stmt_start = i + 1
-                        i += 1
-                        continue
-                    if re.match(r"^(?:struct|class|union|enum)\b", after_tpl) and not _has_top_level_assign(after_tpl):
-                        # Distinguish `struct Foo {` from `struct Foo bar(...) {`
-                        if not hdr.rstrip().endswith(")"):
-                            scope_stack.append("record")
-                            stmt_start = i + 1
-                            i += 1
-                            continue
-                    sig = _parse_candidate_helper_sig(hdr, stmt_start)
-                    if sig is not None:
-                        sname, ns, ne = sig
-                        # Find matching closing `}` of function body
-                        depth = 1
-                        j = i + 1
-                        while j < n and depth > 0:
-                            cj = code[j]
-                            if cj == "{":
-                                depth += 1
-                            elif cj == "}":
-                                depth -= 1
-                            j += 1
-                        body_end = (j - 1) if depth == 0 else (n - 1)
-                        line_no = txt.count("\n", 0, ns) + 1
-                        ctx = "\n".join(orig_lines[max(0, line_no - 4) : min(len(orig_lines), line_no + 1)])
-                        if not _DEAD_HELPER_OK_RE.search(ctx):
-                            helpers.append({
-                                "file_idx": fi,
-                                "file": str(f),
-                                "name": sname,
-                                "line": line_no,
-                                "def_start": stmt_start,
-                                "body_start": i,
-                                "body_end": body_end,
-                            })
-                            spans.append((stmt_start, i, "header", sname))
-                            spans.append((i, body_end + 1, "body", sname))
-                        stmt_start = body_end + 1
-                        i = body_end + 1
-                        continue
-                scope_stack.append("block")
-                i += 1
-                continue
-            if ch == "}":
-                if scope_stack:
-                    scope_stack.pop()
-                if all(s == "namespace" for s in scope_stack):
-                    stmt_start = i + 1
-                i += 1
-                continue
-            i += 1
+            line_no = int(h["line"])
+            ctx = "\n".join(orig_lines[max(0, line_no - 4) : min(len(orig_lines), line_no + 1)])
+            if not _DEAD_HELPER_OK_RE.search(ctx):
+                helpers.append({
+                    "file_idx": fi,
+                    "file": str(f),
+                    "name": sname,
+                    "line": line_no,
+                    "def_start": int(h["def_start"]),
+                    "body_start": int(h["body_start"]),
+                    "body_end": int(h["body_end"]),
+                })
+                spans.append((int(h["def_start"]), int(h["body_start"]), "header", sname))
+                spans.append((int(h["body_start"]), int(h["body_end"]), "body", sname))
 
     helper_names = {h["name"] for h in helpers}
     if not helper_names:
@@ -712,11 +385,13 @@ def _scan_tu_zoo_and_contracts(
     """Check (1) duplicate #includes per TU, (2) parallel duplicate kernel families, (3) hardcoded split/launch magic."""
     kernel_families: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
-    for f in files:
-        raw = f.read_bytes()
-        txt = raw.decode("utf-8", errors="replace")
-        clean_txt = _strip_block_comments_preserve_lines(txt)
+    texts = [f.read_bytes().decode("utf-8", errors="replace") for f in files]
+    prefetch_cuda_asts(texts)
+    for f, txt in zip(files, texts, strict=True):
+        parsed = parse_cuda_source(txt)
+        clean_txt = parsed.masked_comments_only
         lines = clean_txt.splitlines()
+        orig_lines = txt.splitlines()
         p_norm = str(f).replace("\\", "/")
         rung_m = _RUNG_DIR_RE.search(p_norm)
         rung_tag = rung_m.group(1) if rung_m else ""
@@ -744,7 +419,10 @@ def _scan_tu_zoo_and_contracts(
                 continue
             m_inc = _INCLUDE_RE.match(ln)
             if m_inc:
-                hdr = f"{m_inc.group(1)}{m_inc.group(2)}"
+                inc_path = m_inc.group(2).strip()
+                if inc_path.endswith((".def", ".inc", ".x", ".inl")):
+                    continue
+                hdr = inc_path
                 # Check if already included at current branch path OR any ancestor prefix (always-active outer scope)
                 dup_line: int | None = None
                 for k_len in range(len(branch_stack), -1, -1):
@@ -766,24 +444,21 @@ def _scan_tu_zoo_and_contracts(
 
         # 2) Hardcoded split/tile constants & hardcoded non-pow2/division magic grid literals in `<<<grid, block>>>`
         for idx, ln in enumerate(lines, 1):
-            stripped = ln.strip()
-            if stripped.startswith("//"):
+            orig_ln = orig_lines[idx - 1] if idx - 1 < len(orig_lines) else ""
+            if _LAUNCH_MAGIC_OK_RE.search(orig_ln):
                 continue
-            if _LAUNCH_MAGIC_OK_RE.search(ln):
-                continue
-            code_part = ln.split("//", 1)[0]
-            m_sp = _HARDCODED_SPLIT_DEF_RE.search(code_part)
+            m_sp = _HARDCODED_SPLIT_DEF_RE.search(ln)
             if m_sp:
                 sp_name = m_sp.group(1) or m_sp.group(3) or ""
                 sp_val = int(m_sp.group(2) or m_sp.group(4) or "0")
-                ctx_win = "\n".join(lines[max(0, idx - 3) : min(len(lines), idx + 2)]).lower()
+                ctx_win = "\n".join(orig_lines[max(0, idx - 3) : min(len(orig_lines), idx + 2)]).lower()
                 is_cap_name = bool(_CAP_NAME_SUFFIX_RE.search(sp_name))
                 is_non_pow2_or_split = ("split" in sp_name.lower()) or (sp_val >= 64 and (sp_val & (sp_val - 1)) != 0)
                 if (
                     sp_val >= 2
                     and not is_cap_name
                     and is_non_pow2_or_split
-                    and not re.search(r"makespan|live_?gpu|top6|sm_?count|workspace", ctx_win)
+                    and not re.search(r"makespan|gpu_?profile|policy|sm_?count|workspace", ctx_win)
                 ):
                     counts["hardcoded_launch_magic"] += 1
                     violations.append({
@@ -791,42 +466,41 @@ def _scan_tu_zoo_and_contracts(
                         "severity": "HIGH",
                         "file": str(f),
                         "line": idx,
-                        "snippet": f"Hardcoded split/tile constant `{sp_name}={sp_val}` without LiveGpuProfile/Top6Table/makespan -> compute dynamically from runtime *d_pos_ptr & sm_count",
+                        "snippet": f"Hardcoded split/tile constant `{sp_name}={sp_val}` without runtime GPU profile/makespan policy -> compute dynamically from runtime sequence length & sm_count",
                     })
-            for m_l in _LAUNCH_CFG_RE.finditer(code_part):
-                cfg_args = _split_launch_top_level(m_l.group(1))
-                if not cfg_args:
+        for launch in parsed.launches:
+            lno = int(launch["line"])
+            orig_ln = orig_lines[lno - 1] if 0 <= lno - 1 < len(orig_lines) else ""
+            if _LAUNCH_MAGIC_OK_RE.search(orig_ln):
+                continue
+            grid_expr = str(launch["grid"])
+            for dim_e in launch.get("grid_dims") or []:
+                de = str(dim_e).strip()
+                if not de or _DYNAMIC_LAUNCH_TOK_RE.search(de) or _CEIL_DIV_RE.fullmatch(de):
                     continue
-                grid_expr = cfg_args[0].strip()
-                inner_g = re.sub(r"^dim3\s*\((.*)\)$", r"\1", grid_expr).strip()
-                g_dims = _split_launch_top_level(inner_g) if grid_expr.startswith("dim3") else [grid_expr]
-                for dim_e in g_dims:
-                    de = dim_e.strip()
-                    if not de or _DYNAMIC_LAUNCH_TOK_RE.search(de) or _CEIL_DIV_RE.fullmatch(de):
-                        continue
-                    if _PURE_NUMERIC_EXPR_RE.fullmatch(de):
-                        nums = [int(x, 0) for x in re.findall(r"\b(?:0x[0-9a-fA-F]+|\d+)\b", de)]
-                        has_magic_div = ("/" in de and any(n >= 64 for n in nums))
-                        has_non_pow2_magic = any(n >= 24 and (n & (n - 1)) != 0 for n in nums)
-                        if has_magic_div or has_non_pow2_magic:
-                            counts["hardcoded_launch_magic"] += 1
-                            violations.append({
-                                "rule": "HARDCODED_LAUNCH_MAGIC",
-                                "severity": "HIGH",
-                                "file": str(f),
-                                "line": idx,
-                                "snippet": f"Hardcoded magic grid `{grid_expr}` in `<<<...>>>` with no link to LiveGpuProfile/Top6Table/runtime shape",
-                            })
-                            break
+                if _PURE_NUMERIC_EXPR_RE.fullmatch(de):
+                    nums = [int(x.rstrip("uUlL"), 0) for x in re.findall(r"\b(?:0[xX][0-9a-fA-F]+|\d+)[uUlL]*\b", de)]
+                    has_magic_div = ("/" in de and any(n >= 64 for n in nums))
+                    has_non_pow2_magic = any(n >= 24 and (n & (n - 1)) != 0 for n in nums)
+                    if has_magic_div or has_non_pow2_magic:
+                        counts["hardcoded_launch_magic"] += 1
+                        violations.append({
+                            "rule": "HARDCODED_LAUNCH_MAGIC",
+                            "severity": "HIGH",
+                            "file": str(f),
+                            "line": lno,
+                            "snippet": f"Hardcoded magic grid `{grid_expr}` in `<<<...>>>` with no link to runtime GPU profile/shape",
+                        })
+                        break
 
         # 3) Collect `__global__` kernels for parallel/duplicate kernel family zoo check
-        for km in _GLOBAL_KERNEL_DEF_RE.finditer(clean_txt):
-            kname = km.group(1)
+        for g in parsed.globals:
+            kname = g["name"]
             subfam = _kernel_op_subfamily(kname)
             if not subfam:
                 continue
-            line_no = clean_txt.count("\n", 0, km.start()) + 1
-            header_ctx = "\n".join(txt.splitlines()[max(0, line_no - 4) : min(len(lines), line_no + 1)])
+            line_no = int(g["line"])
+            header_ctx = "\n".join(orig_lines[max(0, line_no - 4) : min(len(orig_lines), line_no + 1)])
             if _DISTINCT_ROLE_RE.search(header_ctx):
                 continue
             kernel_families.setdefault((subfam, rung_tag), []).append({
@@ -856,14 +530,6 @@ def _scan_tu_zoo_and_contracts(
                 })
 
 
-_GLOBAL_KERNEL_NAME_RE = re.compile(
-    r"\b__global__\b"
-    r"(?:\s+(?:__launch_bounds__|__maxnreg__|__cluster_dims__)\s*\([^)]*\)|\s+static|\s+inline)*"
-    r"\s+void"
-    r"(?:\s+(?:__launch_bounds__|__maxnreg__|__cluster_dims__)\s*\([^)]*\))*"
-    r"\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
-    re.S,
-)
 _NAMING_OK_RE = re.compile(r"NAMING_SCHEME_OK\s*\(\s*reason\s*=\s*[^)]{5,}\)")
 _SNAKE_CASE_STEM_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _RUNG_FILE_STEM_RE = re.compile(r"^(?:r\d+[a-z]?_[a-z0-9_]+|arch_[a-z0-9_]+)$")
@@ -874,9 +540,8 @@ _HARNESS_KERNEL_PREFIX_RE = re.compile(r"^k_(?:test|bench|stress|probe|check|dum
 _RUNG_STEM_PREFIX_RE = re.compile(r"^(r\d+[a-z]?)_")
 _WORKFLOW_JARGON_IDENT_RE = re.compile(
     r"(?:^|_)(?:"
-    r"plan\d+|phase\d+|stage\d+|task\d+[a-z]?|step\d+|sprint\d+|ticket\d+|wave\d+|"
-    r"wip|scratch|kb_?opt(?:imized)?|"
-    r"p(?:[3-9]|\d{2,})"
+    r"plan\d+|p[5-9]|p1[0-9]|phase(?:[4-9]|\d{2,})|stage(?:[5-9]|\d{2,})|task\d+[a-z]?|sprint\d+|ticket\d+|"
+    r"wip|kb_?opt(?:imized)?"
     r")(?:_|$)",
     re.I,
 )
@@ -902,8 +567,7 @@ _CANONICAL_OP_TOKEN_RE = re.compile(
     r"chol|cholesky|qr|svd|triu|tril|sym|transpose|permute|"
     r"ldlq|gptq|hessian|fisher|adamw?|sgd|optim|heal|calib|scale|rescale|smooth|clip|clamp|round|cast|cvt|"
     r"graph|while|cond|dispatch|act|fwht|hadamard|splitk|reduce|merge|gather|scatter|sort|scan|prefix|hist|histogram|"
-    r"quant|dequant|repack|unpack|pack|bitpack|bitunpack|copy|fill|zero|init|shadow|crc|hash|rng|rand|"
-    r"r\d+[a-z]?"
+    r"quant|dequant|repack|unpack|pack|bitpack|bitunpack|copy|fill|zero|init|shadow|crc|hash|rng|rand"
     r")(?:_|$)"
 )
 
@@ -1083,7 +747,7 @@ def _scan_naming_recommendations(files: list[Path]) -> list[dict[str, Any]]:
                 })
 
         # NAMING-02, NAMING-03 & NAMING-04: __global__ kernel naming, op-matcher token & workflow jargon
-        clean_txt = _strip_block_comments_preserve_lines(txt)
+        parsed = parse_cuda_source(txt)
         rung_from_file = None
         if parent_name == "rungs":
             mr = _RUNG_STEM_PREFIX_RE.match(stem)
@@ -1091,12 +755,14 @@ def _scan_naming_recommendations(files: list[Path]) -> list[dict[str, Any]]:
                 rung_from_file = mr.group(1)
 
         seen_k: set[tuple[str, int]] = set()
-        for km in _GLOBAL_KERNEL_NAME_RE.finditer(clean_txt):
-            kname = km.group(1)
-            line_no = clean_txt.count("\n", 0, km.start()) + 1
+        for g in parsed.globals:
+            kname = g["name"]
+            line_no = int(g["line"])
             if (kname, line_no) in seen_k:
                 continue
             seen_k.add((kname, line_no))
+            if file_opt_out:
+                continue
             ctx = "\n".join(orig_lines[max(0, line_no - 3) : min(len(orig_lines), line_no)])
             if _NAMING_OK_RE.search(ctx):
                 continue

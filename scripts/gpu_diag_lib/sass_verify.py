@@ -6,8 +6,8 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .common import run_cmd
 from .docker_tool import run_cuobjdump
+from .ptxas_tool import _demangle_symbols
 
 # Each method entry supports:
 #   require_any: at least one regex must match actual SASS opcode lines (ignored if empty)
@@ -22,10 +22,15 @@ SASS_METHOD_SIGNATURES: dict[str, dict[str, Any]] = {
         "note": "Magic-bias rounding (2^23+2^22 = 0x4B400000) without F2I avoids VQ_MUFU contention on Ada/Ampere.",
     },
     "aligned_vec_copy": {
-        "require_any": [r"\bSTG\.E\.128\b", r"\bLDG\.E\.128\b"],
+        "require_any": [r"\bSTG\.E(?:\.[A-Z0-9_]+)*\.128\b", r"\bLDG\.E(?:\.[A-Z0-9_]+)*\.128\b"],
         "require_all": [],
-        "forbid_any": [r"\bSTG\.E\.U16\b", r"\bLDG\.E\.U16\b", r"\bSTG\.E\.U8\b", r"\bLDG\.E\.U8\b"],
-        "note": "128-bit aligned global vector transfers with zero scalarized U8/U16 degradation.",
+        "forbid_any": [
+            r"\bSTG\.E(?:\.[A-Z0-9_]+)*\.U16\b",
+            r"\bLDG\.E(?:\.[A-Z0-9_]+)*\.U16\b",
+            r"\bSTG\.E(?:\.[A-Z0-9_]+)*\.U8\b",
+            r"\bLDG\.E(?:\.[A-Z0-9_]+)*\.U8\b",
+        ],
+        "note": "128-bit aligned global vector transfers (with any cache modifier) and zero scalarized U8/U16 degradation.",
     },
     "imma_s8": {
         "require_any": [
@@ -58,16 +63,16 @@ SASS_METHOD_SIGNATURES: dict[str, dict[str, Any]] = {
         "note": "Predicated hardware cp.async zero-fill (LDGSTS) without divergent BSSY branch guards.",
     },
     "warp_match_atomics": {
-        "require_any": [r"\bATOMG?\b", r"\bREDG?\b"],
+        "require_any": [r"\bATOM(?:G|S)?\b", r"(?<!BAR\.)\bRED(?:G|S)?\b"],
         "require_all": [r"\bMATCH\.ANY\b", r"\bPOPC\b"],
         "forbid_any": [],
-        "note": "Warp-level peer matching (__match_any_sync + __popc) before single leader atomic.",
+        "note": "Warp-level peer matching (__match_any_sync + __popc) before single leader global/SMEM atomic.",
     },
     "warp_aggregated_atomics": {
-        "require_any": [r"\bATOMG?\b", r"\bREDG?\b"],
+        "require_any": [r"\bATOM(?:G|S)?\b", r"(?<!BAR\.)\bRED(?:G|S)?\b"],
         "require_all": [r"\b(?:VOTE|MATCH\.ANY)\b", r"\bSHFL\b", r"\bPOPC\b"],
         "forbid_any": [],
-        "note": "Warp leader-elected aggregated atomics (VOTE/MATCH + SHFL + POPC + single ATOM/RED).",
+        "note": "Warp leader-elected aggregated global/SMEM atomics (VOTE/MATCH + SHFL + POPC + single ATOM/RED).",
     },
     "two_level_fp8": {
         "require_any": [r"\bQGMMA\b", r"\bQMMA\b"],
@@ -76,16 +81,19 @@ SASS_METHOD_SIGNATURES: dict[str, dict[str, Any]] = {
         "note": "FP8 MMA inner tile with periodic CUDA-core FFMA promotion to FP32 accumulator.",
     },
     "tensor_core": {
-        "require_any": [r"\bHMMA\b", r"\bIMMA\b", r"\bQMMA\b", r"\bQGMMA\b", r"\bWGMMA\b", r"\bHGMMA\b", r"\bUMMA\b", r"\bBMMA\b"],
+        "require_any": [
+            r"\bHMMA\b", r"\bIMMA\b", r"\bQMMA\b", r"\bQGMMA\b", r"\bWGMMA\b",
+            r"\bHGMMA\b", r"\bIGMMA\b", r"\bBGMMA\b", r"\bOMMA\b", r"\bUMMA\b", r"\bBMMA\b", r"\bDMMA\b",
+        ],
         "require_all": [],
         "forbid_any": [],
-        "note": "Any Tensor Core MMA instruction emitted in target kernel.",
+        "note": "Any Tensor Core MMA instruction emitted in target kernel (Volta..Blackwell).",
     },
     "ldmatrix_stmatrix": {
-        "require_any": [r"\bLDSM\.16\.M88\b", r"\bSTSM\b", r"\bMOVM\b"],
+        "require_any": [r"\bLDSM\.(?:8|16)\.MT?(?:88|816|1616)\b", r"\bSTSM\b", r"\bMOVM\b"],
         "require_all": [],
         "forbid_any": [],
-        "note": "Warp-level ldmatrix/stmatrix/movmatrix SMEM-to-register tile transfers.",
+        "note": "Warp-level ldmatrix (normal or .trans MT88) / stmatrix / movmatrix SMEM-to-register tile transfers.",
     },
     "async_copy": {
         "require_any": [r"\bLDGSTS\b", r"\bUTMALDG\b", r"\bUTMASTG\b"],
@@ -123,12 +131,6 @@ SASS_METHOD_SIGNATURES: dict[str, dict[str, Any]] = {
         "forbid_any": [r"\bIMAD\.WIDE\b", r"\bIMAD\.HI\b"],
         "note": "Zero 4-cycle 64-bit/high-half integer multiplies in scalar loop.",
     },
-    "no_int_div": {
-        "require_any": [],
-        "require_all": [],
-        "forbid_any": [r"\bIDIV\b"],
-        "note": "Zero hardware integer division instructions (strength-reduced to shifts/magic muls).",
-    },
     "pdl_overlap": {
         "require_any": [r"\bGRIDDEPCONTROL\b"],
         "require_all": [],
@@ -142,10 +144,10 @@ SASS_METHOD_SIGNATURES: dict[str, dict[str, Any]] = {
         "note": "Cluster Launch Control dynamic work-stealing instructions (sm_100+).",
     },
     "redux_warp_max": {
-        "require_any": [r"\bREDUX\.MAX\b", r"\bREDUX\.SYNC\.MAX\b"],
+        "require_any": [r"\bC?REDUX\.(?:SYNC\.)?MAX\b"],
         "require_all": [],
         "forbid_any": [],
-        "note": "Single-instruction sm_80+ hardware warp max (REDUX.MAX) replacing 5x SHFL.BFLY.",
+        "note": "Single-instruction sm_80+/sm_100+ hardware warp max (REDUX.MAX / CREDUX.MAX) replacing 5x SHFL.BFLY.",
     },
     "f2ip_pack_s8": {
         "require_any": [r"\bF2IP\.S8\b"],
@@ -162,8 +164,8 @@ SASS_METHOD_SIGNATURES: dict[str, dict[str, Any]] = {
     "atom_red_zero": {
         "require_any": [],
         "require_all": [],
-        "forbid_any": [r"\bATOM(?:G|S)?(?:\.\w+)?\b", r"\bRED(?:G|S)?(?:\.\w+)?\b"],
-        "note": "Deterministic ATOM==0, RED==0 invariant (forbids global spin-lock / atomicAdd Stream-K epilogues).",
+        "forbid_any": [r"\bATOM(?:G|S)?(?:\.\w+)?\b", r"(?<!BAR\.)(?<!BAR\.CTA\.)\bRED(?:G|S)?(?:\.\w+)?\b"],
+        "note": "Deterministic ATOM==0, RED==0 invariant (excludes BAR.RED.POPC barrier reductions; forbids global/SMEM atomics).",
     },
     "magic_rcp_nr": {
         "require_any": [r"\bIADD3\b[^\n]*0x7[eE][fF]311[cC]2"],
@@ -192,34 +194,27 @@ SASS_METHOD_SIGNATURES: dict[str, dict[str, Any]] = {
     "no_scalar_f2i_i2f": {
         "require_any": [],
         "require_all": [],
-        "forbid_any": [r"\bF2I\b", r"\bI2F\b"],
-        "note": "Zero scalar mio_pipe F2I/I2F conversions (use int_pipe F2IP/I2FP or magic-bias FADD to avoid VQ_MUFU contention).",
+        "forbid_any": [r"\bF2I\b", r"\bI2F\b", r"\bF2F\b"],
+        "note": "Zero scalar mio_pipe F2I/I2F/F2F conversions (use int_pipe F2IP/I2FP/F2FP or magic-bias FADD to avoid VQ_MUFU contention).",
     },
 }
 
 _FUNC_HDR_RE = re.compile(r"^\s*Function\s*:\s*(\S+)", re.M)
-_SASS_INSN_RE = re.compile(r"^\s*/\*[0-9a-fA-F]+\*/\s+(.*)$")
+_ARCH_HDR_RE = re.compile(r"^\s*code\s+for\s+(sm_\w+)", re.M | re.I)
+_SASS_ADDR_INSN_RE = re.compile(r"^\s*/\*([0-9a-fA-F]+)\*/\s+(.*)$")
 
 
 def _demangle_names(names: list[str]) -> dict[str, str]:
-    if not names:
-        return {}
-    try:
-        res = run_cmd(["c++filt", *names], timeout=15)
-        if res.returncode == 0:
-            lines = [ln.strip() for ln in res.stdout.splitlines()]
-            if len(lines) == len(names):
-                return dict(zip(names, lines, strict=True))
-    except Exception:
-        pass
-    return {n: n for n in names}
+    dmap = _demangle_symbols(names)
+    return {n: dmap.get(n, n) for n in names}
 
 
-def _parse_sass_functions(sass_text: str) -> list[dict[str, Any]]:
-    """Split `cuobjdump --dump-sass` output into per-function instruction-line blocks."""
+def _parse_sass_functions_with_addrs(sass_text: str) -> list[dict[str, Any]]:
+    """Split `cuobjdump --dump-sass` output into per-(arch, function) instruction blocks."""
     matches = list(_FUNC_HDR_RE.finditer(sass_text))
     if not matches:
         return []
+    arch_marks = [(m.start(), m.group(1).lower()) for m in _ARCH_HDR_RE.finditer(sass_text)]
     raw_names = [m.group(1) for m in matches]
     demangled = _demangle_names(raw_names)
     funcs: list[dict[str, Any]] = []
@@ -227,19 +222,31 @@ def _parse_sass_functions(sass_text: str) -> list[dict[str, Any]]:
         start = m.end()
         end = matches[idx + 1].start() if idx + 1 < len(matches) else len(sass_text)
         block = sass_text[start:end]
-        insns: list[str] = []
+        arch = ""
+        for pos, a_name in arch_marks:
+            if pos < m.start():
+                arch = a_name
+            else:
+                break
+        insns: list[tuple[str, str]] = []
         for ln in block.splitlines():
-            mi = _SASS_INSN_RE.match(ln)
+            mi = _SASS_ADDR_INSN_RE.match(ln)
             if mi:
-                insns.append(mi.group(1).strip())
+                insns.append((mi.group(1), mi.group(2).strip()))
         raw_name = m.group(1)
         funcs.append({
+            "arch": arch,
             "mangled": raw_name,
             "demangled": demangled.get(raw_name, raw_name),
+            "insns": insns,
             "insn_count": len(insns),
-            "insn_text": "\n".join(insns),
+            "insn_text": "\n".join(txt for _, txt in insns),
         })
     return funcs
+
+
+def _parse_sass_functions(sass_text: str) -> list[dict[str, Any]]:
+    return _parse_sass_functions_with_addrs(sass_text)
 
 
 def _load_signatures(custom_path: Path | None) -> dict[str, dict[str, Any]]:
@@ -322,6 +329,10 @@ def verify_sass_binary(
     else:
         funcs = all_funcs
 
+    # Group matched functions by SM arch slice so a multi-SM fatbin cannot hide a degraded arch slice behind another SM.
+    by_arch: dict[str, list[dict[str, Any]]] = {}
+    for f in funcs:
+        by_arch.setdefault(str(f.get("arch") or "default"), []).append(f)
     combined_insns = "\n".join(f["insn_text"] for f in funcs)
     checks: list[dict[str, Any]] = []
     failures: list[str] = []
@@ -336,20 +347,23 @@ def verify_sass_binary(
         all_hits = _match_counts(req_all, combined_insns)
         forb_hits = _match_counts(forb_any, combined_insns)
 
-        any_ok = (not req_any) or any(c > 0 for c in any_hits.values())
-        all_ok = all(c > 0 for c in all_hits.values())
-        forb_found = {p: c for p, c in forb_hits.items() if c > 0}
-        forb_ok = not forb_found
-
-        passed = any_ok and all_ok and forb_ok
         reasons: list[str] = []
-        if not any_ok:
-            reasons.append(f"missing any of required patterns {req_any}")
-        if not all_ok:
-            missing_all = [p for p, c in all_hits.items() if c == 0]
-            reasons.append(f"missing required patterns {missing_all}")
-        if not forb_ok:
-            reasons.append(f"matched forbidden degradation pattern(s) {forb_found}")
+        for arch_key, arch_funcs in by_arch.items():
+            arch_insns = "\n".join(f["insn_text"] for f in arch_funcs)
+            a_any = _match_counts(req_any, arch_insns)
+            a_all = _match_counts(req_all, arch_insns)
+            a_forb = _match_counts(forb_any, arch_insns)
+            tag = f"[{arch_key}] " if len(by_arch) > 1 else ""
+            if req_any and not any(c > 0 for c in a_any.values()):
+                reasons.append(f"{tag}missing any of required patterns {req_any}")
+            if not all(c > 0 for c in a_all.values()):
+                missing_all = [p for p, c in a_all.items() if c == 0]
+                reasons.append(f"{tag}missing required patterns {missing_all}")
+            forb_found = {p: c for p, c in a_forb.items() if c > 0}
+            if forb_found:
+                reasons.append(f"{tag}matched forbidden degradation pattern(s) {forb_found}")
+
+        passed = len(reasons) == 0
 
         if not passed:
             failures.append(f"{mid}: {'; '.join(reasons)}")
@@ -395,21 +409,20 @@ def list_sass_methods(signatures_path: Path | None = None) -> list[dict[str, Any
 _RES_FUNC_RE = re.compile(r"^\s*Function\s+(\S+)\s*:\s*$")
 _RES_KV_RE = re.compile(r"\b(REG|STACK|SHARED|LOCAL|BAR|BARRIERS):(\d+)\b")
 _RES_CMEM_RE = re.compile(r"\bCONSTANT\[\d+\]:(\d+)\b")
-_SASS_ADDR_INSN_RE = re.compile(r"^\s*/\*([0-9a-fA-F]+)\*/\s+(.*)$")
 
 _OPCODE_BUCKETS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("IMMA", re.compile(r"\bIMMA\b")),
     ("BMMA", re.compile(r"\bBMMA\b")),
     ("HMMA", re.compile(r"\bHMMA\b")),
-    ("QMMA", re.compile(r"\bQ(?:G)?MMA\b|\bWGMMA\b|\bUMMA\b")),
+    ("QMMA", re.compile(r"\b(?:Q(?:G)?MMA|WGMMA|HGMMA|IGMMA|BGMMA|OMMA|UMMA|DMMA)\b")),
     ("IDP", re.compile(r"\bIDP\.4A\b")),
     ("FFMA", re.compile(r"\bFFMA\b")),
-    ("FADD_FMUL", re.compile(r"\bF(?:ADD|MUL|SET|MNMX)\b")),
+    ("FADD_FMUL", re.compile(r"\bF(?:ADD|MUL|SETP?|MNMX)\b")),
     ("IMAD_WIDE_HI", re.compile(r"\bIMAD\.(?:WIDE|HI)\b")),
-    ("IADD3_IMAD", re.compile(r"\b(?:IADD3|IMAD(?:\.(?!WIDE|HI)))\b")),
+    ("IADD3_IMAD", re.compile(r"\b(?:IADD3|IMAD(?:\.(?!WIDE|HI)|\b))")),
     ("BIT_PACK", re.compile(r"\b(?:LOP3|PRMT|SHF|SGXT|LEA)\b")),
     ("MUFU", re.compile(r"\bMUFU\b")),
-    ("CVT_FP_INT", re.compile(r"\b(?:F2I|I2F|F2IP|I2FP)\b")),
+    ("CVT_FP_INT", re.compile(r"\b(?:F2I|I2F|F2IP|I2FP|F2F|F2FP)\b")),
     ("LDG", re.compile(r"\bLDG(?:\.|\b)")),
     ("STG", re.compile(r"\bSTG(?:\.|\b)")),
     ("LDS", re.compile(r"\bLDS(?:\.|\b)")),
@@ -419,23 +432,32 @@ _OPCODE_BUCKETS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("STL", re.compile(r"\bSTL(?:\.|\b)")),
     ("LDL", re.compile(r"\bLDL(?:\.|\b)")),
     ("SHFL", re.compile(r"\bSHFL\b")),
-    ("WARP_COLL", re.compile(r"\b(?:REDUX|VOTE|MATCH)\b")),
+    ("WARP_COLL", re.compile(r"\b(?:C?REDUX|VOTE|MATCH)\b")),
     ("BAR", re.compile(r"\bBAR(?:\.|\b)")),
     ("WARPSYNC_BSSY", re.compile(r"\b(?:WARPSYNC|BSSY|BSYNC)\b")),
-    ("ATOM_RED", re.compile(r"\b(?:ATOM|RED)(?:G|S)?(?:\.|\b)")),
+    ("ATOM_RED", re.compile(r"(?<!BAR\.)(?<!BAR\.CTA\.)\b(?:ATOM|RED)(?:G|S)?(?:\.|\b)")),
     ("CALL_RET", re.compile(r"\b(?:CALL|RET)\b")),
     ("CCTL_MEMBAR", re.compile(r"\b(?:CCTL|MEMBAR)\b")),
 )
 
 
-def _parse_resource_usage(res_text: str) -> dict[str, dict[str, int]]:
-    """Parse `cuobjdump --dump-resource-usage` into `{mangled_name: {regs, stack_bytes, smem_bytes, local_bytes, cmem_bytes, barriers}}`."""
-    out: dict[str, dict[str, int]] = {}
-    cur: str | None = None
+_RES_ARCH_RE = re.compile(r"(?:^|\b)(?:arch\s*=\s*|code\s+for\s+)(sm_\w+)", re.I)
+
+
+def _parse_resource_usage(res_text: str) -> dict[tuple[str, str], dict[str, int]]:
+    """Parse `cuobjdump --dump-resource-usage` into `{(arch, mangled_name): {regs, stack_bytes, smem_bytes, local_bytes, cmem_bytes, barriers}}`."""
+    out: dict[tuple[str, str], dict[str, int]] = {}
+    cur_arch = ""
+    cur: tuple[str, str] | None = None
     for ln in res_text.splitlines():
+        ma = _RES_ARCH_RE.search(ln)
+        if ma:
+            cur_arch = ma.group(1).lower()
+            cur = None
+            continue
         mf = _RES_FUNC_RE.match(ln)
         if mf:
-            cur = mf.group(1)
+            cur = (cur_arch, mf.group(1))
             out[cur] = {"regs": 0, "stack_bytes": 0, "smem_bytes": 0, "local_bytes": 0, "cmem_bytes": 0, "barriers": 0}
             continue
         if cur is None:
@@ -462,31 +484,6 @@ def _parse_resource_usage(res_text: str) -> dict[str, dict[str, int]]:
     return out
 
 
-def _parse_sass_functions_with_addrs(sass_text: str) -> list[dict[str, Any]]:
-    matches = list(_FUNC_HDR_RE.finditer(sass_text))
-    if not matches:
-        return []
-    raw_names = [m.group(1) for m in matches]
-    demangled = _demangle_names(raw_names)
-    funcs: list[dict[str, Any]] = []
-    for idx, m in enumerate(matches):
-        start = m.end()
-        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(sass_text)
-        block = sass_text[start:end]
-        insns: list[tuple[str, str]] = []
-        for ln in block.splitlines():
-            mi = _SASS_ADDR_INSN_RE.match(ln)
-            if mi:
-                insns.append((mi.group(1), mi.group(2).strip()))
-        raw_name = m.group(1)
-        funcs.append({
-            "mangled": raw_name,
-            "demangled": demangled.get(raw_name, raw_name),
-            "insns": insns,
-        })
-    return funcs
-
-
 def inspect_sass_binary(
     binary_path: Path,
     *,
@@ -509,16 +506,17 @@ def inspect_sass_binary(
     res_map = _parse_resource_usage(res_text)
 
     if resources_only and sass_text_override is None and not grep_regex:
-        all_names = list(res_map.keys())
-        dem_map = _demangle_names(all_names)
+        all_keys = list(res_map.keys())
+        dem_map = _demangle_names([nm for _, nm in all_keys])
         kpat = re.compile(kernel_regex, re.I) if kernel_regex else None
         funcs_out: list[dict[str, Any]] = []
-        for raw_name in all_names:
+        for arch_k, raw_name in all_keys:
             dem = dem_map.get(raw_name, raw_name)
             if kpat and not (kpat.search(raw_name) or kpat.search(dem)):
                 continue
-            rc = res_map[raw_name]
+            rc = res_map[(arch_k, raw_name)]
             funcs_out.append({
+                "arch": arch_k,
                 "mangled": raw_name,
                 "demangled": dem,
                 "insn_count": None,
@@ -590,11 +588,14 @@ def inspect_sass_binary(
                     "is_match": j in hit_idxs,
                     "line": txt,
                 })
-        rc = res_map.get(
-            f["mangled"],
-            {"regs": None, "stack_bytes": None, "smem_bytes": None, "local_bytes": None, "cmem_bytes": None, "barriers": None},
+        f_arch = str(f.get("arch") or "").lower()
+        rc = (
+            res_map.get((f_arch, f["mangled"]))
+            or res_map.get(("", f["mangled"]))
+            or {"regs": None, "stack_bytes": None, "smem_bytes": None, "local_bytes": None, "cmem_bytes": None, "barriers": None}
         )
         funcs_out.append({
+            "arch": f_arch,
             "mangled": f["mangled"],
             "demangled": f["demangled"],
             "insn_count": len(insns),

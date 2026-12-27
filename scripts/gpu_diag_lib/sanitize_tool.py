@@ -48,7 +48,7 @@ def run_sanitize(
                 # Default is global only; pass `all` to also catch uninitialized __shared__ memory reads!
                 argv.extend(["--initcheck-address-space", "all"])
             elif tool == "racecheck":
-                argv.extend(["--racecheck-report", "hazard"])
+                argv.extend(["--racecheck-report", "all"])
             if kernel_name:
                 argv.extend(["--kernel-name", kernel_name])
             argv.extend(cmd_argv)
@@ -74,16 +74,20 @@ def run_sanitize(
                 continue
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             out = (res.stdout or "") + "\n" + (res.stderr or "")
-            m_sum = _ERR_SUMMARY_RE.search(out)
-            err_cnt = int(m_sum.group(1)) if m_sum else (0 if res.returncode == 0 else 1)
+            err_matches = _ERR_SUMMARY_RE.findall(out)
+            missing_summary = not err_matches
+            err_cnt = sum(int(x) for x in err_matches) if err_matches else 1
             warn_cnt = 0
             if tool == "racecheck":
-                # `racecheck --racecheck-report hazard` reports intra-warp / cp.async RAW hazards
+                # `racecheck --racecheck-report all` reports intra-warp / cp.async RAW hazards
                 # as warnings with `0 errors` and exit code 0 unless warnings are fail-closed!
-                m_rc = _RACE_SUMMARY_RE.search(out)
-                if m_rc:
-                    err_cnt = max(err_cnt, int(m_rc.group(1)))
-                    warn_cnt = int(m_rc.group(2))
+                rc_matches = _RACE_SUMMARY_RE.findall(out)
+                if rc_matches:
+                    missing_summary = False
+                    rc_errs = sum(int(e) for e, _ in rc_matches)
+                    rc_warns = sum(int(w) for _, w in rc_matches)
+                    err_cnt = max(err_cnt if err_matches else 0, rc_errs)
+                    warn_cnt = rc_warns
             samples = [
                 ln.strip()
                 for ln in out.splitlines()
@@ -91,7 +95,14 @@ def run_sanitize(
                 and "ERROR SUMMARY: 0" not in ln
                 and "(0 errors, 0 warnings)" not in ln
             ][:6]
-            ok = (res.returncode == 0 and err_cnt == 0 and warn_cnt == 0)
+            if missing_summary and res.returncode == 0:
+                samples.insert(0, "compute-sanitizer emitted no ERROR SUMMARY (0 CUDA contexts or truncated output)")
+            if res.returncode != 0 and err_cnt == 0 and warn_cnt == 0:
+                err_cnt = 1
+                if not samples:
+                    tail_lines = [ln.strip() for ln in (res.stderr or res.stdout or "").splitlines() if ln.strip()][-3:]
+                    samples.append(f"process exited rc={res.returncode}: {' | '.join(tail_lines)}"[:200])
+            ok = (res.returncode == 0 and not missing_summary and err_cnt == 0 and warn_cnt == 0)
             if not ok:
                 all_passed = False
             total_errors += err_cnt + warn_cnt

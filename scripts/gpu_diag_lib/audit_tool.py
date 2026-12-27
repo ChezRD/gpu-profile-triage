@@ -7,18 +7,12 @@ from pathlib import Path
 from typing import Any
 
 from .audit_fp import (
-    _FP_MAT_REMEDIATION,
-    _READONLY_SCALE_NAME_RE,
-    _classify_fp_materialization,
-    _parse_fp32_boundary_annotation,
-    _parse_ozaki_fp32_boundary_annotation,
     _parse_smem_byte_wide_annotation,
-    _scan_bitcast_smuggling_line,
-    _scan_smem_fp_line,
+    scan_fp_ast,
 )
 from .audit_sass import _audit_sass_pipe_cycles
 from .docker_tool import run_cuobjdump
-from .hygiene_lexer import _mask_cpp_comments_only
+from .cuda_ast import parse_cuda_source, prefetch_cuda_asts
 
 def _is_test_cuda_file(path: Path) -> bool:
     name = path.name.lower()
@@ -87,7 +81,7 @@ def audit_binary_and_sources(
                     out["binary_spills"].append(rec)
                 cur_func = None
         sass_rows, imad_warns, mufu_warns, smem_bw_warns = _audit_sass_pipe_cycles(binary_path)
-        from gpu_diag_lib.ptxas_tool import _demangle_symbols
+        from .ptxas_tool import _demangle_symbols
         all_syms = [r["symbol"] for r in sass_rows] + [s["symbol"] for s in out["binary_spills"]]
         dmap = _demangle_symbols(all_syms)
         for lst in (sass_rows, imad_warns, mufu_warns, smem_bw_warns, out["binary_spills"]):
@@ -151,19 +145,7 @@ def audit_binary_and_sources(
                     files_seen.add(rp)
                     extra_cu_loaded += 1
                     corpus_chunks.append(p.read_text(encoding="utf-8", errors="replace"))
-        corpus = "\n".join(corpus_chunks)
-
-        fp_buf_re = re.compile(r"(?<!const\s)\b(__half|half|float)\s*\*\s*(?:__restrict__\s*)?(d_[A-Za-z0-9_]+)")
-        fp_malloc_re = re.compile(r"cudaMalloc\s*\(\s*&?\s*([A-Za-z0-9_.\->]+)\s*,[^;\n]*sizeof\s*\(\s*(__half|half|float)\s*\)")
-        global_def_re = re.compile(
-            r"__global__"
-            r"(?:\s+(?:__launch_bounds__|__maxnreg__|__cluster_dims__)\s*\([^)]*\)|\s+static|\s+inline)*"
-            r"\s+void"
-            r"(?:\s+(?:__launch_bounds__|__maxnreg__|__cluster_dims__)\s*\([^)]*\))*"
-            r"\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<|\()",
-            re.S,
-        )
-        host_poll_re = re.compile(r"\b(?:usleep|nanosleep|sleep_for|sched_yield|this_thread::yield)\s*\(")
+        prefetch_cuda_asts(list(all_texts.values()) + corpus_chunks)
         ban_re = re.compile(ban_regex) if ban_regex else None
 
         seen_fp: set[tuple[str, str]] = set()
@@ -171,6 +153,9 @@ def audit_binary_and_sources(
         defined_globals: list[tuple[str, str, int]] = []
         verified_smem_bw_map: dict[str, dict[str, Any]] = {}
         invalid_smem_bw_map: dict[str, str] = {}
+        bare_verified_bw: dict[str, dict[str, Any]] = {}
+        bare_invalid_bw: dict[str, str] = {}
+        global_base_counts: dict[str, int] = {}
         check_dead_globals = (
             any(sp.is_dir() for sp in src_paths)
             or any(f.suffix in (".cu", ".cpp") for f in files)
@@ -180,186 +165,51 @@ def audit_binary_and_sources(
         for f in prod_files:
             txt = all_texts[f]
             rel = str(f.relative_to(base_dirs[f]))
-            code_lines = _mask_cpp_comments_only(txt).splitlines()
+            parsed = parse_cuda_source(txt)
+            masked_no_str = parsed.masked_no_str
+            code_lines = masked_no_str.splitlines()
             raw_lines = txt.splitlines()
-            prev_ln = ""
-            for idx, ln in enumerate(raw_lines, 1):
-                code_ln = code_lines[idx - 1] if idx - 1 < len(code_lines) else ""
-                stripped = ln.strip()
-                if not code_ln.strip():
-                    prev_ln = ln
-                    continue
-                for m in fp_buf_re.finditer(code_ln):
-                    dtype, bname = m.group(1), m.group(2)
-                    key = (rel, bname)
-                    if key not in seen_fp:
-                        seen_fp.add(key)
-                        out["source_fp_buffers"].append({"file": rel, "line": idx, "buffer": bname, "dtype": dtype, "snippet": stripped[:140]})
-                        if not _READONLY_SCALE_NAME_RE.search(bname):
-                            has_f32_tag, parsed_f32, f32_err = _parse_fp32_boundary_annotation(ln, prev_ln)
-                            if dtype == "float" and (parsed_f32 is not None or (rel, bname) in verified_fp32_names):
-                                if parsed_f32 is not None:
-                                    verified_fp32_names.add((rel, bname))
-                                    out["verified_fp32_boundaries"].append({
-                                        "file": rel,
-                                        "line": idx,
-                                        "buffer": bname,
-                                        "dtype": dtype,
-                                        "reason": parsed_f32["reason"],
-                                        "proof": parsed_f32["proof"],
-                                        "snippet": stripped[:140],
-                                    })
-                                continue
-                            code, desc, fix = _classify_fp_materialization(bname, stripped)
-                            if has_f32_tag:
-                                if dtype != "float":
-                                    desc = f"{desc} (`FP32_BOUNDARY` is forbidden on half/bf16/double; use int8/int4 or honest float*)"
-                                elif f32_err:
-                                    desc = f"{desc} ({f32_err})"
-                            out["fp_materialization_errors"].append({
-                                "error_code": code,
-                                "file": rel,
-                                "line": idx,
-                                "buffer": bname,
-                                "dtype": dtype,
-                                "description": desc,
-                                "math_int_fix": fix,
-                                "snippet": stripped[:140],
-                            })
-                for smg in _scan_bitcast_smuggling_line(code_ln):
-                    key = (rel, f"bitcast:{idx}:{smg['buffer']}")
-                    if key not in seen_fp:
-                        seen_fp.add(key)
-                        desc, fix = _FP_MAT_REMEDIATION["FP_BITCAST_STORAGE_SMUGGLING"]
-                        out["fp_materialization_errors"].append({
-                            "error_code": "FP_BITCAST_STORAGE_SMUGGLING",
-                            "file": rel,
-                            "line": idx,
-                            "buffer": smg["buffer"],
-                            "dtype": smg["dtype"],
-                            "description": desc,
-                            "math_int_fix": fix,
-                            "snippet": stripped[:140],
-                        })
-                for m in fp_malloc_re.finditer(code_ln):
-                    bname, dtype = m.group(1), m.group(2)
-                    leaf_name = re.split(r"[.\->]+", bname)[-1]
-                    key = (rel, f"malloc:{bname}")
-                    if key not in seen_fp and not _READONLY_SCALE_NAME_RE.search(bname):
-                        seen_fp.add(key)
-                        has_f32_tag, parsed_f32, f32_err = _parse_fp32_boundary_annotation(ln, prev_ln)
-                        if dtype == "float" and (parsed_f32 is not None or (rel, leaf_name) in verified_fp32_names):
-                            if parsed_f32 is not None:
-                                verified_fp32_names.add((rel, leaf_name))
-                                out["verified_fp32_boundaries"].append({
-                                    "file": rel,
-                                    "line": idx,
-                                    "buffer": f"malloc:{bname}",
-                                    "dtype": dtype,
-                                    "reason": parsed_f32["reason"],
-                                    "proof": parsed_f32["proof"],
-                                    "snippet": stripped[:140],
-                                })
-                                # Clear matching pointer-decl error for the same verified float buffer in this file
-                                out["fp_materialization_errors"] = [
-                                    e for e in out["fp_materialization_errors"]
-                                    if not (
-                                        e.get("file") == rel
-                                        and e.get("buffer") == leaf_name
-                                        and e.get("dtype") == "float"
-                                        and e.get("storage") != "shared"
-                                    )
-                                ]
-                            continue
-                        code, desc, fix = _classify_fp_materialization(bname, stripped)
-                        if has_f32_tag:
-                            if dtype != "float":
-                                desc = f"{desc} (`FP32_BOUNDARY` is forbidden on half/bf16/double; use int8/int4 or honest float*)"
-                            elif f32_err:
-                                desc = f"{desc} ({f32_err})"
-                        out["fp_materialization_errors"].append({
-                            "error_code": code,
-                            "file": rel,
-                            "line": idx,
-                            "buffer": bname,
-                            "dtype": dtype,
-                            "description": f"{desc} (cudaMalloc sizeof({dtype}))",
-                            "math_int_fix": fix,
-                            "snippet": stripped[:140],
-                        })
-                for sm_hit in _scan_smem_fp_line(code_ln):
-                    key = (rel, f"smem:{sm_hit['buffer']}")
-                    if key in seen_fp:
-                        continue
-                    seen_fp.add(key)
-                    if sm_hit["kind"] == "error":
-                        code = str(sm_hit["error_code"])
-                        desc, fix = _FP_MAT_REMEDIATION[code]
-                        has_tag, parsed_oz, oz_err = _parse_ozaki_fp32_boundary_annotation(ln, prev_ln)
-                        if code == "FP_MAT_SMEM_FLOAT_TILE" and not sm_hit.get("is_extern") and parsed_oz is not None:
-                            out["verified_ozaki_fp32_boundaries"].append({
-                                "file": rel,
-                                "line": idx,
-                                "buffer": sm_hit["buffer"],
-                                "dtype": sm_hit["dtype"],
-                                "reason": parsed_oz["reason"],
-                                "proof": parsed_oz["proof"],
-                                "snippet": stripped[:140],
-                            })
-                            continue
-                        if has_tag:
-                            if code != "FP_MAT_SMEM_FLOAT_TILE" or sm_hit.get("is_extern"):
-                                desc = f"{desc} (`OZAKI_FP32_BOUNDARY` is forbidden on half/bf16/fp64 or unbounded extern __shared__ float)"
-                            elif oz_err:
-                                desc = f"{desc} ({oz_err})"
-                        out["fp_materialization_errors"].append({
-                            "error_code": code,
-                            "storage": "shared",
-                            "file": rel,
-                            "line": idx,
-                            "buffer": sm_hit["buffer"],
-                            "dtype": sm_hit["dtype"],
-                            "description": desc,
-                            "math_int_fix": fix,
-                            "snippet": stripped[:140],
-                        })
-                    else:
-                        out["source_smem_fp_scratch"].append({
-                            "file": rel,
-                            "line": idx,
-                            "buffer": sm_hit["buffer"],
-                            "dtype": sm_hit["dtype"],
-                            "snippet": stripped[:140],
-                        })
-                if ban_re and ban_re.search(code_ln):
-                    out["source_ban_hits"].append({"file": rel, "line": idx, "snippet": stripped[:140]})
-                if host_poll_re.search(code_ln):
-                    out["host_polling_loops"].append({"file": rel, "line": idx, "snippet": stripped[:140]})
-                prev_ln = ln
-            src_lines = txt.splitlines()
-            for m in global_def_re.finditer(txt):
-                kname = m.group(1)
-                line_no = txt.count("\n", 0, m.start()) + 1
+            scan_fp_ast(txt, raw_lines, rel, out, seen_fp, verified_fp32_names)
+            if ban_re is not None:
+                for idx, ln in enumerate(raw_lines, 1):
+                    code_ln = code_lines[idx - 1] if idx - 1 < len(code_lines) else ""
+                    if code_ln.strip() and ban_re.search(code_ln):
+                        out["source_ban_hits"].append({"file": rel, "line": idx, "snippet": ln.strip()[:140]})
+            src_lines = raw_lines
+            for g in parsed.globals:
+                kname = g["name"]
+                qname = str(g.get("qual_name") or kname)
+                line_no = int(g["line"])
+                global_base_counts[kname] = global_base_counts.get(kname, 0) + 1
                 if check_dead_globals:
                     defined_globals.append((kname, rel, line_no))
                 ctx_lo = max(0, line_no - 9)
+                for back_i in range(line_no - 2, ctx_lo - 1, -1):
+                    if "}" in src_lines[back_i]:
+                        ctx_lo = back_i + 1
+                        break
                 ctx_hi = min(len(src_lines), line_no + 2)
                 has_bw_tag, parsed_bw, bw_err = _parse_smem_byte_wide_annotation(src_lines[ctx_lo:ctx_hi])
                 if has_bw_tag:
                     if parsed_bw is not None:
-                        verified_smem_bw_map[kname] = {
+                        meta_bw = {
                             "file": rel,
                             "line": line_no,
-                            "kernel": kname,
+                            "kernel": qname,
                             "reason": parsed_bw["reason"],
                             "proof": parsed_bw["proof"],
                         }
+                        verified_smem_bw_map[qname] = meta_bw
+                        bare_verified_bw[kname] = meta_bw
                     elif bw_err:
-                        invalid_smem_bw_map[kname] = f"{rel}:{line_no}: {bw_err}"
+                        err_msg = f"{rel}:{line_no}: {bw_err}"
+                        invalid_smem_bw_map[qname] = err_msg
+                        bare_invalid_bw[kname] = err_msg
 
+        corpus_masked = "\n".join(parse_cuda_source(chunk).masked_no_str for chunk in corpus_chunks)
         for kname, rel, line_no in defined_globals:
-            # Count distinct word occurrences across entire src_dir; <= 1 means defined but never launched/referenced
-            hits = len(re.findall(rf"\b{re.escape(kname)}\b", corpus))
+            # Count distinct word occurrences across comment/string-masked corpus; <= 1 means defined but never launched/referenced
+            hits = len(re.findall(rf"\b{re.escape(kname)}\b", corpus_masked))
             if hits <= 1:
                 out["dead_global_kernels"].append({"kernel": kname, "file": rel, "line": line_no})
 
@@ -367,9 +217,13 @@ def audit_binary_and_sources(
             kept_bw: list[dict[str, Any]] = []
             for w in out["smem_byte_wide_warnings"]:
                 dn = str(w.get("display_name") or w.get("symbol") or "").strip()
-                base_k = dn.split("(", 1)[0].split("<", 1)[0].split("::")[-1].strip()
-                if base_k in verified_smem_bw_map:
-                    meta = verified_smem_bw_map[base_k]
+                qual_head = dn.split("(", 1)[0].split("<", 1)[0].strip()
+                qual_k = qual_head.split()[-1] if qual_head else ""
+                base_k = qual_k.split("::")[-1].strip()
+                meta = verified_smem_bw_map.get(qual_k)
+                if meta is None and "::" not in qual_k and global_base_counts.get(base_k, 0) <= 1:
+                    meta = bare_verified_bw.get(base_k)
+                if meta is not None:
                     out["verified_smem_byte_wide"].append({
                         **w,
                         "file": meta["file"],
@@ -378,9 +232,12 @@ def audit_binary_and_sources(
                         "proof": meta["proof"],
                     })
                 else:
-                    if base_k in invalid_smem_bw_map:
-                        w["annotation_error"] = invalid_smem_bw_map[base_k]
-                        w["advice"] = f"{w['advice']} [ANNOTATION REJECTED: {invalid_smem_bw_map[base_k]}]"
+                    inv_err = invalid_smem_bw_map.get(qual_k)
+                    if inv_err is None and "::" not in qual_k and global_base_counts.get(base_k, 0) <= 1:
+                        inv_err = bare_invalid_bw.get(base_k)
+                    if inv_err:
+                        w["annotation_error"] = inv_err
+                        w["advice"] = f"{w['advice']} [ANNOTATION REJECTED: {inv_err}]"
                     kept_bw.append(w)
             out["smem_byte_wide_warnings"] = kept_bw
 

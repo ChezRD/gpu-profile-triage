@@ -9,22 +9,25 @@ from .common import run_cmd
 from .docker_tool import run_cuobjdump
 
 
-_SASS_INST_RE = re.compile(r"/\*([0-9a-fA-F]+)\*/\s+(@!?U?P\d+\s+)?([A-Z][A-Z0-9_.]*)\s*(.*?);")
+_SASS_INST_RE = re.compile(r"/\*([0-9a-fA-F]+)\*/\s+(?:\{\s*)?(@!?U?P(?:T|\d+)\s+)?([A-Z][A-Z0-9_.]*)\s*(.*?);")
+_ARCH_HDR_RE = re.compile(r"code\s+for\s+(sm_\w+)", re.I)
 _SASS_REG_RE = re.compile(r"\b(U?R\d+)\b")
 _SASS_MEM_ADDR64_RE = re.compile(r"\[(U?R\d+)\.64\b")
 _SASS_HEX_TGT_RE = re.compile(r"\b0x([0-9a-fA-F]+)\b")
 _SASS_MEM64_OPS = frozenset({"LDG", "STG", "LDGSTS", "ATOMG", "ATOM", "RED", "PRFETCH", "CCTL", "LD", "ST"})
 _SASS_ADDR_PROP_OPS = frozenset({
-    "IMAD", "IADD3", "IADD", "LEA", "SHF", "MOV", "SEL",
-    "ULDC", "UIMAD", "UIADD3", "ULEA", "USHF", "UMOV",
+    "IMAD", "IADD3", "IADD", "LEA", "SHF", "SHL", "SHR", "LOP3", "MOV", "SEL", "R2UR",
+    "ULDC", "UIMAD", "UIADD3", "ULEA", "USHF", "USHL", "USHR", "ULOP3", "UMOV",
 })
 _SASS_NO_DST_MEM_OPS = frozenset({"STG", "ST", "RED", "PRFETCH", "CCTL", "LDGSTS", "STS", "STL"})
 _SASS_FFMA_BASES = {"FFMA", "FMUL", "FADD"}
 _SASS_FP_ALU_BASES = {"FMNMX", "FSETP", "FSEL"}
 _SASS_INT32_BASES = {"IADD3", "IMAD", "LOP3", "PRMT", "SHF", "SHL", "SHR", "BFE", "BFI", "ISETP", "ISEL", "POPC", "LEA", "FLO", "IMNMX"}
-_SASS_CONV_BASES = {"I2FP", "F2IP", "I2F", "F2I", "F2F"}
-_SASS_TC_INT_BASES = {"IMMA", "BMMA", "IDP", "IDP4A"}
-_SASS_FP16_64_BASES = {"HFMA2", "HMUL2", "HADD2", "HMMA", "DFMA", "DMUL", "DADD"}
+_SASS_CONV_BASES = {"I2FP", "F2IP", "F2FP", "I2F", "F2I", "F2F"}
+_SASS_TC_INT_BASES = {"IMMA", "BMMA", "IDP", "IDP4A", "IGMMA", "BGMMA"}
+_SASS_FP16_64_BASES = {"HFMA2", "HMUL2", "HADD2", "HMMA", "HGMMA", "DFMA", "DMUL", "DADD", "DMMA"}
+# Archs with 1:1 FP32:INT32 pipe throughput (64 FP32/SM -> 2.0 cyc/warp vs 1.0 cyc/warp on 128-FP32 sm_86/89/90/100/120)
+_TWO_CYC_FFMA_ARCHS = frozenset({"sm_70", "sm_75", "sm_80"})
 
 
 def _sass_reg_span(r0: str, count: int) -> set[str]:
@@ -59,6 +62,9 @@ def _sass_parse_def_uses(op_full: str, base: str, ops_str: str) -> tuple[set[str
         for p in parts:
             if "[" not in p:
                 src_regs.update(_SASS_REG_RE.findall(p))
+            else:
+                # Include index/offset regs inside `[UR4.64+R6]` as address-feeding uses
+                addr_regs.update(_SASS_REG_RE.findall(p))
     elif parts:
         d = _SASS_REG_RE.findall(parts[0])
         if d and "[" not in parts[0]:
@@ -69,6 +75,8 @@ def _sass_parse_def_uses(op_full: str, base: str, ops_str: str) -> tuple[set[str
         for p in parts[start_i:]:
             if "[" not in p:
                 src_regs.update(_SASS_REG_RE.findall(p))
+            else:
+                addr_regs.update(_SASS_REG_RE.findall(p))
     return dst_regs, addr_regs, src_regs
 
 
@@ -134,12 +142,24 @@ def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tupl
     else:
         res = run_cuobjdump(binary_path, ["-sass"])
     if res.returncode != 0:
-        return [], [], [], []
+        raise RuntimeError(f"cuobjdump -sass failed on `{binary_path}` (rc={res.returncode}): {(res.stderr or res.stdout or '').strip()[:240]}")
     rows: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     mufu_warnings: list[dict[str, Any]] = []
     smem_bw_warnings: list[dict[str, Any]] = []
-    for block in re.split(r"Function\s*:\s*", res.stdout)[1:]:
+    raw_sass = res.stdout or ""
+    arch_marks = [(m.start(), m.group(1).lower()) for m in _ARCH_HDR_RE.finditer(raw_sass)]
+    fn_matches = list(re.finditer(r"Function\s*:\s*", raw_sass))
+    for fn_i, fm in enumerate(fn_matches):
+        blk_start = fm.end()
+        blk_end = fn_matches[fn_i + 1].start() if fn_i + 1 < len(fn_matches) else len(raw_sass)
+        block = raw_sass[blk_start:blk_end]
+        block_arch = ""
+        for pos, a_name in arch_marks:
+            if pos < fm.start():
+                block_arch = a_name
+            else:
+                break
         lines = block.splitlines()
         if not lines:
             continue
@@ -198,7 +218,7 @@ def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tupl
             elif base in _SASS_INT32_BASES:
                 int32 += 1
             elif base in _SASS_CONV_BASES:
-                if base in ("F2I", "I2F"):
+                if base in ("F2I", "I2F", "F2F"):
                     scalar_f2i_i2f += 1
                 else:
                     conv_packed += 1
@@ -218,7 +238,8 @@ def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tupl
         if tot == 0:
             continue
         conv = conv_packed + scalar_f2i_i2f
-        ffma_cyc = 1.0 * ffma
+        ffma_w = 2.0 if block_arch in _TWO_CYC_FFMA_ARCHS else 1.0
+        ffma_cyc = ffma_w * ffma
         int32_cyc = 2.0 * (int32 + fp_alu)
         imad_wh_cyc = 4.0 * imad_arith_wh
         imad_ptr_cyc = 4.0 * imad_ptr
@@ -230,6 +251,7 @@ def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tupl
         mufu_share = round(100.0 * mufu_cyc / est_arith_cyc, 1) if est_arith_cyc > 0 else 0.0
         rec = {
             "symbol": sym,
+            **({"arch": block_arch} if block_arch else {}),
             "total_insts": tot,
             "ffma_ops": ffma,
             "fp_alu_ops": fp_alu,
@@ -272,7 +294,7 @@ def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tupl
                 "advice": (
                     "Arithmetic IMAD.WIDE/IMAD.HI costs 4.0 cyc/warp (half-rate INT pipe + reg-pair pressure) vs 1.0 cyc/warp for native FFMA on sm_86/sm_89/sm_120. "
                     "Keep global/SMEM buffers & IMMA/dp4a loops Pure-INT, replace constant `/3` with `(x*171)>>9` (32-bit IMAD+SHF), "
-                    "and keep 1D in-register scalar scaling in native FFMA unless Δcycles = 1.0*ΔFFMA + 2.0*ΔINT32 + 4.0*ΔIMAD.WIDE/HI + 2.0*ΔI2F/F2I < 0."
+                    "and keep 1D in-register scalar scaling in native FFMA unless Δcycles = 1.0*ΔFFMA + 2.0*ΔINT32 + 4.0*ΔIMAD.WIDE/HI + 8.0*ΔI2F/F2I < 0."
                 ),
             })
         is_ex2_rcp_pair = mufu_sub["EX2"] > 0 and mufu_sub["RCP"] > 0
