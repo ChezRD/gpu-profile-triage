@@ -456,6 +456,13 @@ def run_hygiene(
             })
         elif counts["duplicate_clones"] > max_dup_clones:
             for d in (jr.get("duplicates") or [])[:50]:
+                is_cuda_clone = str(d["first_file"]).endswith((".cu", ".cuh")) or str(d["second_file"]).endswith((".cu", ".cuh"))
+                fix_hint = (
+                    "extract shared CUDA helper/template into a header-only `__device__ __forceinline__` `.cuh` "
+                    "(NEVER out-of-line `.cu`, which creates `CALL.REL.NOINC` perf cliffs; for codegen kernels use `--shared-header <common.cuh>`)"
+                    if is_cuda_clone
+                    else "extract shared helper/template"
+                )
                 violations.append({
                     "rule": "CODE_DUPLICATION",
                     "severity": "HIGH",
@@ -463,7 +470,7 @@ def run_hygiene(
                     "line": d["first_start"],
                     "snippet": (
                         f"{d['kind']} clone ({d['lines']}L/{d['tokens']}tok) with "
-                        f"{d['second_file']}:{d['second_start']}-{d['second_end']} -> extract shared helper/template"
+                        f"{d['second_file']}:{d['second_start']}-{d['second_end']} -> {fix_hint}"
                     ),
                 })
 

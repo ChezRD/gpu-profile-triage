@@ -807,7 +807,7 @@ static inline void host_prof_wrap() {
         good_cu.write_text(
             "__global__ void k_good(int* flag, int* out) {\n"
             "    int v = __shfl_xor_sync(0xFFFFFFFFu, threadIdx.x, 1);\n"
-            "    asm volatile(\"bar.sync 1, 64;\" ::: \"memory\");\n"
+            "    asm volatile(\"barrier.sync 1, 64;\" ::: \"memory\");\n"
             "    asm volatile(\"bar.arrive 2, 64;\" ::: \"memory\");\n"
             "    asm volatile(\n"
             "        \"{\\n\"\n"
@@ -1887,6 +1887,74 @@ static inline void host_prof_wrap() {
             )
             r_bar = run_diag("faial", str(cu_bar), "--mode", "drf", "-b", "32", check=False)
             self.assertEqual(r_bar.returncode, 0, r_bar.stdout + r_bar.stderr)
+
+    def test_unnamed_parm_var_decl_naming_and_drf_qfbv_timeout_retry(self) -> None:
+        """Dogfooded Faial fixes: (1) synthesize names for unnamed C++ ParmVarDecl, (2) auto-retry DRF timeout with --logic=QF_BV, (3) map unresolved timeout to TIMEOUT != RACE."""
+        if str(DIAG.parent) not in sys.path:
+            sys.path.insert(0, str(DIAG.parent))
+        from gpu_diag_lib import faial_ast, faial_tool
+
+        # 1) AST pass synthesizes deterministic names for unnamed ParmVarDecl (e.g. `const uint32_t* /*unused*/`)
+        ast_unnamed = {
+            "kind": "TranslationUnitDecl",
+            "inner": [
+                {
+                    "kind": "CXXMethodDecl",
+                    "name": "helper",
+                    "inner": [
+                        {"kind": "ParmVarDecl", "id": "p0", "name": "x", "type": {"qualType": "int"}},
+                        {"kind": "ParmVarDecl", "id": "p1", "type": {"qualType": "const uint32_t *"}},
+                        {"kind": "ParmVarDecl", "id": "p2", "name": "", "type": {"qualType": "int"}},
+                        {"kind": "CompoundStmt", "inner": []},
+                    ],
+                },
+            ],
+        }
+        folded, meta = faial_ast.fold_cu_to_json_ast(ast_unnamed, fold_constexpr=False)
+        parms = [n for n in folded["inner"][0]["inner"] if n.get("kind") == "ParmVarDecl"]
+        self.assertEqual([p.get("name") for p in parms], ["x", "__gd_unnamed_p1", "__gd_unnamed_p2"])
+        self.assertEqual(meta.get("named_unnamed_params"), 2)
+
+        # 2) DRF Z3 timeout -> automatic single retry with --logic=QF_BV -> PASS when retry succeeds
+        cu_dummy = self.td / "qfbv_retry_dummy.cu"
+        cu_dummy.write_text("__global__ void k_t(int* a) { a[threadIdx.x] = threadIdx.x; }\n", encoding="utf-8")
+        json_timeout = json.dumps({"kernels": [{"kernel_name": "k_t", "status": "timeout", "errors": []}]})
+        json_drf = json.dumps({"kernels": [{"kernel_name": "k_t", "status": "drf", "errors": []}]})
+        fake_bins = {"cu-to-json": "cu-to-json", "faial-drf": "faial-drf", "faial-cost": "faial-cost"}
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run_cmd(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(cmd))
+            if cmd[0] == "cu-to-json":
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=json.dumps({"kind": "TranslationUnitDecl", "inner": []}), stderr="")
+            if "--logic=QF_BV" in cmd:
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=json_drf, stderr="")
+            return subprocess.CompletedProcess(args=cmd, returncode=1, stdout=json_timeout, stderr="")
+
+        with (
+            mock.patch.object(faial_tool, "resolve_faial_backend", return_value=("host", fake_bins)),
+            mock.patch.object(faial_tool, "run_cmd", side_effect=_fake_run_cmd),
+        ):
+            rep_ok = faial_tool.run_faial(cu_dummy, mode="drf", block_dim="128", fold_constexpr=False)
+        self.assertTrue(rep_ok["passed"], rep_ok)
+        self.assertEqual(rep_ok["drf"]["verdict"], "PASS", rep_ok["drf"])
+        self.assertTrue(any("--logic=QF_BV" in c for c in seen_cmds), seen_cmds)
+
+        # 3) If QF_BV retry STILL times out, verdict MUST be TIMEOUT (`FAIAL_DRF_TIMEOUT`), NEVER mislabeled RACE
+        def _fake_run_cmd_timeout(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            if cmd[0] == "cu-to-json":
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=json.dumps({"kind": "TranslationUnitDecl", "inner": []}), stderr="")
+            return subprocess.CompletedProcess(args=cmd, returncode=1, stdout=json_timeout, stderr="")
+
+        with (
+            mock.patch.object(faial_tool, "resolve_faial_backend", return_value=("host", fake_bins)),
+            mock.patch.object(faial_tool, "run_cmd", side_effect=_fake_run_cmd_timeout),
+        ):
+            rep_to = faial_tool.run_faial(cu_dummy, mode="drf", block_dim="128", fold_constexpr=False)
+        self.assertFalse(rep_to["passed"])
+        self.assertEqual(rep_to["drf"]["verdict"], "TIMEOUT", rep_to["drf"])
+        self.assertTrue(any("FAIAL_DRF_TIMEOUT" in f for f in rep_to["failures"]), rep_to["failures"])
+        self.assertFalse(any("FAIAL_DRF_RACE" in f for f in rep_to["failures"]), rep_to["failures"])
 
 
 

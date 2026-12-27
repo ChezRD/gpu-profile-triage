@@ -471,6 +471,64 @@ def run_faial(
                         parsed_rejected.extend(r for r in obj["rejected"] if isinstance(r, dict))
 
                 if is_drf:
+                    # Automatic `--logic=QF_BV` retry when Z3 default solver times out on bitwise/modular indexing
+                    # (exact bitvector solver is often 5-10x faster on `&`/`^`/`<<`/`>>` SMEM/trellis kernels).
+                    def _has_z3_timeout(ks: list[dict[str, Any]], os_to: bool) -> list[str]:
+                        out_to = [
+                            str(k.get("kernel_name") or k.get("name") or "?")
+                            for k in ks
+                            if str(k.get("status") or "").lower() == "timeout"
+                        ]
+                        if os_to and not out_to:
+                            out_to.append("<process>")
+                        return out_to
+
+                    to_kernels = _has_z3_timeout(parsed_kernels, timed_out)
+                    if to_kernels and not logic:
+                        retry_args = list(tool_args)
+                        retry_args.insert(len(retry_args) - 1, "--logic=QF_BV")
+                        t_r0 = time.monotonic()
+                        try:
+                            r_proc = _exec_faial_bin(bin_name, retry_args, env=exec_env, timeout=timeout_secs)
+                            r_timed_out = False
+                            r_stdout = r_proc.stdout or ""
+                            r_stderr = r_proc.stderr or ""
+                            r_combined = r_stdout + "\n" + r_stderr
+                            r_rc = r_proc.returncode
+                        except Exception as r_exc:
+                            r_timed_out = "Timeout" in type(r_exc).__name__ or "timed out" in str(r_exc).lower()
+                            r_stdout = ""
+                            r_stderr = str(r_exc)
+                            r_combined = r_stderr
+                            r_rc = 124
+                        r_ms = int((time.monotonic() - t_r0) * 1000)
+                        r_objs = parse_mixed_json_objects(r_combined)
+                        r_kernels = [
+                            k for obj in r_objs if isinstance(obj.get("kernels"), list)
+                            for k in obj["kernels"] if isinstance(k, dict)
+                        ]
+                        r_rejected = [
+                            r for obj in r_objs if isinstance(obj.get("rejected"), list)
+                            for r in obj["rejected"] if isinstance(r, dict)
+                        ]
+                        if not _has_z3_timeout(r_kernels, r_timed_out) and (r_kernels or r_rejected):
+                            timed_out = r_timed_out
+                            stdout_s, stderr_s, combined, rc = r_stdout, r_stderr, r_combined, r_rc
+                            objs = r_objs
+                            diag_text = stderr_s if objs else combined
+                            qfbv_notes = list(dict.fromkeys(nm.group(0).strip() for nm in _FAIAL_QF_BV_NOTE_RE.finditer(diag_text)))
+                            raw_warns = list(dict.fromkeys(wm.group(0).strip() for wm in _FAIAL_WARN_RE.finditer(diag_text)))
+                            fatals = list(dict.fromkeys(re.sub(r"\s+", " ", fm.group(0)).strip() for fm in _FAIAL_FATAL_RE.finditer(diag_text)))
+                            parsed_kernels = r_kernels
+                            parsed_rejected = r_rejected
+                            elapsed_ms += r_ms
+                            note_qfbv = (
+                                f"Z3 default solver timed out on {', '.join(to_kernels[:3])}; "
+                                f"auto-retried with `--logic=QF_BV` ({r_ms}ms)."
+                            )
+                            if note_qfbv not in all_notes:
+                                all_notes.append(note_qfbv)
+
                     # Mixed-launch-bounds DRF re-verification: if a multi-kernel file was run at `-b 128`
                     # and a kernel declaring `__launch_bounds__(32)` reported a race/error (e.g. impossible
                     # thread t1=(32,0,0)), re-verify that kernel at its real `-b 32` before reporting races.
@@ -542,6 +600,7 @@ def run_faial(
                                         rc = 0
 
                     races: list[str] = []
+                    z3_timeouts: list[str] = []
                     race_witnesses: list[dict[str, Any]] = []
                     unknowns_found: list[str] = []
                     k_names: list[str] = []
@@ -615,6 +674,8 @@ def run_faial(
                             races.extend(w_sums)
                         elif raw_errs:
                             races.append(f"{kn}: {raw_errs}")
+                        elif st == "timeout":
+                            z3_timeouts.append(f"{kn}: z3 timeout ({z3_timeout_ms}ms)")
                         elif st and st not in ("drf", "ok", "pass"):
                             races.append(f"{kn}: {st}")
                         if k.get("unknowns"):
@@ -676,9 +737,12 @@ def run_faial(
                             all_warnings.append(w)
 
                     verdict = "PASS"
-                    if timed_out:
+                    if timed_out or (z3_timeouts and not races):
                         verdict = "TIMEOUT"
-                        failures.append(f"FAIAL_DRF_TIMEOUT({timeout_secs}s)")
+                        if timed_out:
+                            failures.append(f"FAIAL_DRF_TIMEOUT({timeout_secs}s)")
+                        for zt in z3_timeouts[:4]:
+                            failures.append(f"FAIAL_DRF_TIMEOUT: {zt}")
                     elif rejected_summaries and not races and not unknowns_found and not fatals:
                         verdict = "REJECTED"
                         failures.extend(f"FAIAL_DRF_REJECTED: {rs}" for rs in rejected_summaries[:5])

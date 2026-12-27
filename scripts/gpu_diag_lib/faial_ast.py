@@ -465,6 +465,32 @@ def fold_cu_to_json_ast(
 
         ast = _fold(ast)
 
+    # Synthesize deterministic names for unnamed C++ `ParmVarDecl` parameters (e.g. `uint32_t* /*unused*/`)
+    # so `faial-drf` / `faial-cost` do not drop the callee and fail with `undefined-kernel`.
+    named_unnamed_params = 0
+
+    def _name_unnamed_params(nd: Any) -> None:
+        nonlocal named_unnamed_params
+        if isinstance(nd, dict):
+            k_nd = nd.get("kind")
+            if k_nd in ("FunctionDecl", "CXXMethodDecl", "CXXConstructorDecl", "CXXDestructorDecl"):
+                p_idx = 0
+                for ch in (nd.get("inner") or []):
+                    if isinstance(ch, dict) and ch.get("kind") == "ParmVarDecl":
+                        if not str(ch.get("name") or "").strip():
+                            ch["name"] = f"__gd_unnamed_p{p_idx}"
+                            named_unnamed_params += 1
+                        p_idx += 1
+            for v in nd.values():
+                if isinstance(v, (dict, list)):
+                    _name_unnamed_params(v)
+        elif isinstance(nd, list):
+            for x in nd:
+                if isinstance(x, (dict, list)):
+                    _name_unnamed_params(x)
+
+    _name_unnamed_params(ast)
+
     # Soundly lower pure scalar math calls (fmaxf/fminf/fabsf/fmaf/exp2f/...) and
     # thread-local scalar `__builtin_memcpy(&local_a, &local_b, n)` bit-casts so
     # `faial-drf` never aborts with `undefined-kernel` when a shared-memory scalar
@@ -860,6 +886,7 @@ def fold_cu_to_json_ast(
 
     meta = {
         "folded_constants": folded_count,
+        "named_unnamed_params": named_unnamed_params,
         "resolved_total": len(id_vals),
         "pruned_globals": pruned_globals,
         "pruned_dependent_templates": pruned_dependent_templates,
