@@ -24,14 +24,22 @@ from tests.helpers import (
 class KbRoutingTests(GpuDiagTestCase):
     # 2. recipes index integrity, filtering, --read, fail-closed missing ID
     def test_02_recipes_index_integrity_and_cli(self) -> None:
-        files = sorted(p.stem for p in RECIPES_DIR.glob("*.md"))
-        self.assertTrue(files)
+        cuda_files = sorted(p.stem for p in RECIPES_DIR.glob("*.md"))
+        metal_dir = RECIPES_DIR.parent / "recipes-metal"
+        metal_files = sorted(p.stem for p in metal_dir.glob("*.md")) if metal_dir.is_dir() else []
+        files = sorted(cuda_files + metal_files)
+        self.assertTrue(cuda_files)
+        self.assertTrue(metal_files, "Metal-only recipes should be separated in references/recipes-metal/")
 
         # Query all recipes as JSON
         res_all = run_diag("recipes", "--backend", "all", "--top", "500", "--json")
         payload = json.loads(res_all.stdout)
         self.assertEqual(payload["total_corpus"], len(files))
         self.assertEqual(payload["matched"], len(files))
+        # Default --backend cuda excludes Metal-only pack
+        res_cuda = run_diag("recipes", "--backend", "cuda", "--top", "500", "--json")
+        cuda_ids = sorted(r["id"] for r in json.loads(res_cuda.stdout)["recipes"])
+        self.assertEqual(cuda_ids, cuda_files)
         for new_spec_id in (
             "dmtp-cooperative-mtp-anchor-feeding-and-stream-overlap",
             "dspine-adjacent-causal-injection-block-drafting",
@@ -716,21 +724,24 @@ class KbRoutingTests(GpuDiagTestCase):
 
     def test_89_kb_references_and_warning_routing_integrity(self) -> None:
         """Every KB recipe ID cited in code/rules must exist, and every HIGH/MEDIUM warning/pattern must route accurately."""
-        from gpu_diag_lib.kb_affinity_rules import OP_ARCHITECTURAL_RECIPES, _AFFINITY_RULES
         from gpu_diag_lib.kb_routing import recommend_for_finding
         from gpu_diag_lib.recipes_io import load_recipe_index
 
         recipes = load_recipe_index()
         valid_ids = {r["id"] for r in recipes}
 
-        # 1) 0 broken recipe IDs in _AFFINITY_RULES, OP_ARCHITECTURAL_RECIPES, and inline `See KB recipe` strings
-        for _rx, _cats, mapping in _AFFINITY_RULES:
-            for rid in mapping:
-                self.assertIn(rid, valid_ids, f"Broken recipe ID in _AFFINITY_RULES: {rid}")
-        for op, spec in OP_ARCHITECTURAL_RECIPES.items():
-            for kind in ("win", "anti"):
-                for rid in spec[kind]:
-                    self.assertIn(rid, valid_ids, f"Broken recipe ID in OP_ARCHITECTURAL_RECIPES[{op}][{kind}]: {rid}")
+        # 1) Declarative triggers & checklists compile cleanly with 0 broken regexes, plus 0 broken inline `See KB recipe` strings
+        trig_count = 0
+        chk_count = 0
+        for r in recipes:
+            for trig in (r.get("triggers") or ()):
+                re.compile(trig["pattern"])
+                trig_count += 1
+            for chk in (r.get("checklists") or ()):
+                self.assertIn(chk["role"], ("win", "anti"))
+                chk_count += 1
+        self.assertGreaterEqual(trig_count, 100)
+        self.assertGreaterEqual(chk_count, 10)
 
         scripts_dir = DIAG.parent
         ref_re = re.compile(r"See KB recipe [`'\"]?([a-z0-9][a-z0-9-]{4,})[`'\"]?", re.I)
@@ -808,5 +819,106 @@ class KbRoutingTests(GpuDiagTestCase):
         )
         spec_ops = {r["op"] for r in res_spec["try_recipes"] + res_spec["anti_warnings"]}
         self.assertTrue(any("speculative" in op for op in spec_ops), res_spec)
+
+        # 5) Negative zero-bleed contracts (Shard 6):
+        #    - `trampoline_spill` must NOT match `ram.*spill` -> no `pci-topology-device-index-skew-and-silent-ram-spill`
+        res_tramp = recommend_for_finding(
+            {"id": "F012", "category": "AUDIT_SPILL", "severity": "HIGH", "impact_ms": 1.0,
+             "title": "k_warp: shfl_trampoline_spill STL=2", "evidence": {}},
+            recipes, backend="cuda", framework="native", max_try=2, max_anti=1,
+        )
+        self.assertLessEqual(len(res_tramp["try_recipes"]), 2, "max_try=2 must not be silently clamped up to 3")
+        self.assertLessEqual(len(res_tramp["anti_warnings"]), 1, "max_anti=1 must not be silently clamped up to 2")
+        self.assertNotIn("memory-capacity", res_tramp["inferred_bottlenecks"], res_tramp["inferred_bottlenecks"])
+        self.assertNotIn(
+            "pci-topology-device-index-skew-and-silent-ram-spill",
+            [r["id"] for r in res_tramp["try_recipes"] + res_tramp["anti_warnings"]],
+        )
+        #    - `lm_head` checklist must NOT inject speculative decoding anti-recipe
+        res_lmh = recommend_for_finding(
+            {"id": "F013", "category": "NCU_KERNEL_TRIAGE", "severity": "HIGH", "impact_ms": 3.0,
+             "title": "[NCU] k_lm_head_argmax: MEMORY_BW_BOUND", "evidence": {"kernel": "k_lm_head_argmax"}},
+            recipes, backend="cuda", framework="native", max_try=3, max_anti=2,
+        )
+        self.assertNotIn(
+            "speculative-small-model-tau-ceiling-and-sampling-bias",
+            [r["id"] for r in res_lmh["try_recipes"] + res_lmh["anti_warnings"]],
+        )
+
+    def test_wave3_kb_lint_bm25f_and_routing_contracts(self) -> None:
+        from gpu_diag_lib import kb_routing, kb_search, recipes_io  # noqa: PLC0415
+
+        # 1) Tightened word boundaries: `k_countdown_timer` != gemm, `k_verify_checksum` != speculative
+        ops_cd, _, _ = kb_routing.infer_finding_targets({"category": "NSYS_KERNEL", "title": "k_countdown_timer", "evidence": {}})
+        self.assertNotIn("gemm.projection", ops_cd)
+        ops_vf, _, _ = kb_routing.infer_finding_targets({"category": "NSYS_KERNEL", "title": "k_verify_checksum", "evidence": {}})
+        self.assertFalse(any("speculative" in o for o in ops_vf), ops_vf)
+
+        # 2) build_hot_op_checklists deduplicates same kernel across NSYS_KERNEL + NCU_KERNEL_TRIAGE
+        recipes = recipes_io.load_recipe_index()
+        chks = kb_routing.build_hot_op_checklists(
+            [
+                {"id": "F001", "category": "NSYS_KERNEL", "impact_ms": 10.0, "evidence": {"short_name": "k_attn_split_kv"}},
+                {"id": "F002", "category": "NCU_KERNEL_TRIAGE", "impact_ms": 10.0, "evidence": {"kernel": "k_attn_split_kv"}},
+            ],
+            recipes,
+        )
+        self.assertTrue(chks)
+        self.assertAlmostEqual(chks[0]["total_impact_ms"], 10.0, places=3)
+
+        # 3) recipes_io: BOTTLENECK_ALIASES in query_recipes & trailing-.md strip
+        q_alias = recipes_io.query_recipes(recipes, bottleneck="launch-bound", backend="cuda")
+        self.assertTrue(any(r["bottleneck"] == "launch-overhead" for r in q_alias), "BOTTLENECK_ALIASES not applied in query_recipes")
+
+        # 4) kb_search.lint_kb catches broken relative link, invalid bottleneck, metal dir mismatch, invalid trigger regex
+        sk = self.td / "mini_kb"
+        (sk / "references" / "recipes").mkdir(parents=True)
+        (sk / "references" / "recipes-metal").mkdir(parents=True)
+        (sk / "references" / "recipes" / "r_bad.md").write_text(
+            "# `r_bad`\n## Mechanism\nSee [x](missing_rel.md)\n", encoding="utf-8",
+        )
+        (sk / "references" / "recipes-index.json").write_text(json.dumps({
+            "recipes": [{
+                "id": "r_bad", "op": "cuda.kernel", "bottleneck": "dram-bw",
+                "backend": "metal", "verdict": "WIN", "source": "kb",
+                "rel_path": "recipes/r_bad.md", "hook": "test hook",
+                "triggers": [{"pattern": "[unclosed_regex", "weight": 5}],
+            }],
+        }), encoding="utf-8")
+        lint_r = kb_search.lint_kb(sk, load_recipe_index_fn=recipes_io.load_recipe_index, check_doc_counts=False, check_portability=False)
+        self.assertFalse(lint_r["passed"])
+        joined = "\n".join(lint_r["errors"])
+        for code in ("INVALID_BOTTLENECK", "METAL_DIR_MISMATCH", "INVALID_TRIGGER_REGEX", "BROKEN_CROSS_LINK"):
+            self.assertIn(code, joined, joined)
+
+    def test_cycle2_kb_overhead_anchor_and_duplicate_stem_contracts(self) -> None:
+        from gpu_diag_lib import kb_routing, kb_search, recipes_io  # noqa: PLC0415
+
+        # 1) C2-R2-18: `overhead_*` must NOT match `head_` -> no gemm.projection leak
+        ops_oh, _, _ = kb_routing.infer_finding_targets({
+            "category": "NSYS_GPU_IDLE",
+            "title": "cupti_while_overhead_ms idle_overhead_ms",
+            "evidence": {},
+        })
+        self.assertNotIn("gemm.projection", ops_oh, ops_oh)
+
+        # 2) C2-R2-23: duplicate recipe stem across recipes/ and recipes-metal/ MUST fail lint_kb
+        sk2 = self.td / "dup_stem_kb"
+        (sk2 / "references" / "recipes").mkdir(parents=True)
+        (sk2 / "references" / "recipes-metal").mkdir(parents=True)
+        (sk2 / "references" / "recipes" / "dup-card.md").write_text("# dup-card\n## Mechanism\nA\n", encoding="utf-8")
+        (sk2 / "references" / "recipes-metal" / "dup-card.md").write_text("# dup-card\n## Mechanism\nB\n", encoding="utf-8")
+        (sk2 / "references" / "recipes-index.json").write_text(json.dumps({
+            "recipes": [{
+                "id": "dup-card", "op": "cuda.kernel", "bottleneck": "memory-bandwidth",
+                "backend": "cuda", "verdict": "WIN", "source": "core",
+                "rel_path": "recipes/dup-card.md", "hook": "h",
+            }],
+        }), encoding="utf-8")
+        lr = kb_search.lint_kb(sk2, load_recipe_index_fn=recipes_io.load_recipe_index, check_doc_counts=False, check_portability=False)
+        self.assertFalse(lr["passed"])
+        self.assertTrue(any("DUPLICATE_RECIPE_FILE" in e for e in lr["errors"]), lr["errors"])
+
+
 
 

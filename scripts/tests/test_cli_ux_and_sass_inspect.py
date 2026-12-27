@@ -1105,6 +1105,41 @@ class TestAgyTriageGuardPublicContract(GpuDiagTestCase):
         self.assertEqual(st2.get("decision"), "continue", msg=f"Deleting d_del.cu wrongly cleared dirty_after_edit for c_keep.cu: {st2}")
         self.assertIn("c_keep.cu", st2.get("reason", ""))
 
+    def test_guard_verify_python_m_unittest_and_check_coverage_manifest_match(self) -> None:
+        art = self.td / "art_cov_match"
+        art.mkdir()
+        tr = self.td / "tr_cov_match.jsonl"
+        cu = self.td / "k_mod.cu"
+        cu.write_text("__global__ void km() {}\n", encoding="utf-8")
+
+        # 1) `echo "nvcc"` MUST NOT clear dirty_after_edit; `python3 -m unittest` MUST clear it
+        _invoke_guard({"hookEventName": "PostToolUse", "artifactDirectoryPath": str(art), "stepIdx": 1, "toolCall": {"name": "edit_file", "args": {"Path": str(cu)}}, "error": ""})
+        _invoke_guard({"hookEventName": "PostToolUse", "artifactDirectoryPath": str(art), "transcriptPath": str(tr), "stepIdx": 2, "toolCall": {"name": "run_command", "args": {"CommandLine": 'echo "nvcc ok"'}}, "error": ""})
+        st_echo = _invoke_guard({"hookEventName": "Stop", "artifactDirectoryPath": str(art), "terminationReason": "NO_TOOL_CALL", "fullyIdle": True})
+        self.assertEqual(st_echo.get("decision"), "continue")
+
+        _invoke_guard({"hookEventName": "PostToolUse", "artifactDirectoryPath": str(art), "transcriptPath": str(tr), "stepIdx": 3, "toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -m unittest discover -s tests"}}, "error": ""})
+        st_ut = _invoke_guard({"hookEventName": "Stop", "artifactDirectoryPath": str(art), "terminationReason": "NO_TOOL_CALL", "fullyIdle": True})
+        self.assertEqual(st_ut, {})
+
+        # 2) `check-coverage` on a DIFFERENT manifest file MUST NOT clear pending_manifest
+        mf_a = self.td / "mf_a.json"
+        mf_b = self.td / "mf_b.json"
+        mf_a.write_text(json.dumps({"kind": "manifest", "manifest_sha256": "aaa", "findings": [{"id": "F001"}]}), encoding="utf-8")
+        mf_b.write_text(json.dumps({"kind": "manifest", "manifest_sha256": "bbb", "findings": [{"id": "F001"}]}), encoding="utf-8")
+        _invoke_guard({"hookEventName": "PostToolUse", "artifactDirectoryPath": str(art), "transcriptPath": str(tr), "stepIdx": 4, "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} manifest --out {mf_a}"}}, "error": ""})
+        _write_transcript_cmd_output(tr, 5, '{"kind": "coverage", "passed": true}\n')
+        _invoke_guard({"hookEventName": "PostToolUse", "artifactDirectoryPath": str(art), "transcriptPath": str(tr), "stepIdx": 5, "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} check-coverage {mf_b} {self.td}/resp_b.json"}}, "error": ""})
+        pre_denied = _invoke_guard({"hookEventName": "PreToolUse", "artifactDirectoryPath": str(art), "toolCall": {"name": "edit_file", "args": {"Path": str(cu), "Replacement": "__global__ void km() {}"}}})
+        self.assertEqual(pre_denied.get("decision"), "deny", msg=f"Mismatched check-coverage wrongly cleared pending_manifest: {pre_denied}")
+
+        # Passing check-coverage on the ACTUAL pending manifest mf_a MUST clear it
+        _write_transcript_cmd_output(tr, 6, '{"kind": "coverage", "passed": true}\n')
+        _invoke_guard({"hookEventName": "PostToolUse", "artifactDirectoryPath": str(art), "transcriptPath": str(tr), "stepIdx": 6, "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} check-coverage {mf_a} {self.td}/resp_a.json"}}, "error": ""})
+        pre_ok = _invoke_guard({"hookEventName": "PreToolUse", "artifactDirectoryPath": str(art), "toolCall": {"name": "edit_file", "args": {"Path": str(cu), "Replacement": "__global__ void km() {}"}}})
+        self.assertEqual(pre_ok.get("decision"), "allow")
+
+
 
 if __name__ == "__main__":
     unittest.main()

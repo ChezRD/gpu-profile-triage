@@ -90,11 +90,23 @@ class HygienePtxasGuardTests(GpuDiagTestCase):
         self.assertEqual(ents[0]["cmem"]["cmem[0]"], 384)
         self.assertEqual(len(warns), 1)
 
-        # 2. _estimate_occupancy contract: sm_120a has 128 KiB (131072 B) SMEM, so 110 KiB fits 1 CTA/SM
-        ctas_120, _, _ = ptxas_tool._estimate_occupancy("sm_120a", 64, 110 * 1024, 128)
-        self.assertEqual(ctas_120, 1, "sm_120a has 128 KiB SMEM; 110 KiB must fit 1 CTA/SM")
+        # 2. _estimate_occupancy contract (verified against cuda_occupancy.h:1032-1056 & live sm_89 silicon):
+        #    sm_120a has 100 KiB (102400 B) max configurable SMEM (same as sm_86/sm_89); sm_90a/sm_100a have 228 KiB.
+        ctas_120_110, _, _ = ptxas_tool._estimate_occupancy("sm_120a", 64, 110 * 1024, 128)
+        self.assertEqual(ctas_120_110, 0, "sm_120a has 100 KiB SMEM; 110 KiB must not fit")
+        ctas_120_96, _, _ = ptxas_tool._estimate_occupancy("sm_120a", 64, 96 * 1024, 128)
+        self.assertEqual(ctas_120_96, 1, "sm_120a has 100 KiB SMEM; 96 KiB must fit 1 CTA/SM")
+        ctas_90_110, _, _ = ptxas_tool._estimate_occupancy("sm_90a", 64, 110 * 1024, 128)
+        self.assertEqual(ctas_90_110, 2, "sm_90a has 228 KiB SMEM; 110 KiB must fit 2 CTAs/SM")
         ctas_89, _, _ = ptxas_tool._estimate_occupancy("sm_89", 64, 110 * 1024, 128)
         self.assertEqual(ctas_89, 0, "sm_89 has 100 KiB SMEM; 110 KiB must not fit")
+        #    4-subpartition register allocation + 128B SMEM alignment verified on live RTX 4060 Ti (sm_89)
+        self.assertEqual(ptxas_tool._estimate_occupancy("sm_89", 48, 0, 64)[:2], (20, 40))
+        self.assertEqual(ptxas_tool._estimate_occupancy("sm_89", 48, 0, 96)[:2], (13, 39))
+        self.assertEqual(ptxas_tool._estimate_occupancy("sm_89", 72, 0, 160)[:2], (5, 25))
+        self.assertEqual(ptxas_tool._estimate_occupancy("sm_89", 32, 33108, 128)[0], 2)
+        self.assertEqual(ptxas_tool._estimate_occupancy("sm_89", 32, 0, 0)[0], 0)
+        self.assertEqual(ptxas_tool._estimate_occupancy("sm_89", 32, 0, 2048)[0], 0)
 
         # 3. inspect_cubin_sass_metrics: ptxas 13.4 WARPSYNC+{SHFL,VOTE} micro-thunks vs real calls/spills
         sass_cases = (
@@ -1131,63 +1143,43 @@ template __global__ void k_tmpl_demo<32, true>(int*);
         from gpu_diag_lib import ptxas_tool  # noqa: PLC0415
         import gpu_diag as gd  # noqa: PLC0415
 
-        # 1) Hygiene UNROLL-01 (`unroll 1` + partial `unroll 4 < 8`) & UNROLL-02 (unrolled divergent shfl) via CLI,
-        #    plus exact boundaries: `unroll 8 == acc[8]` (0 hits), bare full `#pragma unroll` (0 hits), uniform shfl (0 hits).
-        cu = self.td / "k_unroll_hazards.cu"
-        cu.write_text(
-            "#include <cuda_runtime.h>\n"
-            "__global__ void k_bad_unroll(const float* in, float* out) {\n"
-            "    float acc[8];\n"
-            "    int lane = threadIdx.x & 31;\n"
-            "    #pragma unroll 1\n"
-            "    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;\n"
-            "    #pragma unroll 4\n"
-            "    for (int i = 0; i < 8; ++i) acc[i] += in[i];\n"
-            "    float v = acc[0];\n"
-            "    #pragma unroll\n"
-            "    for (int k = 0; k < 16; ++k) {\n"
-            "        if (lane < 16) { v += __shfl_xor_sync(0xFFFFFFFFu, v, 1); }\n"
-            "    }\n"
-            "    out[threadIdx.x] = v;\n"
-            "}\n"
-            "__global__ void k_clean_unroll(const float* in, float* out) {\n"
-            "    float acc[8];\n"
-            "    #pragma unroll 8\n"
-            "    for (int i = 0; i < 8; ++i) acc[i] = in[i];\n"
-            "    #pragma unroll\n"
-            "    for (int i = 0; i < 8; ++i) acc[i] += 1.0f;\n"
-            "    float v = acc[0];\n"
-            "    #pragma unroll\n"
-            "    for (int k = 0; k < 8; ++k) {\n"
-            "        float s = __shfl_xor_sync(0xFFFFFFFFu, v, 1);\n"
-            "        v = (threadIdx.x < 16) ? (v + s) : v;\n"
-            "    }\n"
-            "    out[threadIdx.x] = v;\n"
-            "}\n",
-            encoding="utf-8",
-        )
-        hy_out = self.td / "hy_unroll.json"
-        r_hy = run_diag("hygiene", str(cu), "--no-dup-check", "--out", str(hy_out))
-        self.assertEqual(r_hy.returncode, 0, r_hy.stdout + r_hy.stderr)
-        hy = json.loads(hy_out.read_text(encoding="utf-8"))
-        self.assertEqual(hy["summary"]["unroll_hazards"], 3, hy["violations"])
-        u_rules = [v["rule"] for v in hy["violations"] if v["rule"].startswith("UNROLL-")]
-        self.assertEqual(u_rules.count("UNROLL-01_LOCAL_ARRAY_NO_FULL_UNROLL"), 2, u_rules)
-        self.assertEqual(u_rules.count("UNROLL-02_UNROLLED_DIVERGENT_SHFL"), 1, u_rules)
-        # Boundary: exact `unroll 8` on `acc[8]` + full `#pragma unroll` alone -> 0 unroll_hazards
-        cu_ok = self.td / "k_unroll_clean.cu"
-        cu_ok.write_text(
-            "#include <cuda_runtime.h>\n"
-            "__global__ void k_clean(const float* in, float* out) {\n"
-            "    float acc[8];\n"
-            "    #pragma unroll 8\n"
-            "    for (int i = 0; i < 8; ++i) acc[i] = in[i];\n"
-            "    out[threadIdx.x] = acc[0];\n"
-            "}\n",
-            encoding="utf-8",
-        )
+        # 1) Unroll SRA spill check is enforced by real `ptxas-matrix` (exact STACK/STL/LDL — retired brittle regex UNROLL-01/02)
+        if _has_ptxas_backend("sm_89"):
+            cu_spill = self.td / "k_unroll_spill.cu"
+            cu_spill.write_text(
+                "#include <cuda_runtime.h>\n"
+                "__global__ void k_bad_unroll(const float* in, float* out, int k) {\n"
+                "    float acc[8];\n"
+                "    #pragma unroll 1\n"
+                "    for (int i = 0; i < 8; ++i) acc[i] = in[threadIdx.x + i];\n"
+                "    out[threadIdx.x] = acc[k & 7];\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            r_sp = run_diag("ptxas-matrix", str(cu_spill), "--archs", "sm_89", check=False)
+            self.assertEqual(r_sp.returncode, 1, r_sp.stdout + r_sp.stderr)
+            self.assertTrue("STACK(" in r_sp.stdout or "SASS_SPILL(" in r_sp.stdout, r_sp.stdout)
+
+            cu_ok = self.td / "k_unroll_clean.cu"
+            cu_ok.write_text(
+                "#include <cuda_runtime.h>\n"
+                "__global__ void k_clean(const float* in, float* out) {\n"
+                "    float acc[8];\n"
+                "    #pragma unroll 8\n"
+                "    for (int i = 0; i < 8; ++i) acc[i] = in[threadIdx.x + i];\n"
+                "    float s = 0.0f;\n"
+                "    #pragma unroll 8\n"
+                "    for (int i = 0; i < 8; ++i) s += acc[i];\n"
+                "    out[threadIdx.x] = s;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            r_ok = run_diag("ptxas-matrix", str(cu_ok), "--archs", "sm_89", check=False)
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
         hy_ok_p = self.td / "hy_ok.json"
-        run_diag("hygiene", str(cu_ok), "--no-dup-check", "--out", str(hy_ok_p))
+        cu_ok_h = self.td / "k_unroll_hyg.cu"
+        cu_ok_h.write_text('__global__ void k_str(int* o) { const char* s = "#include <mma.h> nvcuda::wmma fp16out"; o[0] = (s[0] != 0); }\n', encoding="utf-8")
+        run_diag("hygiene", str(cu_ok_h), "--strict", "--no-dup-check", "--out", str(hy_ok_p))
         hy_ok = json.loads(hy_ok_p.read_text(encoding="utf-8"))
         self.assertEqual(hy_ok["summary"]["unroll_hazards"], 0, hy_ok["violations"])
 
@@ -1395,6 +1387,55 @@ template __global__ void k_tmpl_demo<32, true>(int*);
             self.assertEqual(be_miss, "docker")
             self.assertEqual(bins_miss, {})
 
+        # (4) cuda_ast.resolve_tree_sitter_backend: host tree-sitter + CUDA grammar first -> Docker fallback -> fail-closed
+        from gpu_diag_lib import cuda_ast  # noqa: PLC0415
+
+        prev_probe = cuda_ast._HOST_TS_PROBE
+        try:
+            cuda_ast._HOST_TS_PROBE = False
+            ok_xml = subprocess.CompletedProcess(["tree-sitter"], 0, '<?xml version="1.0"?><translation_unit/>', "")
+            with (
+                mock.patch.object(cuda_ast.shutil, "which", return_value="/usr/local/bin/tree-sitter"),
+                mock.patch.object(cuda_ast, "run_cmd", return_value=ok_xml),
+            ):
+                be_h, bin_h, _ = cuda_ast.resolve_tree_sitter_backend()
+                self.assertEqual(be_h, "host")
+                self.assertEqual(bin_h, "/usr/local/bin/tree-sitter")
+
+            cuda_ast._HOST_TS_PROBE = False
+            with mock.patch.object(cuda_ast.shutil, "which", return_value=None):
+                be_d, bin_d, _ = cuda_ast.resolve_tree_sitter_backend()
+                self.assertEqual(be_d, "docker")
+                self.assertEqual(bin_d, cuda_ast._DOCKER_TS_BIN)
+                with mock.patch.object(cuda_ast, "docker_daemon_ready", return_value=(False, "daemon stopped")):
+                    with self.assertRaises(RuntimeError) as cm_ts:
+                        cuda_ast._run_tree_sitter_xml_batch(["__global__ void k() {}"])
+                    self.assertIn("tree-sitter", str(cm_ts.exception))
+                    self.assertIn("daemon stopped", str(cm_ts.exception))
+        finally:
+            cuda_ast._HOST_TS_PROBE = prev_probe
+
+        # Live CUDA 12/13 attributes (__align__, __maxnreg__, __cluster_dims__) + AST-loop SYNC-05 + UTF-8 comments
+        if _docker_daemon_ok():
+            parsed = cuda_ast.parse_cuda_source(
+                "// проверка UTF-8 комментария\n"
+                "__global__ __maxnreg__(128) __cluster_dims__(2, 1, 1) void k_attr(int* out) {\n"
+                "  __shared__ __align__(128) float s_ok[12];\n"
+                "  int p = 0;\n"
+                "  while (!p) {\n"
+                "    asm volatile(\"mbarrier.try_wait.parity.shared::cta.b64 %0, [%1], 0;\" : \"=r\"(p) : \"r\"(0) : \"memory\");\n"
+                "  }\n"
+                "  out[0] = (int)s_ok[0];\n"
+                "}\n"
+            )
+            self.assertEqual([g["name"] for g in parsed.globals], ["k_attr"])
+            self.assertEqual(len(parsed.asms), 1)
+            self.assertTrue(parsed.asms[0]["in_loop"], parsed.asms)
+            self.assertTrue(parsed.asms[0]["is_volatile"], parsed.asms)
+            self.assertIn('"memory"', parsed.asms[0]["clobbers"])
+            self.assertNotIn("проверка", parsed.masked_no_str)
+            self.assertEqual(len(parsed.masked_no_str.splitlines()), 9)
+
     @unittest.skipUnless(
         _docker_daemon_ok() and shutil.which("nvcc") and shutil.which("cuobjdump"),
         "Requires Docker daemon + host nvcc/cuobjdump",
@@ -1575,5 +1616,274 @@ template __global__ void k_tmpl_demo<32, true>(int*);
         self.assertEqual(aud["host_polling_loops"], [], msg=f"Block comment triggered host polling: {aud['host_polling_loops']}")
         hyg = run_hygiene([cu], audit_fn=audit_binary_and_sources, check_duplicates=False)
         self.assertTrue(hyg["passed"], msg=f"Block comment failed hygiene: {hyg['violations']}")
+
+    def test_hygiene_jscpd_filters_signature_tail_short_prologue_keeps_real_body_clones(self) -> None:
+        if not _jscpd_available():
+            self.skipTest("jscpd not installed")
+        # Contract: jscpd clones that merely glue unmatched trailing kernel parameter declarations
+        # onto a short (< min_lines) thread-coordinate prologue are NOT real body clones; however,
+        # clones with >= min_lines of duplicated body logic (including after trailing params or
+        # containing control-flow `if (...) {`) MUST still fail closed with CODE_DUPLICATION.
+        sig_only = self.td / "sig_tail_prologue.cuh"
+        sig_only.write_text(
+            "__global__ void k_gemv_dense(\n"
+            "    const int8_t* __restrict__ g_w,\n"
+            "    const float* __restrict__ g_bias,\n"
+            "    float* __restrict__ g_out_a,\n"
+            "    float* __restrict__ g_out_b,\n"
+            "    int C) {\n"
+            "    const int wid = static_cast<int>(threadIdx.x) >> 5;\n"
+            "    const int lane = static_cast<int>(threadIdx.x) & 31;\n"
+            "    const int row = static_cast<int>(blockIdx.x) * 8 + wid;\n"
+            "    if (row >= 320) return;\n"
+            "    g_out_a[row] = g_bias[row] + static_cast<float>(g_w[row * C + lane]);\n"
+            "}\n\n"
+            "__global__ void k_gemv_sliced(\n"
+            "    const int8_t* __restrict__ g_s0, const int8_t* __restrict__ g_s1,\n"
+            "    const float* __restrict__ g_bias, float* __restrict__ g_out_a, float* __restrict__ g_out_b, int C) {\n"
+            "    const int wid = static_cast<int>(threadIdx.x) >> 5;\n"
+            "    const int lane = static_cast<int>(threadIdx.x) & 31;\n"
+            "    const int row = static_cast<int>(blockIdx.x) * 8 + wid;\n"
+            "    if (row >= 320) return;\n"
+            "    g_out_b[row] = static_cast<float>(g_s0[row * C + lane] + g_s1[row * C + lane]);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        out_ok = self.td / "hyg_sig_ok.json"
+        r_ok = run_diag("hygiene", str(sig_only), "--strict", "--no-dead-helpers", "--out", str(out_ok), check=False)
+        self.assertEqual(r_ok.returncode, 0, msg=f"Signature tail + 4L prologue must not fail CODE_DUPLICATION:\n{r_ok.stdout}")
+        d_ok = json.loads(out_ok.read_text(encoding="utf-8"))
+        self.assertEqual(d_ok["summary"]["duplicate_clones"], 0, d_ok["duplicates"])
+
+        # Negative 1: trailing params + 6+ body lines duplicated MUST still fail CODE_DUPLICATION
+        real_body = self.td / "sig_plus_real_body_clone.cuh"
+        real_body.write_text(
+            "__global__ void k_body_dup_a(\n"
+            "    const int8_t* __restrict__ g_w,\n"
+            "    const float* __restrict__ g_bias,\n"
+            "    float* __restrict__ g_out_a,\n"
+            "    int C) {\n"
+            "    const int wid = static_cast<int>(threadIdx.x) >> 5;\n"
+            "    const int lane = static_cast<int>(threadIdx.x) & 31;\n"
+            "    const int row = static_cast<int>(blockIdx.x) * 8 + wid;\n"
+            "    if (row >= 320) return;\n"
+            "    float acc = g_bias[row] * 0.5f;\n"
+            "    acc = __fmaf_rn(acc, 1.25f, static_cast<float>(lane));\n"
+            "    g_out_a[row] = acc + static_cast<float>(g_w[row * C + lane]);\n"
+            "}\n\n"
+            "__global__ void k_body_dup_b(\n"
+            "    const int8_t* __restrict__ g_x, const int8_t* __restrict__ g_y,\n"
+            "    const float* __restrict__ g_bias, float* __restrict__ g_out_a, int C) {\n"
+            "    const int wid = static_cast<int>(threadIdx.x) >> 5;\n"
+            "    const int lane = static_cast<int>(threadIdx.x) & 31;\n"
+            "    const int row = static_cast<int>(blockIdx.x) * 8 + wid;\n"
+            "    if (row >= 320) return;\n"
+            "    float acc = g_bias[row] * 0.5f;\n"
+            "    acc = __fmaf_rn(acc, 1.25f, static_cast<float>(lane));\n"
+            "    g_out_a[row] = acc + static_cast<float>(g_x[row * C + lane] + g_y[row]);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_bad1 = run_diag("hygiene", str(real_body), "--strict", "--no-dead-helpers", check=False)
+        self.assertEqual(r_bad1.returncode, 1, msg=f"6+ duplicated body lines after sig tail must fail:\n{r_bad1.stdout}")
+        self.assertIn("CODE_DUPLICATION", r_bad1.stdout)
+
+        # Negative 2: duplicated body starting with matched `if (...) {` (5 non-`}` lines after `{`,
+        # 7 lines total) MUST still fail CODE_DUPLICATION (control-flow parens are balanced, depth == 0).
+        if_body = self.td / "if_body_clone.cuh"
+        if_body.write_text(
+            "__device__ float helper_a(float x, int n, float tag_a) {\n"
+            "    float seed = x + tag_a;\n"
+            "    if (n > 0) {\n"
+            "        float r = __fmaf_rn(seed, 1.5f, 2.0f);\n"
+            "        float s = __fmaf_rn(r, 0.5f, seed);\n"
+            "        seed = s + static_cast<float>(n);\n"
+            "    }\n"
+            "    seed = __fmaf_rn(seed, 0.25f, 1.0f);\n"
+            "    return seed;\n"
+            "}\n\n"
+            "__device__ float helper_b(float x, int n, float tag_b) {\n"
+            "    float seed = x - tag_b;\n"
+            "    if (n > 0) {\n"
+            "        float r = __fmaf_rn(seed, 1.5f, 2.0f);\n"
+            "        float s = __fmaf_rn(r, 0.5f, seed);\n"
+            "        seed = s + static_cast<float>(n);\n"
+            "    }\n"
+            "    seed = __fmaf_rn(seed, 0.25f, 1.0f);\n"
+            "    return seed;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_bad2 = run_diag("hygiene", str(if_body), "--strict", "--no-dead-helpers", check=False)
+        self.assertEqual(r_bad2.returncode, 1, msg=f"Duplicated body with if(...) {{ must still fail:\n{r_bad2.stdout}")
+        self.assertIn("CODE_DUPLICATION", r_bad2.stdout)
+
+    def test_wave1_wave3_hygiene_naming_and_guard_contracts(self) -> None:
+        # 1) Hygiene: /* note */ #include "mma.h" caught by BAN-14; SYNC-05 catches mbarrier_try_wait outside loop;
+        #    SYNC-07 scoped per-TU; NAMING-04 zero FP on stage1/phase2/step3/wave2/scratch/p127; --no-naming works
+        hdir = self.td / "w1_hyg"
+        hdir.mkdir()
+        (hdir / "a_coop_caller.cu").write_text(
+            "void launch() { cudaLaunchCooperativeKernel(nullptr, 1, 1, nullptr, 0, 0); }\n",
+            encoding="utf-8",
+        )
+        (hdir / "b_kernel.cu").write_text(
+            '/* note */ #include "mma.h"\n'
+            "__global__ void k_stage1_phase2_step3_wave2_p127_scratch(int* a, uint64_t* bar) {\n"
+            "  for (int i = 0; i < 4; ++i) { a[i] += 1; }\n"
+            "  ptx::mbarrier_try_wait_parity(bar, 0);\n"
+            "  cooperative_groups::this_grid().sync();\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        out_h = self.td / "w1_hyg.json"
+        r_h = run_diag("hygiene", str(hdir), "--strict", "--no-dup-check", "--no-dead-helpers", "--out", str(out_h), check=False)
+        self.assertEqual(r_h.returncode, 1, r_h.stdout)
+        dh = json.loads(out_h.read_text(encoding="utf-8"))
+        rules = {v["rule"] for v in dh["violations"]}
+        self.assertIn("BAN-14_MMA_H", rules)
+        self.assertIn("SYNC-05_MBARRIER_TRY_WAIT_NO_LOOP", rules)
+        self.assertIn("SYNC-07_GRID_SYNC_WITHOUT_COOP_CHECK", rules)
+        self.assertFalse(
+            any(it["rule"] == "NAMING-04_WORKFLOW_JARGON" for it in dh["naming_recommendations"]["items"]),
+            dh["naming_recommendations"]["items"],
+        )
+        out_nn = self.td / "w1_hyg_nn.json"
+        run_diag("hygiene", str(hdir), "--no-dup-check", "--no-dead-helpers", "--no-naming", "--out", str(out_nn), check=False)
+        self.assertEqual(json.loads(out_nn.read_text(encoding="utf-8"))["naming_recommendations"]["count"], 0)
+
+        # 2) agy_triage_guard: `|| :` bypass, mismatched check-coverage keeps audit_warnings,
+        #    triage --out-dir vs --out, env-check does NOT reset edit streak, pre-compaction sliced SKILL.md blocks
+        guard = DIAG.parent / "agy_triage_guard.py"
+        art = self.td / "w3_guard_art"
+        art.mkdir()
+        tr = self.td / "w3_guard_tr.jsonl"
+        tr.write_text("", encoding="utf-8")
+
+        def _g(p: dict[str, object]) -> dict[str, object]:
+            full_p = dict(p, artifactDirectoryPath=str(art), transcriptPath=str(tr))
+            res = subprocess.run([sys.executable, str(guard)], input=json.dumps(full_p), capture_output=True, text=True, check=True)
+            return json.loads(res.stdout.strip())
+
+        tdir = self.td / "triage_sep"
+        tdir.mkdir()
+        mf_real = tdir / "diag_manifest.json"
+        mf_real.write_text(json.dumps({"kind": "manifest", "sources": {"audit_binary": "a.out"}, "findings": []}), encoding="utf-8")
+        mf_other = self.td / "other_manifest.json"
+        mf_other.write_text(json.dumps({"kind": "manifest", "findings": []}), encoding="utf-8")
+        cu_t = self.td / "guard_test.cu"
+        cu_t.write_text("__global__ void k() {}\n", encoding="utf-8")
+
+        # triage with BOTH --out-dir and --out must track out-dir/diag_manifest.json
+        _g({"hookEventName": "PostToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} triage --nsys a.json --out-dir {tdir} --out {self.td/'sum.json'}"}}})
+        # audit EXIT 2 sets audit_warnings
+        with tr.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 5, "type": "GENERIC", "content": "EXIT 2 [AUDIT_WARNINGS]: mufu_offload=1"}) + "\n")
+        _g({"hookEventName": "PostToolUse", "stepIdx": 5, "error": "exit status 2", "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} audit --binary a.out"}}})
+        # `check-coverage || :` bypass MUST NOT clear pending_manifest
+        _g({"hookEventName": "PostToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} check-coverage {mf_real} r.json || :"}}})
+        d1 = _g({"hookEventName": "PreToolUse", "toolCall": {"name": "edit_file", "args": {"Path": str(cu_t)}}})
+        self.assertEqual(d1.get("decision"), "deny", d1)
+        # Mismatched check-coverage MUST NOT clear audit_warnings
+        _g({"hookEventName": "PostToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} check-coverage {mf_other} r.json"}}})
+        s1 = _g({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True})
+        self.assertIn("AUDIT_WARNINGS", str(s1.get("reason")), s1)
+        # Matching check-coverage clears both
+        _g({"hookEventName": "PostToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} check-coverage {mf_real} r.json"}}})
+        # env-check MUST NOT clear 2-edit streak
+        for _ in range(2):
+            _g({"hookEventName": "PostToolUse", "toolCall": {"name": "edit_file", "args": {"Path": str(cu_t)}}})
+        _g({"hookEventName": "PostToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} env-check"}}})
+        d_env = _g({"hookEventName": "PreToolUse", "toolCall": {"name": "edit_file", "args": {"Path": str(cu_t)}}})
+        self.assertEqual(d_env.get("decision"), "deny", "env-check must not reset 2-edit streak!")
+        # Sliced SKILL.md read before compaction blocks edits until full read
+        _g({"hookEventName": "PostToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} hygiene {cu_t}"}}})
+        _g({"hookEventName": "PostToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(DIAG.parent.parent / "SKILL.md"), "StartLine": 1, "EndLine": 10}}})
+        d_sl = _g({"hookEventName": "PreToolUse", "toolCall": {"name": "edit_file", "args": {"Path": str(cu_t)}}})
+        self.assertEqual(d_sl.get("decision"), "deny")
+        self.assertIn("IN FULL", str(d_sl.get("reason")))
+
+    def test_cycle2_hygiene_docker_pool_and_guard_bypass_contracts(self) -> None:
+        from gpu_diag_lib import hygiene_tool  # noqa: PLC0415
+
+        # 1) C2-R1-09, C2-R1-10, C2-R1-14: braced launch magic, aliased this_grid().sync(), <cuda/mma.h> & using namespace nvcuda
+        cu_h = self.td / "c2_hygiene_cases.cu"
+        cu_h.write_text(
+            "#include <cuda/mma.h>\n"
+            "using namespace nvcuda;\n"
+            "__global__ void k_work(int* a) {\n"
+            "  auto g = cooperative_groups::this_grid();\n"
+            "  g.sync();\n"
+            "  wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> f;\n"
+            "  a[threadIdx.x] = (int)sizeof(f);\n"
+            "}\n"
+            "void host_launch(int* a) {\n"
+            "  k_work<<<{36, 1, 1}, 128>>>(a);\n"
+            "  k_work<<<dim3{768 / 96, 1, 1}, 128>>>(a);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        out_h = self.td / "c2_hyg.json"
+        r_h = run_diag("hygiene", str(cu_h), "--strict", "--no-naming", "--out", str(out_h), check=False)
+        self.assertEqual(r_h.returncode, 1, r_h.stdout + r_h.stderr)
+        dh = json.loads(out_h.read_text(encoding="utf-8"))
+        rules = [v["rule"] for v in dh["violations"]]
+        self.assertIn("BAN-14_MMA_H", rules)
+        self.assertIn("BAN-14_WMMA", rules)
+        self.assertIn("SYNC-07_GRID_SYNC_WITHOUT_COOP_CHECK", rules)
+        self.assertGreaterEqual(rules.count("HARDCODED_LAUNCH_MAGIC"), 2, rules)
+
+        # 2) C2-R1-21: >=8-line `if (...) {` condition must NOT be misclassified as a function signature
+        long_if = ["if ("] + [f"  a{i} == {i} &&" for i in range(10)] + ["  a10 == 10) {"]
+        self.assertTrue(hygiene_tool._prev_open_paren_is_ctrl(long_if, len(long_if)))
+
+        # 3) C2-R2-01, C2-R2-11, C2-R2-20: guard hook shell-chaining / unspaced pipe / NSYS-only audit_warnings / broken CLI streak / ByteOffset / post-full slice
+        guard = DIAG.parent / "agy_triage_guard.py"
+        art = self.td / "c2_guard_art"
+        art.mkdir()
+        tr = self.td / "c2_guard_tr.jsonl"
+        tr.write_text("", encoding="utf-8")
+
+        def _g(p: dict[str, object]) -> dict[str, object]:
+            full_p = dict(p, artifactDirectoryPath=str(art), transcriptPath=str(tr), cwd=str(self.td))
+            res = subprocess.run([sys.executable, str(guard)], input=json.dumps(full_p), capture_output=True, text=True, check=True)
+            return json.loads(res.stdout.strip())
+
+        mf_nsys_only = self.td / "mf_nsys_only.json"
+        mf_nsys_only.write_text(json.dumps({"kind": "manifest", "sources": {"nsys": "a.json", "audit": None}, "findings": []}), encoding="utf-8")
+        cu_g = self.td / "c2_guard_k.cu"
+        cu_g.write_text("__global__ void k() {}\n", encoding="utf-8")
+
+        # Full SKILL.md read, then a targeted slice must NOT re-arm skill_read_partial
+        _g({"hookEventName": "PostToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(DIAG.parent.parent / "SKILL.md")}}})
+        _g({"hookEventName": "PostToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(DIAG.parent.parent / "SKILL.md"), "StartLine": 1, "EndLine": 10}}})
+        self.assertEqual(_g({"hookEventName": "PreToolUse", "toolCall": {"name": "edit_file", "args": {"Path": str(cu_g)}}}).get("decision"), "allow")
+
+        # Pending manifest + `; echo PASS` and `|tee` bypasses MUST NOT clear pending_manifest
+        _g({"hookEventName": "PostToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} manifest --nsys a.json --out mf_nsys_only.json"}}})
+        with tr.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 10, "type": "GENERIC", "content": "PASS"}) + "\n")
+        _g({"hookEventName": "PostToolUse", "stepIdx": 10, "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} check-coverage mf_nsys_only.json r.json >/dev/null ; echo PASS"}}})
+        self.assertEqual(_g({"hookEventName": "PreToolUse", "toolCall": {"name": "edit_file", "args": {"Path": str(cu_g)}}}).get("decision"), "deny")
+        _g({"hookEventName": "PostToolUse", "stepIdx": 10, "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} check-coverage mf_nsys_only.json r.json|tee /tmp/x"}}})
+        self.assertEqual(_g({"hookEventName": "PreToolUse", "toolCall": {"name": "edit_file", "args": {"Path": str(cu_g)}}}).get("decision"), "deny")
+
+        # Audit EXIT 2 + NSYS-only check-coverage MUST NOT clear audit_warnings
+        with tr.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 11, "type": "GENERIC", "content": "EXIT 2 [AUDIT_WARNINGS]: mufu=1"}) + "\n")
+        _g({"hookEventName": "PostToolUse", "stepIdx": 11, "error": "exit status 2", "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} audit --binary a.out"}}})
+        _g({"hookEventName": "PostToolUse", "stepIdx": 10, "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} check-coverage mf_nsys_only.json r.json"}}})
+        st_aw = _g({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True})
+        self.assertIn("AUDIT_WARNINGS", str(st_aw.get("reason")), st_aw)
+
+        # Broken audit CLI (no real report in output) MUST NOT reset 2-edit streak
+        for _ in range(2):
+            _g({"hookEventName": "PostToolUse", "toolCall": {"name": "edit_file", "args": {"Path": str(cu_g)}}})
+        with tr.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 12, "type": "GENERIC", "content": "usage: gpu_diag.py audit: error: unrecognized arguments: --bogus"}) + "\n")
+        _g({"hookEventName": "PostToolUse", "stepIdx": 12, "error": "exit status 2", "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} audit --bogus"}}})
+        self.assertEqual(_g({"hookEventName": "PreToolUse", "toolCall": {"name": "edit_file", "args": {"Path": str(cu_g)}}}).get("decision"), "deny")
+
+
 
 

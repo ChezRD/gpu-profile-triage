@@ -1004,50 +1004,65 @@ __global__ void k_ozaki_good(const int* in, int* out) {
         r_bb = run_diag("audit", "--src-dir", str(bad_bnd), "--strict-int", check=False)
         self.assertEqual(r_bb.returncode, 1, f"FP32_BOUNDARY on half* must FAIL:\n{r_bb.stdout}")
 
-        # --- (3) Static SMEM 2D pow2-128B unswizzled bank-conflict detector ---
+        # --- (3) SMEM bank-conflict check delegated to patched Faial (zero-regex; regex scanner retired after sm_89 NCU falsification) ---
         bc_bad = self.td / "smem_bc_bad.cu"
         bc_bad.write_text(
+            "#include <cuda_runtime.h>\n"
+            "#include <stdint.h>\n"
             "__global__ void k_bc_bad(const int* in, int* out) {\n"
             "    __shared__ int32_t sm_tile[32][32];\n"
             "    int tid = threadIdx.x;\n"
             "    sm_tile[tid][0] = in[tid];\n"
             "    __syncthreads();\n"
-            "    int acc = 0;\n"
-            "    for (int c = 0; c < 32; ++c) acc += sm_tile[tid][c];\n"
-            "    out[tid] = acc;\n"
-            "}\n"
-            "void l_bc_bad(const int* i, int* o) { k_bc_bad<<<1, 32>>>(i, o); }\n",
+            "    out[tid] = sm_tile[tid][0];\n"
+            "}\n",
             encoding="utf-8",
         )
-        out_bcb = self.td / "hyg_bc_bad.json"
-        r_bcb = run_diag("hygiene", str(bc_bad), "--strict", "--no-dup-check", "--out", str(out_bcb), check=False)
-        self.assertEqual(r_bcb.returncode, 1, f"Unswizzled 32x32 int32 SMEM column read must FAIL:\n{r_bcb.stdout}")
-        self.assertIn("SMEM_BANK_CONFLICT_UNSWIZZLED", r_bcb.stdout)
-        self.assertGreaterEqual(json.loads(out_bcb.read_text(encoding="utf-8"))["summary"]["smem_bank_conflict_risks"], 1)
-
-        # Padded (+4B, +16B), XOR-swizzled, and warp-uniform rows MUST PASS with 0 bank-conflict risks
         bc_ok = self.td / "smem_bc_ok.cu"
         bc_ok.write_text(
+            "#include <cuda_runtime.h>\n"
+            "#include <stdint.h>\n"
             "__global__ void k_bc_ok(const int* in, int* out) {\n"
             "    __shared__ int32_t sm_pad4[32][33];\n"
-            "    __shared__ int4 sm_pad16[32][9];\n"
-            "    __shared__ int32_t sm_xor[32][32];\n"
-            "    __shared__ int32_t sm_warp[8][32];\n"
-            "    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;\n"
-            "    sm_pad4[lane][0] = in[tid];\n"
-            "    sm_pad16[lane][0] = make_int4(in[tid], 0, 0, 0);\n"
-            "    sm_xor[lane][lane ^ 0] = in[tid];\n"
-            "    sm_warp[warp][lane] = in[tid];\n"
+            "    int tid = threadIdx.x;\n"
+            "    sm_pad4[tid][0] = in[tid];\n"
             "    __syncthreads();\n"
-            "    out[tid] = sm_pad4[lane][0] + sm_pad16[lane][0].x + sm_xor[lane][0 ^ lane] + sm_warp[warp][lane];\n"
-            "}\n"
-            "void l_bc_ok(const int* i, int* o) { k_bc_ok<<<1, 256>>>(i, o); }\n",
+            "    out[tid] = sm_pad4[tid][0];\n"
+            "}\n",
             encoding="utf-8",
         )
-        out_bco = self.td / "hyg_bc_ok.json"
-        r_bco = run_diag("hygiene", str(bc_ok), "--strict", "--no-dup-check", "--out", str(out_bco), check=False)
-        self.assertEqual(r_bco.returncode, 0, f"Padded/XOR/warp-uniform SMEM must PASS:\n{r_bco.stdout}")
-        self.assertEqual(json.loads(out_bco.read_text(encoding="utf-8"))["summary"]["smem_bank_conflict_risks"], 0)
+        # Also verify AST edge-case fixes: constexpr float* (mutable pointee), sizeof(char[64]),
+        # struct-returning fn params, u8R raw string, local tmp bitcast + *p = + & 0xFFFFFFFFu bypasses.
+        edge_cu = self.td / "ast_edges.cu"
+        edge_cu.write_text(
+            "struct Pair { int a; };\n"
+            "struct Pair make_pair(float* d_out_val) { d_out_val[0] = 1.0f; return {1}; }\n"
+            "__global__ void k_edges(uint32_t* p, float x, int* out_bits) {\n"
+            "    constexpr float* d_cexpr = nullptr;\n"
+            "    __shared__ float s_sz[sizeof(char[64])];\n"
+            "    const char* s = u8R\"(a \" float* d_fake b)\";\n"
+            "    uint32_t tmp = __float_as_uint(x);\n"
+            "    p[threadIdx.x] = tmp;\n"
+            "    *p = __float_as_uint(x);\n"
+            "    p[1] = __float_as_uint(x) & 0xFFFFFFFFu;\n"
+            "    out_bits[0] = (int)s_sz[0] + (s[0] != 0) + (d_cexpr != nullptr);\n"
+            "}\n"
+            "void l_e(uint32_t* p, int* b) { k_edges<<<1, 32>>>(p, 1.0f, b); }\n",
+            encoding="utf-8",
+        )
+        edge_j = self.td / "au_edges.json"
+        r_edge = run_diag("audit", "--src-dir", str(edge_cu), "--strict-int", "--out", str(edge_j), check=False)
+        self.assertEqual(r_edge.returncode, 1, r_edge.stdout)
+        d_edge = json.loads(edge_j.read_text(encoding="utf-8"))
+        ebufs = {(e["error_code"], e["buffer"]) for e in d_edge["fp_materialization_errors"]}
+        self.assertIn(("FP_MAT_GEMM_EPILOGUE", "d_out_val"), ebufs, ebufs)
+        self.assertIn(("FP_MAT_INTERMEDIATE_GENERIC", "d_cexpr"), ebufs, ebufs)
+        self.assertIn(("FP_BITCAST_STORAGE_SMUGGLING", "p[threadIdx.x]"), ebufs, ebufs)
+        self.assertIn(("FP_BITCAST_STORAGE_SMUGGLING", "*p"), ebufs, ebufs)
+        self.assertIn(("FP_BITCAST_STORAGE_SMUGGLING", "p[1]"), ebufs, ebufs)
+        # No false positive on `out_bits` (1-bit sign mask name), `s_sz[sizeof(char[64])]` (64 < 256), or `u8R` string!
+        self.assertFalse(any(b in ("out_bits", "d_fake", "s_sz[sizeof(char[64])]") for _, b in ebufs), ebufs)
+        self.assertEqual(d_edge["summary"]["smem_fp_scratch_count"], 1)
 
     @unittest.skipUnless(shutil.which("nvcc") and shutil.which("cuobjdump"), "Requires nvcc + cuobjdump")
     def test_68b_audit_smem_byte_wide_lds8_live(self) -> None:
@@ -1518,5 +1533,392 @@ __global__ void k_ozaki_good(const int* in, int* out) {
         self.assertEqual(d_bad["summary"]["verified_smem_byte_wide_count"], 0)
         self.assertIn("annotation_error", d_bad["smem_byte_wide_warnings"][0])
         self.assertIn("ANNOTATION REJECTED", r_bad.stdout)
+
+    def test_smem_float_constexpr_bounds_and_scope_isolation(self) -> None:
+        # Contract (audit_fp.py SMEM FP thresholds): 1D __shared__ float < 256 elems and 2D <= 64 elems
+        # are scratch, including when bounds are bounded constexpr/#define/enum expressions (e.g. nested
+        # ternary D_SL * 4 <= 12). Real >=256 (1D) / >64 (2D), unresolved symbols, and template params
+        # shadowing an earlier small constexpr MUST still fail closed as FP_MAT_SMEM_FLOAT_TILE.
+        ok_dir = self.td / "smem_constexpr_ok"
+        ok_dir.mkdir()
+        (ok_dir / "bounded_small.cu").write_text(
+            "#define K_SL 3\n"
+            "enum { N_STAGES = 4, K_PAD = 1 };\n"
+            "static constexpr int kMax1d = 255;\n"
+            "template <int MODE>\n"
+            "__global__ void k_small_scratch(const int8_t* x, int32_t* out) {\n"
+            "    static constexpr int D_SL = (MODE == 5) ? 3 : ((MODE == 4) ? 2 : 1);\n"
+            "    static constexpr int K_W = 4;\n"
+            "    __shared__ float sDsc[D_SL * 4];\n"
+            "    __shared__ float sStg[N_STAGES * 8];\n"
+            "    __shared__ float sEdge1d[kMax1d];\n"
+            "    __shared__ float sSmall2d[K_SL][K_W];\n"
+            "    __shared__ float sEdge2d[8][8];\n"
+            "    out[threadIdx.x] = (int32_t)(sDsc[0] + sStg[0] + sEdge1d[0] + sSmall2d[0][0] + sEdge2d[0][0]) + x[0];\n"
+            "}\n"
+            "void run_ok(const int8_t* x, int32_t* o) { k_small_scratch<5><<<1, 32>>>(x, o); }\n",
+            encoding="utf-8",
+        )
+        ok_j = self.td / "au_constexpr_ok.json"
+        r_ok = run_diag("audit", "--src-dir", str(ok_dir), "--strict-int", "--out", str(ok_j), check=False)
+        self.assertEqual(r_ok.returncode, 0, msg=r_ok.stdout + r_ok.stderr)
+        d_ok = json.loads(ok_j.read_text(encoding="utf-8"))
+        self.assertTrue(d_ok["pure_int_gate_passed"])
+        self.assertEqual(d_ok["summary"]["smem_fp_tile_error_count"], 0, d_ok["fp_materialization_errors"])
+        self.assertEqual(d_ok["summary"]["smem_fp_scratch_count"], 5)
+
+        bad_dir = self.td / "smem_constexpr_bad"
+        bad_dir.mkdir()
+        (bad_dir / "bounded_large_and_scope.cu").write_text(
+            "template <int MODE>\n"
+            "__global__ void k_first_small(const int8_t* x, int32_t* out) {\n"
+            "    static constexpr int D_SL = (MODE == 5) ? 3 : 1;\n"
+            "    static constexpr int LOCAL_K = 2;\n"
+            "    __shared__ float sOk[D_SL * 4];\n"
+            "    out[0] = (int32_t)sOk[0] + LOCAL_K + x[0];\n"
+            "}\n"
+            "template <int D_SL>\n"
+            "__global__ void k_second_unbounded_shadow(const int8_t* x, int32_t* out) {\n"
+            "    __shared__ float sLeak[D_SL * 4];\n"
+            "    __shared__ float sScopeLeak[LOCAL_K * 4];\n"
+            "    out[0] = (int32_t)(sLeak[0] + sScopeLeak[0]) + x[0];\n"
+            "}\n"
+            "template <int MODE>\n"
+            "__global__ void k_exact_overflows(const int8_t* x, int32_t* out) {\n"
+            "    static constexpr int K_BIG = (MODE == 1) ? 64 : 2;\n"
+            "    static constexpr int R = 5, C = 13;\n"
+            "    __shared__ float sTile1d[K_BIG * 4];\n"
+            "    __shared__ float sTile2d[R][C];\n"
+            "    __shared__ float sUnk[UNKNOWN_N * 4];\n"
+            "    out[0] = (int32_t)(sTile1d[0] + sTile2d[0][0] + sUnk[0]) + x[0];\n"
+            "}\n"
+            "void run_bad(const int8_t* x, int32_t* o) {\n"
+            "    k_first_small<5><<<1, 32>>>(x, o);\n"
+            "    k_second_unbounded_shadow<128><<<1, 32>>>(x, o);\n"
+            "    k_exact_overflows<1><<<1, 32>>>(x, o);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        bad_j = self.td / "au_constexpr_bad.json"
+        r_bad = run_diag("audit", "--src-dir", str(bad_dir), "--strict-int", "--out", str(bad_j), check=False)
+        self.assertEqual(r_bad.returncode, 1, msg=r_bad.stdout + r_bad.stderr)
+        d_bad = json.loads(bad_j.read_text(encoding="utf-8"))
+        err_bufs = {e["buffer"] for e in d_bad["fp_materialization_errors"]}
+        self.assertEqual(
+            err_bufs,
+            {"sLeak[D_SL * 4]", "sScopeLeak[LOCAL_K * 4]", "sTile1d[K_BIG * 4]", "sTile2d[R][C]", "sUnk[UNKNOWN_N * 4]"},
+            msg=f"Unexpected FP SMEM tile error set: {d_bad['fp_materialization_errors']}",
+        )
+        self.assertEqual(d_bad["summary"]["smem_fp_scratch_count"], 1)
+
+    def test_audit_fp_ast_multiline_aliases_struct_consts_and_east_const(self) -> None:
+        # Contract: Pure-INT FP source auditor must parse real C++/CUDA AST (not single-line regex):
+        # 1) Catch multiline float*/half*, cudaMalloc, __shared__, reinterpret_cast, and bitcast smuggling.
+        # 2) Resolve `using`/`typedef` FP aliases transitively (zero alias-bypass).
+        # 3) Resolve struct-scoped `Cfg::D_SL` constants cleanly (small -> scratch, large -> tile error).
+        # 4) Distinguish east-const `float const*` (read-only OK) from `float* const` (mutable -> error)
+        #    and ignore FP syntax inside string literals.
+        clean_dir = self.td / "ast_clean"
+        clean_dir.mkdir()
+        (clean_dir / "ast_clean.cu").write_text(
+            "struct Cfg { static constexpr int D_SL = 3; };\n"
+            "__global__ void k_ro_and_small(\n"
+            "    float const*\n"
+            "    __restrict__\n"
+            "    d_ro_act,\n"
+            "    int32_t* out) {\n"
+            "    __shared__\n"
+            "    float\n"
+            "    sDsc[\n"
+            "        Cfg::D_SL * 4\n"
+            "    ];\n"
+            "    const char* doc = \"float* d_fake; __shared__ half sm_fake[16]; cudaMalloc(&d_x, sizeof(float));\";\n"
+            "    out[threadIdx.x] = (int32_t)(d_ro_act[threadIdx.x] + sDsc[0]) + (doc[0] != 0);\n"
+            "}\n"
+            "void run_ast_clean(const float* a, int32_t* o) { k_ro_and_small<<<1, 32>>>(a, o); }\n",
+            encoding="utf-8",
+        )
+        ok_j = self.td / "au_ast_clean.json"
+        r_ok = run_diag("audit", "--src-dir", str(clean_dir), "--strict-int", "--out", str(ok_j), check=False)
+        self.assertEqual(r_ok.returncode, 0, msg=r_ok.stdout + r_ok.stderr)
+        d_ok = json.loads(ok_j.read_text(encoding="utf-8"))
+        self.assertEqual(d_ok["fp_materialization_errors"], [])
+        self.assertEqual(d_ok["summary"]["smem_fp_scratch_count"], 1)
+
+        bad_dir = self.td / "ast_bad"
+        bad_dir.mkdir()
+        (bad_dir / "ast_bad.cu").write_text(
+            "#include <cuda_fp16.h>\n"
+            "using Fp16 = __half;\n"
+            "typedef float ActF32;\n"
+            "struct BigCfg { static constexpr int N = 32; };\n"
+            "__global__ void k_ast_violations(\n"
+            "    float\n"
+            "    *\n"
+            "    d_ml_act,\n"
+            "    float* const d_mut_constptr,\n"
+            "    Fp16* d_alias_ffn,\n"
+            "    int32_t* d_smuggle) {\n"
+            "    __shared__ uint8_t sm_raw[512];\n"
+            "    alignas(16)\n"
+            "    __shared__\n"
+            "    float\n"
+            "    sMlTile[\n"
+            "        32\n"
+            "    ][\n"
+            "        32\n"
+            "    ];\n"
+            "    __shared__ Fp16 sm_alias_h[16];\n"
+            "    __shared__ ActF32 sAliasTile[16][32];\n"
+            "    __shared__ float sBigCfg[BigCfg::N * 16];\n"
+            "    auto* hp = reinterpret_cast<\n"
+            "        Fp16*\n"
+            "    >(sm_raw);\n"
+            "    d_smuggle[threadIdx.x] =\n"
+            "        __float_as_int(\n"
+            "            sMlTile[0][0]\n"
+            "        );\n"
+            "    d_ml_act[0] = sAliasTile[0][0] + sBigCfg[0];\n"
+            "    d_mut_constptr[0] = 1.0f;\n"
+            "    d_alias_ffn[0] = sm_alias_h[0] + hp[0];\n"
+            "}\n"
+            "void run_ast_bad(float* a, float* b, Fp16* c, int32_t* s) {\n"
+            "    Fp16* buf_ml = nullptr;\n"
+            "    cudaMalloc(\n"
+            "        &buf_ml,\n"
+            "        128 * sizeof(\n"
+            "            Fp16\n"
+            "        )\n"
+            "    );\n"
+            "    k_ast_violations<<<1, 32>>>(a, b, c, s);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        bad_j = self.td / "au_ast_bad.json"
+        r_bad = run_diag("audit", "--src-dir", str(bad_dir), "--strict-int", "--out", str(bad_j), check=False)
+        self.assertEqual(r_bad.returncode, 1, msg=r_bad.stdout + r_bad.stderr)
+        d_bad = json.loads(bad_j.read_text(encoding="utf-8"))
+        err_pairs = {(e["error_code"], e["buffer"]) for e in d_bad["fp_materialization_errors"]}
+        for expected in (
+            ("FP_MAT_NORM_ACTIVATION", "d_ml_act"),
+            ("FP_MAT_INTERMEDIATE_GENERIC", "d_mut_constptr"),
+            ("FP_MAT_GEMM_EPILOGUE", "d_alias_ffn"),
+            ("FP_MAT_SMEM_FLOAT_TILE", "sMlTile[32][32]"),
+            ("FP_MAT_SMEM_HALF_OR_FP64", "sm_alias_h[16]"),
+            ("FP_MAT_SMEM_FLOAT_TILE", "sAliasTile[16][32]"),
+            ("FP_MAT_SMEM_FLOAT_TILE", "sBigCfg[BigCfg::N * 16]"),
+            ("FP_MAT_SMEM_HALF_OR_FP64", "cast(sm_raw)"),
+            ("FP_BITCAST_STORAGE_SMUGGLING", "d_smuggle[threadIdx.x]"),
+            ("FP_MAT_INTERMEDIATE_GENERIC", "buf_ml"),
+        ):
+            self.assertIn(expected, err_pairs, msg=f"Missing {expected} in {sorted(err_pairs)}")
+
+    def test_audit_fp_ast_prunes_if0_dead_blocks_and_keeps_else_branch(self) -> None:
+        cu_if0 = self.td / "if0_prune.cu"
+        cu_if0.write_text(
+            "#if 0\n"
+            "__global__ void k_disabled(half* d_dead) {\n"
+            "  __shared__ half sm_dead[64];\n"
+            "  d_dead[0] = sm_dead[0];\n"
+            "}\n"
+            "#else\n"
+            "__global__ void k_live_else(int* d_ok) {\n"
+            "  __shared__ int sm_ok[64];\n"
+            "  d_ok[threadIdx.x] = sm_ok[threadIdx.x];\n"
+            "}\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        r_ok = run_diag("audit", "--src", str(cu_if0), "--strict-int", check=False)
+        self.assertEqual(r_ok.returncode, 0, msg=r_ok.stdout + r_ok.stderr)
+
+        cu_else_bad = self.td / "if0_else_bad.cu"
+        cu_else_bad.write_text(
+            "#if 0\n"
+            "__global__ void k_disabled() {}\n"
+            "#else\n"
+            "__global__ void k_live_bad() { __shared__ half sm_active[64]; (void)sm_active; }\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        r_bad = run_diag("audit", "--src", str(cu_else_bad), "--strict-int", check=False)
+        self.assertEqual(r_bad.returncode, 1, msg=r_bad.stdout + r_bad.stderr)
+
+    def test_wave1_wave2_ast_fp_and_sass_contracts(self) -> None:
+        from gpu_diag_lib import audit_sass, cuda_ast, ptxas_tool  # noqa: PLC0415
+
+        # 1) cuda_ast: braced launch & incomplete .cuh never crash with ET.ParseError; UTF-8 masks preserve len
+        braced_src = (
+            "// Кириллица комментарий для проверки длины маски\n"
+            'extern "C" __global__ void k_braced_entry(int* out) { out[threadIdx.x] = 1; }\n'
+            "typedef int MyIntA, MyIntB;\n"
+            "void launch_it(int* o) { k_braced_entry<<<{768 / 96, 1, 1}, 128>>>(o); }\n"
+        )
+        tu = cuda_ast.parse_cpp_tu(braced_src)
+        fn_names = [d.name for d in tu.items if isinstance(d, cuda_ast.ScopeBlock) and d.kind == "function"]
+        td_names = [d.name for d in tu.items if isinstance(d, cuda_ast.TypeAliasDecl)]
+        self.assertIn("k_braced_entry", fn_names)
+        self.assertEqual(len(cuda_ast.mask_cpp(braced_src, mask_strings=True)), len(braced_src))
+        self.assertEqual(len(cuda_ast.mask_cpp(braced_src, mask_strings=False)), len(braced_src))
+        self.assertIn("MyIntA", td_names)
+        self.assertIn("MyIntB", td_names)
+
+        broken_cuh = "__global__ void k_incomplete(int* a { a[0] = ;\n"
+        cuda_ast.parse_cpp_tu(broken_cuh)
+        self.assertEqual(len(cuda_ast.mask_cpp(broken_cuh, mask_strings=True)), len(broken_cuh))
+
+        # 2) audit_fp: const bitcast smuggling, C-cast, unresolved 1D smem[N], per-function waiver isolation, cudaMallocAsync
+        cu_smug = self.td / "wave1_smug.cu"
+        cu_smug.write_text(
+            "#include <cstdint>\n"
+            "__global__ void k_const_smug(const float* in, uint32_t* out) {\n"
+            "  const uint32_t bits = __float_as_uint(in[threadIdx.x]);\n"
+            "  out[threadIdx.x] = bits;\n"
+            "}\n"
+            "__global__ void k_ccast_smug(const float* in, uint32_t* out) {\n"
+            "  out[threadIdx.x] = (uint32_t)__float_as_uint(in[threadIdx.x]);\n"
+            "}\n"
+            "template <int N>\n"
+            "__global__ void k_unres_smem(float* out) {\n"
+            "  __shared__ float sm[N];\n"
+            "  sm[threadIdx.x] = 1.0f;\n"
+            "  out[threadIdx.x] = sm[threadIdx.x];\n"
+            "}\n"
+            "void fn_ok(int n, void* st) {\n"
+            "  float* d_buf = nullptr;\n"
+            "  // FP32_BOUNDARY(reason=host_boundary, proof=Verified reference output 4B/elem 16384 elems)\n"
+            "  cudaMallocAsync(&d_buf, n * sizeof(float), st);\n"
+            "}\n"
+            "void fn_leak(int n, void* st) {\n"
+            "  float* d_buf = nullptr;\n"
+            "  cudaMallocAsync(&d_buf, n * sizeof(float), st);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        out_s = self.td / "wave1_smug.json"
+        r_s = run_diag("audit", "--src", str(cu_smug), "--strict-int", "--out", str(out_s), check=False)
+        self.assertEqual(r_s.returncode, 1, r_s.stdout + r_s.stderr)
+        ds = json.loads(out_s.read_text(encoding="utf-8"))
+        codes = {(e["error_code"], e["buffer"]) for e in ds["fp_materialization_errors"]}
+        self.assertIn(("FP_BITCAST_STORAGE_SMUGGLING", "out[threadIdx.x]"), codes)
+        self.assertIn(("FP_MAT_SMEM_FLOAT_TILE", "sm[N]"), codes)
+        # Waiver on d_buf in fn_ok must NOT leak into fn_leak
+        self.assertTrue(any(e["buffer"] == "d_buf" for e in ds["fp_materialization_errors"]), codes)
+
+        # 3) ptxas_tool & audit_sass: CUDA 13.5 caps + sm_61 dual-issue bundles + [UR4.64+R6]
+        self.assertEqual(ptxas_tool._SM_HW_CAPS["sm_89"][6], 24)
+        self.assertEqual(ptxas_tool._SM_HW_CAPS["sm_89"][7], 101376)
+        self.assertIn("sm_110a", ptxas_tool._SM_HW_CAPS)
+        with self.assertRaises(ValueError):
+            ptxas_tool._resolve_sm_hw_caps("sm_999")
+        m_stl = ptxas_tool._SASS_LINE_RE.search("        /*0008*/   {         STL [R1+0x8], R4 ;        /* 0x00000000 */")
+        self.assertIsNotNone(m_stl)
+        self.assertEqual(m_stl.group(2), "STL")
+        m_as1 = audit_sass._SASS_INST_RE.search("        /*0008*/   {         STL [R1+0x8], R4 ;        /* 0x00000000 */")
+        m_as2 = audit_sass._SASS_INST_RE.search("        /*0010*/             IMAD.WIDE R4, R2, R3, R4 ; } /* 0x00000000 */")
+        self.assertIsNotNone(m_as1)
+        self.assertIsNotNone(m_as2)
+        self.assertEqual(m_as1.group(3), "STL")
+        self.assertEqual(m_as2.group(3), "IMAD.WIDE")
+        _, addr_regs, _ = audit_sass._sass_parse_def_uses("LDG.E", "LDG", "R8, [UR4.64+R6]")
+        self.assertIn("R6", addr_regs)
+
+    def test_cycle2_audit_fp_ast_waiver_scope_bitcast_and_multi_sm_contracts(self) -> None:
+        from gpu_diag_lib import cuda_ast, sass_verify  # noqa: PLC0415
+
+        # 1) C2-R1-01 + C2-R1-04 + C2-R1-05 + C2-R1-18 + C2-R1-22:
+        #    - per-function/dtype seen_fp isolation (waived float* / __shared__ float in k_ok MUST NOT suppress illegal half* / __shared__ half in k_illegal)
+        #    - #define with trailing // comment + line continuation + C-style cast `(int)16` -> small scratch (0 FP)
+        #    - 4 bitcast smuggling bypasses (`*(out+i)`, `((int32_t*)out)[i]`, `^(0)`, `tmp ^ 0`) MUST ALL fail closed
+        #    - C++14 digit separator `1'000` before `__maxnreg__(64)` & lone surrogate in `_pos_tables` never crash
+        cu = self.td / "c2_fp_contracts.cu"
+        cu.write_text(
+            "#include <cuda_fp16.h>\n"
+            "#include <cstdint>\n"
+            "#define N_SMALL 16 // trailing comment\n"
+            "#define N_CONT (16 + \\\n"
+            " 16)\n"
+            "static constexpr int N_CCAST = (int)16;\n"
+            "static constexpr int BIG_SEP = 1'000;\n"
+            "__global__ void __maxnreg__(64) k_ok(\n"
+            "    // FP32_BOUNDARY(reason=host_boundary, proof=Verified final host output 4B/elem 16384 elems)\n"
+            "    float* d_out) {\n"
+            "  // OZAKI_FP32_BOUNDARY(reason=ozaki_accum, proof=Verified 2-limb Ozaki FP32 accum 512 elems)\n"
+            "  __shared__ float sm[512];\n"
+            "  __shared__ float s_small1[N_SMALL];\n"
+            "  __shared__ float s_small2[N_CONT];\n"
+            "  __shared__ float s_small3[N_CCAST];\n"
+            "  d_out[threadIdx.x] = sm[0] + s_small1[0] + s_small2[0] + s_small3[0] + BIG_SEP;\n"
+            "}\n"
+            "__global__ void k_illegal(half* d_out, int32_t* out, const float* x) {\n"
+            "  __shared__ half sm[512];\n"
+            "  int i = threadIdx.x;\n"
+            "  *(out + i) = __float_as_int(x[i]);\n"
+            "  ((int32_t*)out)[i] = __float_as_int(x[i]);\n"
+            "  out[i] = __float_as_uint(x[i]) ^ (0);\n"
+            "  int32_t tmp = __float_as_int(x[i]);\n"
+            "  out[i + 1] = tmp ^ 0;\n"
+            "  d_out[i] = sm[i];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        out_j = self.td / "c2_fp_contracts.json"
+        r = run_diag("audit", "--src", str(cu), "--strict-int", "--out", str(out_j), check=False)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        d = json.loads(out_j.read_text(encoding="utf-8"))
+        errs = d["fp_materialization_errors"]
+        err_bufs = {e["buffer"] for e in errs}
+        # Small #define/continuation/C-cast buffers MUST NOT false-positive
+        for ok_b in ("s_small1[N_SMALL]", "s_small2[N_CONT]", "s_small3[N_CCAST]"):
+            self.assertNotIn(ok_b, err_bufs, errs)
+        # Illegal half* d_out and __shared__ half sm[512] in k_illegal MUST be caught despite k_ok waivers
+        self.assertTrue(any(e["buffer"] == "d_out" and e["dtype"] == "half" for e in errs), errs)
+        self.assertTrue(any(e["buffer"] == "sm[512]" and e["dtype"] == "half" for e in errs), errs)
+        # All 4 bitcast smuggling forms MUST be caught
+        smug_cnt = sum(1 for e in errs if e["error_code"] == "FP_BITCAST_STORAGE_SMUGGLING")
+        self.assertGreaterEqual(smug_cnt, 4, errs)
+        # Lone surrogate in _pos_tables never crashes
+        raw_b, _, _ = cuda_ast._pos_tables("int x = 1; // \ud800\n")
+        self.assertTrue(len(raw_b) > 0)
+
+        # 2) C2-R1-15: namespace-scoped SMEM_BYTE_WIDE_OK waiver must NOT leak ns_a::k_work -> ns_b::k_work
+        ns_src = (
+            "namespace ns_a {\n"
+            "// SMEM_BYTE_WIDE_OK(reason=ablation_regression, proof=packed uint32 regressed +120ms on sm_89)\n"
+            "__global__ void k_work(int8_t* out) { out[0] = 1; }\n"
+            "}\n"
+            "namespace ns_b {\n"
+            "__global__ void k_work(int8_t* out) { out[0] = 2; }\n"
+            "}\n"
+        )
+        p_ns = cuda_ast.parse_cuda_source(ns_src)
+        qnames = {g.get("qual_name") for g in p_ns.globals}
+        self.assertEqual(qnames, {"ns_a::k_work", "ns_b::k_work"})
+
+        # 3) C2-R1-16: multi-SM fatbin _parse_resource_usage & inspect_sass_binary preserve per-arch STACK/REG
+        res_txt = (
+            "Resource usage:\n"
+            " Common:\n"
+            "  GLOBAL:0\n"
+            "code for sm_80\n"
+            " Function _Z6k_testPi:\n"
+            "  REG:64 STACK:128 SHARED:0 LOCAL:0\n"
+            "code for sm_89\n"
+            " Function _Z6k_testPi:\n"
+            "  REG:48 STACK:0 SHARED:0 LOCAL:0\n"
+        )
+        sass_txt = (
+            "code for sm_80\n\tFunction : _Z6k_testPi\n\t/*0000*/ NOP ;\n"
+            "code for sm_89\n\tFunction : _Z6k_testPi\n\t/*0000*/ NOP ;\n"
+        )
+        insp = sass_verify.inspect_sass_binary(
+            self.td / "fake.cubin", sass_text_override=sass_txt, resource_text_override=res_txt,
+        )
+        by_arch = {f["arch"]: f["stack_bytes"] for f in insp["functions"]}
+        self.assertEqual(by_arch, {"sm_80": 128, "sm_89": 0}, insp["functions"])
+
+
+
+
 
 

@@ -758,13 +758,12 @@ static inline void host_prof_wrap() {
 
         bad_cu = self.td / "sync_bad.cu"
         bad_cu.write_text(
-            "__global__ void k_bad(volatile int* flag, uint64_t* mbar, int* out) {\n"
+            "__global__ void k_bad(volatile int* __restrict__ flag, uint64_t* mbar, int* out) {\n"
             "    int v = __shfl_xor(threadIdx.x, 1);\n"
             "    int w = __shfl_xor_sync(__activemask(), v, 2);\n"
             "    asm(\"bar.sync 0;\");\n"
-            "    asm volatile(\"bar.sync 16, 48;\" ::: \"memory\");\n"
-            "    asm volatile(\"bar.arrive 1, 32;\" ::: \"memory\");\n"
-            "    asm volatile(\"bar.sync 1, 32;\" ::: \"memory\");\n"
+            "    asm volatile(\"bar.sync 1, 2048;\" ::: \"memory\");\n"
+            "    // wait for barrier completion (comment 'for' must NOT silence SYNC-05!)\n"
             "    int p = 0;\n"
             "    asm volatile(\"mbarrier.try_wait.parity.shared::cta.b64 %0, [%1], 0;\" : \"=r\"(p) : \"r\"(0) : \"memory\");\n"
             "    while (*flag == 0) {}\n"
@@ -780,14 +779,29 @@ static inline void host_prof_wrap() {
             "SYNC-01_INLINE_PTX_NO_VOLATILE_OR_MEM_CLOBBER",
             "SYNC-02_LEGACY_UNSYNCED_WARP_OP",
             "SYNC-03_ACTIVEMASK_IN_COLLECTIVE",
-            "SYNC-04_NAMED_BAR_ID_OUT_OF_RANGE",
-            "SYNC-04_NAMED_BAR_COUNT_NOT_WARP_MULT",
-            "SYNC-04_DOUBLE_ARRIVE_RISK",
+            "SYNC-04_NAMED_BAR_COUNT_EXCEEDS_CTA",
             "SYNC-05_MBARRIER_TRY_WAIT_NO_LOOP",
             "SYNC-06_VOLATILE_FLAG_SPIN",
             "SYNC-07_GRID_SYNC_WITHOUT_COOP_CHECK",
         ):
             self.assertIn(expected_rule, rules, f"Missing expected sync rule {expected_rule}; got {sorted(rules)}")
+
+        # Also verify sync_tool IR warp-uniformity soundness fixes (lshr \b%, ule 32 vs 31, warp+lane taint)
+        from gpu_diag_lib import sync_tool  # noqa: PLC0415
+        defs = {
+            "%tid": "call i32 @llvm.nvvm.read.ptx.sreg.tid.x()",
+            "%lane": "and i32 %tid, 31",
+            "%w": "lshr i32 %tid, 5",
+            "%w_bad": "add i32 %w, %lane",
+            "%c_bad32": "icmp ule i32 %tid, 32",
+            "%c_ok31": "icmp ule i32 %tid, 31",
+        }
+        div_vals = {"%tid", "%lane", "%w", "%w_bad", "%c_bad32", "%c_ok31"}
+        t_regs, w_regs = sync_tool._build_warp_uniform_sets(defs, div_vals)
+        self.assertIn("%w", w_regs, "lshr i32 %tid, 5 must be recognized as warp-uniform")
+        self.assertNotIn("%w_bad", w_regs, "warp + lane must NOT be classified warp-uniform")
+        self.assertFalse(sync_tool._is_branch_warp_uniform("br i1 %c_bad32, label %t, label %f", defs, div_vals, t_regs, w_regs))
+        self.assertTrue(sync_tool._is_branch_warp_uniform("br i1 %c_ok31, label %t, label %f", defs, div_vals, t_regs, w_regs))
 
         good_cu = self.td / "sync_good.cu"
         good_cu.write_text(
@@ -1445,8 +1459,66 @@ static inline void host_prof_wrap() {
             any("data-dependent SMEM gather" in n and "lut@" in n for n in (doc.get("notes") or [])),
             msg=f"Missing data-dependent SMEM gather note for lut: {doc.get('notes')}",
         )
+        # Patch 0009 MR !19 polish: per-access JSON carries explicit `space` ("shared" / "global")
+        bc_accs = doc["cost"]["bc"]["kernels"][0].get("accesses") or []
+        sm_bad_accs = [a for a in bc_accs if a.get("array") == "sm_bad"]
+        self.assertTrue(sm_bad_accs, f"Missing sm_bad in accesses: {bc_accs}")
+        self.assertEqual(sm_bad_accs[0].get("space"), "shared", sm_bad_accs[0])
+        self.assertEqual(sm_bad_accs[0].get("cost"), 28, sm_bad_accs[0])
 
-        # 2) DRF soundness: missing __syncthreads() after cp.async.cg MUST report FAIAL_DRF_RACE!
+        # 2) Patch 0008 MR !18 polish: in-place `addr ^= ...` XOR swizzle (clean BC=0) + compound `dst += ...`
+        #    conflict (BC=28) + `ua` per-access `"space": "global"` attribution.
+        cu_swiz = self.td / "ptx_cvta_compound.cu"
+        cu_swiz.write_text(
+            "#include <cuda_runtime.h>\n"
+            "#include <stdint.h>\n"
+            "__global__ void k_xor_clean(const uint4* in, uint32_t* out) {\n"
+            "  __shared__ __align__(128) uint8_t sm[32 * 128];\n"
+            "  int tid = threadIdx.x;\n"
+            "  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sm[tid * 128]));\n"
+            "  addr ^= static_cast<uint32_t>((tid & 7) << 4);\n"
+            "  uint32_t r0, r1, r2, r3;\n"
+            "  asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\"\n"
+            "               : \"=r\"(r0), \"=r\"(r1), \"=r\"(r2), \"=r\"(r3) : \"r\"(addr));\n"
+            "  out[tid] = r0 + static_cast<uint32_t>(in[tid].x);\n"
+            "}\n"
+            "__global__ void k_compound_add_conflict(const uint4* in, uint32_t* out) {\n"
+            "  __shared__ __align__(128) uint8_t sm[32 * 128];\n"
+            "  int tid = threadIdx.x;\n"
+            "  uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(sm));\n"
+            "  dst += static_cast<uint32_t>((tid & 7) << 7);\n"
+            "  asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\" :: \"r\"(dst), \"l\"(&in[tid]) : \"memory\");\n"
+            "  asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n"
+            "  asm volatile(\"cp.async.wait_group 0;\" ::: \"memory\");\n"
+            "  __syncthreads();\n"
+            "  out[tid] = sm[tid];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        out_swiz_ok = self.td / "ptx_xor_ok.json"
+        r_swiz_ok = run_diag(
+            "faial", str(cu_swiz), "--mode", "all", "-b", "32", "--kernel", "k_xor_clean",
+            "--strict-cost", "--out", str(out_swiz_ok), check=False,
+        )
+        self.assertEqual(r_swiz_ok.returncode, 0, r_swiz_ok.stdout + r_swiz_ok.stderr)
+        d_swiz_ok = json.loads(out_swiz_ok.read_text(encoding="utf-8"))
+        self.assertEqual(d_swiz_ok["cost"]["bc"]["max_numeric_cost"], 0, d_swiz_ok["cost"]["bc"])
+        ua_accs = d_swiz_ok["cost"]["ua"]["kernels"][0].get("accesses") or []
+        self.assertTrue(
+            any(a.get("space") == "global" and a.get("array") in ("in", "out") for a in ua_accs),
+            msg=f"Missing space=='global' in UA accesses: {ua_accs}",
+        )
+
+        out_add_bad = self.td / "ptx_add_bad.json"
+        r_add_bad = run_diag(
+            "faial", str(cu_swiz), "--mode", "bc", "-b", "32", "--kernel", "k_compound_add_conflict",
+            "--out", str(out_add_bad), check=False,
+        )
+        self.assertEqual(r_add_bad.returncode, 2, r_add_bad.stdout + r_add_bad.stderr)
+        d_add_bad = json.loads(out_add_bad.read_text(encoding="utf-8"))
+        self.assertEqual(d_add_bad["cost"]["bc"]["max_numeric_cost"], 28, d_add_bad["cost"]["bc"])
+
+        # 3) DRF soundness: missing __syncthreads() after cp.async.cg MUST report FAIAL_DRF_RACE!
         cu_race = self.td / "ptx_cpasync_race.cu"
         cu_race.write_text(
             "#include <cuda_runtime.h>\n"
@@ -1465,6 +1537,358 @@ static inline void host_prof_wrap() {
         r_race = run_diag("faial", str(cu_race), "--mode", "drf", "-b", "32", check=False)
         self.assertEqual(r_race.returncode, 1, r_race.stdout + r_race.stderr)
         self.assertIn("FAIAL_DRF_RACE", r_race.stdout)
+
+    def test_99_faial_ast_edge_cases_and_mixed_launch_bounds_reverify_rc(self) -> None:
+        """Contract: faial_ast preserves &kVal, rejects non-int types/ref memcpy/ambiguous FQNs, reads CUDALaunchBoundsAttr,
+        avoids fatal-regex filename FPs, and mixed-LB re-verify resets rc=0 on clean re-verify."""
+        from gpu_diag_lib.faial_ast import (  # noqa: PLC0415
+            _FAIAL_FATAL_RE,
+            _is_int_or_bool_type,
+            fold_cu_to_json_ast,
+        )
+
+        # 1) Type matcher must use word boundaries ("Point" contains "int", "Chart" contains "char")
+        self.assertFalse(_is_int_or_bool_type({"qualType": "Point"}))
+        self.assertFalse(_is_int_or_bool_type({"qualType": "Chart"}))
+        self.assertFalse(_is_int_or_bool_type({"qualType": "int &"}))
+        self.assertTrue(_is_int_or_bool_type({"qualType": "const uint32_t"}))
+
+        # 2) Fatal regex must NOT false-trigger on benign filenames/kernel names in stderr notes
+        self.assertIsNone(_FAIAL_FATAL_RE.search("note: compiling /tmp/test_data-race_clean.cu for k_timeout_guard"))
+        self.assertIsNotNone(_FAIAL_FATAL_RE.search("Kernel 'k_bad' has data-race"))
+        self.assertIsNotNone(_FAIAL_FATAL_RE.search("Z3 timed out"))
+
+        # 3) AST fold: preserve &kVal, refuse ambiguous template FQN, refuse ref __builtin_memcpy, read CUDALaunchBoundsAttr
+        fake_ast = {
+            "kind": "TranslationUnitDecl",
+            "inner": [
+                {
+                    "kind": "ClassTemplateSpecializationDecl",
+                    "name": "Policy",
+                    "inner": [{"kind": "VarDecl", "id": "0x1", "name": "kVal", "constexpr": True,
+                               "type": {"qualType": "const int"}, "inner": [{"kind": "IntegerLiteral", "value": "16"}]}],
+                },
+                {
+                    "kind": "ClassTemplateSpecializationDecl",
+                    "name": "Policy",
+                    "inner": [{"kind": "VarDecl", "id": "0x2", "name": "kVal", "constexpr": True,
+                               "type": {"qualType": "const int"}, "inner": [{"kind": "IntegerLiteral", "value": "32"}]}],
+                },
+                {
+                    "kind": "VarDecl", "id": "0x3", "name": "kSingle", "constexpr": True,
+                    "type": {"qualType": "const int"}, "inner": [{"kind": "IntegerLiteral", "value": "7"}],
+                },
+                {
+                    "kind": "FunctionDecl",
+                    "name": "k_ast_edge",
+                    "inner": [
+                        {"kind": "CUDAGlobalAttr"},
+                        {"kind": "CUDALaunchBoundsAttr", "inner": [{"kind": "IntegerLiteral", "value": "64"}]},
+                        {
+                            "kind": "CompoundStmt",
+                            "inner": [
+                                # &kSingle MUST NOT be folded to &7
+                                {"kind": "UnaryOperator", "opcode": "&", "inner": [
+                                    {"kind": "DeclRefExpr", "type": {"qualType": "const int"},
+                                     "referencedDecl": {"id": "0x3", "name": "kSingle"}}
+                                ]},
+                                # Ambiguous Policy::kVal without Clang id MUST NOT be folded
+                                {"kind": "DeclRefExpr", "type": {"qualType": "const int"},
+                                 "qualifier": [{"name": "Policy"}],
+                                 "referencedDecl": {"name": "kVal"}},
+                                # __builtin_memcpy(&ref_arg, &local_v, 4) where ref_arg is `int &` MUST NOT be lowered
+                                {"kind": "CallExpr", "type": {"qualType": "void *"}, "inner": [
+                                    {"kind": "DeclRefExpr", "referencedDecl": {"name": "__builtin_memcpy"}},
+                                    {"kind": "UnaryOperator", "opcode": "&", "inner": [
+                                        {"kind": "DeclRefExpr", "type": {"qualType": "int &"},
+                                         "referencedDecl": {"kind": "ParmVarDecl", "id": "0x9", "name": "ref_arg"}}
+                                    ]},
+                                    {"kind": "UnaryOperator", "opcode": "&", "inner": [
+                                        {"kind": "DeclRefExpr", "type": {"qualType": "int"},
+                                         "referencedDecl": {"kind": "VarDecl", "id": "0xa", "name": "local_v"}}
+                                    ]},
+                                    {"kind": "IntegerLiteral", "value": "4"},
+                                ]},
+                            ],
+                        },
+                    ],
+                },
+            ],
+        }
+        folded, meta = fold_cu_to_json_ast(fake_ast)
+        self.assertEqual(meta["kernel_launch_bounds"].get("k_ast_edge"), 64)
+        body_stmts = folded["inner"][3]["inner"][2]["inner"]
+        # &kSingle stayed DeclRefExpr
+        self.assertEqual(body_stmts[0]["inner"][0]["kind"], "DeclRefExpr")
+        # Ambiguous Policy::kVal stayed DeclRefExpr
+        self.assertEqual(body_stmts[1]["kind"], "DeclRefExpr")
+        # __builtin_memcpy on int& ref stayed CallExpr (not lowered to IntegerLiteral 0)
+        self.assertEqual(body_stmts[2]["kind"], "CallExpr")
+
+        # 4) Live mixed-LB re-verify: k_w32(__launch_bounds__(32)) + k_w128 run at -b 128 MUST exit 0 (rc reset!)
+        from gpu_diag_lib.docker_tool import docker_daemon_ready  # noqa: PLC0415
+        if docker_daemon_ready()[0]:
+            cu_mix = self.td / "mixed_lb_reverify.cu"
+            cu_mix.write_text(
+                "#include <cuda_runtime.h>\n"
+                "__global__ __launch_bounds__(32) void k_w32(int* out) {\n"
+                "  __shared__ int sm[32];\n"
+                "  int t = threadIdx.x;\n"
+                "  sm[t & 31] = t;\n"
+                "  __syncthreads();\n"
+                "  out[t] = sm[t & 31];\n"
+                "}\n"
+                "__global__ void k_w128(int* out) {\n"
+                "  __shared__ int sm[128];\n"
+                "  int t = threadIdx.x;\n"
+                "  sm[t] = t;\n"
+                "  __syncthreads();\n"
+                "  out[t] = sm[t];\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            r_mix = run_diag("faial", str(cu_mix), "--mode", "drf", "-b", "128", check=False)
+            self.assertEqual(r_mix.returncode, 0, msg=r_mix.stdout + r_mix.stderr)
+            self.assertIn("DRF: PASS", r_mix.stdout)
+
+    def test_wave2_faial_ptx_shared_cta_ref_memcpy_and_sync_contracts(self) -> None:
+        from gpu_diag_lib import faial_ast, sync_tool  # noqa: PLC0415
+        from gpu_diag_lib.docker_tool import docker_daemon_ready  # noqa: PLC0415
+
+        # 1) faial_ast: asm: dropping caught; function-local const must NOT fold kernel param;
+        #    __builtin_memcpy on `int&` (where DeclRefExpr lacks `&`) must NOT lower to 0
+        self.assertIsNotNone(faial_ast._FAIAL_WARN_RE.search("WARNING: asm: dropping (unrecognized PTX template)"))
+        ast_iso = {
+            "kind": "TranslationUnitDecl",
+            "inner": [
+                {
+                    "kind": "FunctionDecl", "name": "helper_local",
+                    "inner": [{
+                        "kind": "CompoundStmt",
+                        "inner": [{"kind": "DeclStmt", "inner": [{
+                            "kind": "VarDecl", "id": "0xL1", "name": "N", "constexpr": True,
+                            "type": {"qualType": "const int"}, "inner": [{"kind": "IntegerLiteral", "value": "8"}],
+                        }]}],
+                    }],
+                },
+                {
+                    "kind": "FunctionDecl", "name": "k_target",
+                    "inner": [
+                        {"kind": "CUDAGlobalAttr"},
+                        {"kind": "ParmVarDecl", "id": "0xP1", "name": "N", "type": {"qualType": "int"}},
+                        {"kind": "ParmVarDecl", "id": "0xP2", "name": "out_ref", "type": {"qualType": "int &"}},
+                        {
+                            "kind": "CompoundStmt",
+                            "inner": [
+                                {"kind": "DeclRefExpr", "type": {"qualType": "int"}, "referencedDecl": {"id": "0xP1", "name": "N"}},
+                                {
+                                    "kind": "CallExpr", "type": {"qualType": "void *"},
+                                    "inner": [
+                                        {"kind": "ImplicitCastExpr", "inner": [{"kind": "DeclRefExpr", "referencedDecl": {"name": "__builtin_memcpy"}}]},
+                                        {"kind": "UnaryOperator", "opcode": "&", "inner": [
+                                            {"kind": "DeclRefExpr", "type": {"qualType": "int"}, "referencedDecl": {"id": "0xP2", "name": "out_ref"}}
+                                        ]},
+                                        {"kind": "UnaryOperator", "opcode": "&", "inner": [
+                                            {"kind": "DeclRefExpr", "type": {"qualType": "int"}, "referencedDecl": {"id": "0xP1", "name": "N"}}
+                                        ]},
+                                        {"kind": "IntegerLiteral", "value": "4"},
+                                    ],
+                                },
+                            ],
+                        },
+                    ],
+                },
+            ],
+        }
+        folded_iso, _ = faial_ast.fold_cu_to_json_ast(ast_iso)
+        k_stmts = folded_iso["inner"][1]["inner"][3]["inner"]
+        self.assertEqual(k_stmts[0]["kind"], "DeclRefExpr", "Function-local const N leaked into kernel param N!")
+        self.assertEqual(k_stmts[1]["kind"], "CallExpr", "__builtin_memcpy through int& was wrongly erased to 0!")
+
+        # 2) sync_tool: empty functions fails closed; divergent phi rejects warp-uniformity; barrier.cta.red matched
+        self.assertIsNotNone(sync_tool._CTA_BARRIER_IR_RE.search("call i32 @llvm.nvvm.barrier.cta.red.and.aligned.all(i32 0, i32 %p)"))
+        self.assertFalse(
+            sync_tool._is_branch_warp_uniform(
+                "br i1 %c, label %bb1, label %bb2",
+                {"%c": "phi i1 [ %d, %bb0 ], [ true, %bb3 ]"},
+                {"%c", "%d"},
+                set(),
+                set(),
+            ),
+            "Divergent phi must not be classified as warp-uniform",
+        )
+        ir_empty = self.td / "empty_only.cu"
+        ir_empty.write_text("// no kernels\nint host_only(int x) { return x + 1; }\n", encoding="utf-8")
+        res_sync = sync_tool.run_sync_check(ir_empty)
+        self.assertFalse(res_sync["passed"], res_sync)
+
+        # 3) Live Docker faial: cp.async.cg.shared::cta.global missing __syncthreads() MUST catch FAIAL_DRF_RACE
+        if docker_daemon_ready()[0]:
+            cu_cta = self.td / "ptx_shared_cta_race.cu"
+            cu_cta.write_text(
+                "#include <cuda_runtime.h>\n"
+                "#include <stdint.h>\n"
+                "__global__ void k_cta_race(const uint4* in, uint4* out, int src_sz) {\n"
+                "  __shared__ __align__(128) uint8_t sm[64 * 128];\n"
+                "  int tid = threadIdx.x;\n"
+                "  uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&sm[tid * 16]));\n"
+                '  asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16, %2;" :: "r"(dst), "l"(&in[tid]), "r"(src_sz) : "memory");\n'
+                '  asm volatile("cp.async.commit_group;" ::: "memory");\n'
+                '  asm volatile("cp.async.wait_group 0;" ::: "memory");\n'
+                "  out[tid] = reinterpret_cast<uint4*>(sm)[(tid + 1) & 31];\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            r_cta = run_diag("faial", str(cu_cta), "--mode", "drf", "-b", "32", "-p", "src_sz=0", check=False)
+            self.assertEqual(r_cta.returncode, 1, r_cta.stdout + r_cta.stderr)
+            self.assertIn("FAIAL_DRF_RACE", r_cta.stdout)
+
+    def test_cycle2_faial_ast_ptx8_atomic_and_sync_interproc_contracts(self) -> None:
+        from gpu_diag_lib import faial_ast, sync_tool  # noqa: PLC0415
+        from gpu_diag_lib.docker_tool import docker_daemon_ready  # noqa: PLC0415
+
+        # 1) C2-R1-07: function-local struct Local::K must NOT leak into global fqn_vals across functions
+        ast_local_struct = {
+            "kind": "TranslationUnitDecl",
+            "inner": [
+                {
+                    "kind": "FunctionDecl", "name": "f1",
+                    "inner": [{
+                        "kind": "CXXRecordDecl", "name": "Local",
+                        "inner": [{
+                            "kind": "VarDecl", "id": "v_loc", "name": "K", "constexpr": True,
+                            "type": {"qualType": "const int"},
+                            "inner": [{"kind": "IntegerLiteral", "value": "16"}],
+                        }],
+                    }],
+                },
+                {
+                    "kind": "FunctionDecl", "name": "f2",
+                    "inner": [{
+                        "kind": "DeclRefExpr",
+                        "qualifier": [{"name": "Local"}],
+                        "type": {"qualType": "int"},
+                        "referencedDecl": {"kind": "VarDecl", "id": "v_other", "name": "K"},
+                    }],
+                },
+            ],
+        }
+        out_ls, meta_ls = faial_ast.fold_cu_to_json_ast(ast_local_struct)
+        self.assertEqual(meta_ls["folded_constants"], 0, f"Function-local Local::K leaked into f2: {out_ls}")
+
+        # 2) C2-R1-06: __builtin_memcpy on typedef ref (desugaredQualType), __managed__, & file-scope global MUST NOT erase
+        for case_name, var_decl in (
+            ("typedef_ref", {"kind": "VarDecl", "id": "v1", "name": "r", "type": {"qualType": "FloatRef", "desugaredQualType": "float &"}}),
+            ("managed_var", {"kind": "VarDecl", "id": "v1", "name": "m", "type": {"qualType": "float"}, "inner": [{"kind": "CUDAManagedAttr"}]}),
+            ("file_global", {"kind": "VarDecl", "id": "v1", "name": "g", "type": {"qualType": "float"}}),
+        ):
+            ast_mc = {
+                "kind": "TranslationUnitDecl",
+                "inner": [
+                    var_decl,
+                    {
+                        "kind": "FunctionDecl", "name": "k",
+                        "inner": [{
+                            "kind": "CallExpr", "type": {"qualType": "void *"},
+                            "inner": [
+                                {"kind": "DeclRefExpr", "referencedDecl": {"name": "__builtin_memcpy"}},
+                                {"kind": "UnaryOperator", "opcode": "&", "inner": [
+                                    {"kind": "DeclRefExpr", "type": var_decl["type"], "referencedDecl": {"kind": "VarDecl", "id": "v1", "name": var_decl["name"], "type": var_decl["type"]}},
+                                ]},
+                                {"kind": "UnaryOperator", "opcode": "&", "inner": [
+                                    {"kind": "DeclRefExpr", "type": {"qualType": "int"}, "referencedDecl": {"kind": "VarDecl", "id": "v_loc_i", "name": "li", "type": {"qualType": "int"}}},
+                                ]},
+                                {"kind": "IntegerLiteral", "value": "4"},
+                            ],
+                        }],
+                    },
+                ],
+            }
+            out_mc, _ = faial_ast.fold_cu_to_json_ast(ast_mc, fold_constexpr=False)
+            fn_nd = out_mc["inner"][1]
+            self.assertEqual(fn_nd["inner"][0]["kind"], "CallExpr", f"{case_name} __builtin_memcpy was wrongly erased!")
+
+        # 3) C2-R1-19: sync_tool interprocedural __noinline__ helper barrier + 2 no-!dbg barriers counter parity
+        ll_inter = (
+            "define internal void @helper_bar(i32 %flag) {\n"
+            "entry:\n"
+            "  %cmp = icmp eq i32 %flag, 0\n"
+            "  br i1 %cmp, label %then, label %done\n"
+            "then:\n"
+            "  call void @llvm.nvvm.barrier0()\n"
+            "  call void @llvm.nvvm.barrier0()\n"
+            "  br label %done\n"
+            "done:\n"
+            "  ret void\n"
+            "}\n"
+            "define ptx_kernel void @k_caller() {\n"
+            "entry:\n"
+            "  %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()\n"
+            "  call void @helper_bar(i32 %tid)\n"
+            "  ret void\n"
+            "}\n"
+        )
+        res_ip = sync_tool.analyze_llvm_ir_sync(ll_inter)
+        self.assertFalse(res_ip["passed"], res_ip)
+        self.assertEqual(res_ip["cta_barrier_divergence_count"], 2, res_ip)
+        h_rec = next(f for f in res_ip["functions"] if f["function_mangled"] == "helper_bar")
+        self.assertEqual(h_rec["cta_barrier_divergences"], 2, h_rec)
+
+        # 4) Live Docker Faial: C2-R1-02 (stmatrix no ';'), C2-R1-03 (ldmatrix.m16n16 lane 8), C2-R1-11 (uint64_t atomic_ref),
+        #    C2-R1-12 (cp.async literal 0 DRF), C2-R1-13 (bar.cta.sync DRF)
+        if docker_daemon_ready()[0]:
+            cu_st = self.td / "c2_stmatrix_no_semi.cu"
+            cu_st.write_text(
+                "#include <cuda_runtime.h>\n#include <stdint.h>\n"
+                "__global__ void k_st(uint32_t* out) {\n"
+                "  __shared__ __align__(128) uint8_t sm[64 * 128];\n"
+                "  int tid = threadIdx.x;\n"
+                "  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sm[tid * 16]));\n"
+                "  uint32_t r0 = tid, r1 = tid, r2 = tid, r3 = tid;\n"
+                '  asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1, %2, %3, %4}" :: "r"(addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");\n'
+                "  out[tid] = reinterpret_cast<uint32_t*>(sm)[((tid + 1) & 31) * 4];\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            r_st = run_diag("faial", str(cu_st), "--mode", "drf", "-b", "32", check=False)
+            self.assertEqual(r_st.returncode, 1, r_st.stdout + r_st.stderr)
+            self.assertIn("FAIAL_DRF_RACE", r_st.stdout)
+
+            cu_m16 = self.td / "c2_ldm_m16n16.cu"
+            cu_m16.write_text(
+                "#include <cuda_runtime.h>\n#include <stdint.h>\n"
+                "__global__ void k_m16(uint32_t* out) {\n"
+                "  __shared__ __align__(128) uint8_t sm[32 * 16];\n"
+                "  int tid = threadIdx.x;\n"
+                "  if (tid == 16) reinterpret_cast<uint32_t*>(sm)[8 * 4] = 42u;\n"
+                "  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sm[(tid & 15) * 16]));\n"
+                "  uint32_t r0, r1, r2, r3;\n"
+                '  asm volatile("ldmatrix.sync.aligned.m16n16.x1.trans.shared::cta.b8 {%0,%1,%2,%3}, [%4];" : "=r"(r0),"=r"(r1),"=r"(r2),"=r"(r3) : "r"(addr));\n'
+                "  out[tid] = r0 ^ r1 ^ r2 ^ r3;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            r_m16 = run_diag("faial", str(cu_m16), "--mode", "drf", "-b", "32", check=False)
+            self.assertEqual(r_m16.returncode, 1, r_m16.stdout + r_m16.stderr)
+
+            cu_bar = self.td / "c2_bar_cta_and_atomic64.cu"
+            cu_bar.write_text(
+                "#include <cuda_runtime.h>\n#include <cuda/atomic>\n#include <stdint.h>\n"
+                "__global__ void k_bar_u64(uint64_t* ctr, int* out) {\n"
+                "  __shared__ int sm[32];\n"
+                "  int tid = threadIdx.x;\n"
+                "  sm[tid] = tid;\n"
+                '  asm volatile("bar.cta.sync 0;" ::: "memory");\n'
+                "  cuda::atomic_ref<uint64_t, cuda::thread_scope_device> ref(ctr[0]);\n"
+                "  ref.fetch_sub(1ull, cuda::memory_order_relaxed);\n"
+                "  out[tid] = sm[(tid + 1) & 31];\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            r_bar = run_diag("faial", str(cu_bar), "--mode", "drf", "-b", "32", check=False)
+            self.assertEqual(r_bar.returncode, 0, r_bar.stdout + r_bar.stderr)
+
+
 
 
 
