@@ -5,7 +5,7 @@
 - **Backend:** `cuda`
 - **Verdict:** `WIN`
 - **Source:** `kb`
-- **Hook:** Rotating two `uint4` write halves across quarter-warps (`flip = ((lane >> 2) & 1) << 2`) eliminates 2-way `STS.128` SMEM bank conflicts on XOR-swizzled 128B tiles at `+0 B` SMEM (`ncu` store bank conflicts **`2,228,224 -> 1`**, **`1.68×` speedup** on `sm_89`); for `float2` (`STS.64`) epilogue buffers, classic `+1` (`stride=33`) padding **crashes with `CUDA_ERROR_MISALIGNED_ADDRESS`** — use `+2` (`stride=34`) or 16B-aligned `+8` (`stride=40`, **`3.87×` speedup** vs `stride=32`).
+- **Hook:** Rotating two `uint4` write halves across quarter-warps (`flip = ((lane >> 2) & 1) << 2`) eliminates 2-way `STS.128` SMEM bank conflicts on XOR-swizzled 128B tiles at `+0 B` SMEM (`ncu` store BC **`2,228,224 -> 1`**, **`1.68×` speedup**); for `float2` (`STS.64`) epilogues, `+1` (`stride=33`) crashes with `CUDA_ERROR_MISALIGNED_ADDRESS` — use `+2` (`34`) or `+8` (`40`, **`3.87×`**); for `cp.async` quantized KV staging, **splitting interleaved 17-chunk (`16 val + 1 scale`) loops into contiguous 16-val + 1-scale phases** cuts NCU L2 read sectors **`40,960 -> 34,816` (`-15.0%`, up to `1.53×` on strided KV)** and runs **`1.16×` faster** (`2.7 -> 2.3 us`).
 
 ## Mechanism & Math
 1. **Why XOR-swizzled tiles still suffer 2-way `STS.128` conflicts:**
@@ -17,6 +17,9 @@
    - A `[4][16][32]` float epilogue buffer written with `float2` (`STS.64`, 8 B = 2 banks/thread, half-warp = 16 lanes × 2 banks = 32 banks) puts adjacent rows `32` banks apart -> massive bank conflicts (`540.3 us`).
    - Applying the textbook scalar `+1` pad (`stride = 33` floats = `132 B`) makes every odd row **4-byte aligned, NOT 8-byte aligned**, causing immediate **`CUDA_ERROR_MISALIGNED_ADDRESS`** on `float2*` `STS.64`!
    - Padding by `+2` floats (`stride = 34`, `136 B`, 8B-aligned, `34 % 32 == 2`) or **`+8` floats (`stride = 40`, `160 B`, 16B-aligned for both `float2` `STS.64` AND `float4`/`uint4` `STS.128`, `40 % 32 == 8`)** makes `STS.64` conflict-free (`3.85–3.87×` faster).
+3. **Why interleaved 17-chunk (`16 val + 1 scale`) `cp.async` loops amplify L2 read sectors (`1.18×..1.53×`):**
+   - A flat loop `for (idx = tid; idx < 32 * 17; idx += blockDim.x)` branching `(idx % 17 < 16) ? &vals[...] : &scales[...]` mixes payload-tensor and scale-tensor addresses inside the same warp `cp.async.cg` wave, shattering 128 B coalescing.
+   - Splitting into Phase 1 (all `32 × 16` contiguous value chunks, 512 B/warp) followed by Phase 2 (all `32` contiguous scale chunks) drops `ncu` `lts__t_sectors_op_read.sum` **`40,960 -> 34,816` (`-15.0%`, up to `1.53×` on strided KV pages)** and cuts latency **`2.7 -> 2.3 us` (`1.16×`)** on `sm_89`.
 
 ## Actionable Rule
 1. Whenever a warp issues 2× `STS.128` per lane across a 128B (`8 × uint4`) XOR-swizzled tile with 4 lanes per row, flip the write order on odd rows (`qflip = ((lane >> 2) & 1) << 2`, `col_a = ((c ^ (r & 3)) + qflip) & 7`, `col_b = col_a ^ 4`). Costs `+0 B` SMEM and drops `STS.128` conflicts to 0.

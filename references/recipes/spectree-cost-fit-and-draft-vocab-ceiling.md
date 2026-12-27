@@ -41,4 +41,4 @@ Separately, truncating the draft vocabulary to a hardcoded subset (e.g., `32,768
 
 - Optimizing speculative tree topology at `4K` context can over-allocate tree nodes at `64K`, where KV-bandwidth and attention score compute steepen the slope $b$.
 - Hardcoded vocabulary caps often survive model swaps quietly, wasting acceptance rate on code, multilingual, or long-tail tokens without throwing errors.
-- Linear fits break at discrete GEMM tile or SMEM occupancy cliffs (e.g., `M=16 -> 24` jumping `+29%` round cost for `+14%` acceptance) and MoE active-expert union knees; pair with `speculative-tree-tile-cliff-and-marginal-survival-stop` and `moe-offload-mtp-union-and-layer-cache-allocation`.
+- Linear fits break at discrete GEMM tile or SMEM occupancy cliffs (e.g., `M=16 -> 24` jumping `+29%` round cost for `+14%` acceptance) and MoE active-expert union knees; pair with `speculative-tree-tile-cliff-and-marginal-survival-stop` and `moe-speculative-expert-budgeting-cache-aware-pruning-and-skew-entropy`.

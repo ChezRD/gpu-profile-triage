@@ -18,7 +18,7 @@ avoid_when:
 # `ptxas 13+` `WARPSYNC + SHFL` Trampoline Outlining & `STL`/`LDL.LU` Spill Trap
 
 ## Summary
-On `sm_80..sm_89`, `ptxas 13+` outlines warp shuffles (`shfl.sync.{idx,up,bfly}`) placed **inside divergent control flow** into shared intra-kernel trampolines (`CALL.REL.NOINC -> WARPSYNC + SHFL + RET.REL.NODEC`) — **even when written as non-volatile inline PTX `asm("shfl.sync...")` and even with a constant `0xFFFFFFFFu` mask**. Under register pressure (`maxrregcount` or large live state) combined with aggressive `#pragma unroll`, `ptxas` inserts **`STL [R1+off], R0` before `WARPSYNC + SHFL` and `LDL.LU R0, [R1+off]` before `RET.REL.NODEC`** inside the shared trampoline itself, turning hundreds or `1,000+` unrolled call sites into per-call local-memory spill+reload storms (`STL` + `LDL.LU` + `CALL`/`RET` overhead). Hoisting `shfl.sync` **outside** the divergent branch (uniform full-warp shuffle + predicated consumer `SEL`) eliminates `100%` of trampolines (`CALL=0, RET=0`) and shrinks `.text` by **`1.8x-3.3x`**.
+On `sm_80..sm_89`, `ptxas 13+` outlines warp shuffles (`shfl.sync.{idx,up,bfly}`) placed **inside divergent control flow** — OR called with a **lane-varying subgroup mask** (`0xFu << (lane & ~3u)`) — into shared `WARPSYNC` slowpath trampolines (`CALL.REL.NOINC -> WARPSYNC + SHFL + RET.REL.NODEC`, or `WARPSYNC.COLLECTIVE` on `sm_90+`/`sm_100+`). Under register pressure (`maxrregcount` or large live state) combined with `#pragma unroll`, `ptxas` inserts **`STL`/`LDL.LU` stack spills inside the shared trampoline**. Hoisting `shfl.sync` outside divergent branches (`CALL=0, RET=0`, `1.8x-3.3x` smaller `.text`), and gating converged full warps in sub-warp quant reductions via `if (__activemask() == 0xffffffffu)` -> constant `0xffffffffu` (`1.45x` faster on `sm_89`: `57.80 -> 39.98 us`, `17 -> 15` regs), eliminates `WARPSYNC` serialization completely.
 
 ## Mechanism & Measured Proof (`nvcc 13.5`, `cuobjdump -sass`)
 
@@ -45,6 +45,9 @@ Exact `sm_89` (`maxrregcount=40`, `nvcc 13.5`) SASS emitted for the shared Mode 
 /*57b0*/  RET.REL.NODEC R16 0x0 ;
 ```
 With `28` live accumulators (`96x` unroll, `maxrregcount=48`), divergent `shfl.sync.up` / `shfl.sync.idx` inflates kernel size `4000-4176` insns (`96 CALL`, `98-110 STL`), whereas the exact same `96x` unrolled uniform shuffle compiles to `2256` insns (`0 CALL`, `0 RET`, `1.8x` smaller; `480` vs `1576` insns = `3.3x` smaller when `maxrregcount` is unconstrained).
+
+### Lane-Varying Subgroup Mask (`0xFu << (lane & ~3u)`) Trap
+In 4-lane block-16/32 activation quantizers, passing a lane-varying mask `sfGroupMask = 0xFu << (lane & ~3u)` to `__shfl_xor_sync(sfGroupMask, v, 1|2)` defeats `ptxas`'s uniform-mask fast path on converged 32-lane warps (`mask != active_mask`), forcing `WARPSYNC` serialization. Because XOR `delta < k` never crosses aligned `k`-lane subgroups, guarding converged warps with `if (__activemask() == 0xffffffffu) { __shfl_xor_sync(0xffffffffu, ...); } else { __shfl_xor_sync(sfGroupMask, ...); }` lowers to `VOTEU.ANY + BRA.U` + direct `SHFL.BFLY`, speeding up `(256, 14336)` BF16 block-absmax quant **`1.446x`** on `sm_89 @ 2535 MHz` (`57.80 -> 39.98 us`, `17 -> 15` regs, `0 B` stack).
 
 ## What Does NOT Fix It (Verified Dead-Ends)
 1. **Switching `__shfl_*_sync` to non-volatile `asm("shfl.sync.idx.b32 ...")` or `asm("shfl.sync.up.b32 ...")`:** `ptxas 13+` outlines non-volatile inline PTX shuffles identically (`CALL=63..96`, `STL`+`LDL.LU` inside `RET.REL.NODEC`).

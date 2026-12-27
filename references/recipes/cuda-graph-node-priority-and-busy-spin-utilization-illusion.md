@@ -37,4 +37,5 @@
 
 ## Pitfalls
 - Passing `cudaGraphInstantiate` (legacy API without `WithFlags`) silently drops node priorities even when captured on high-priority streams.
+- **Ada (`sm_89`) bitwise repeatability trap:** With `cudaGraphInstantiateFlagUseNodePriority`, concurrent multi-stream graph branches can perturb cross-branch scheduling/accumulation order across repeated runs and emit **different greedy logits** on Ada (`sm_89`); re-instantiating the exact same graph with `flags = 0` restores `100%` bitwise repeatability. Keep `UseNodePriority` strictly off in deterministic/reproducible inference modes or whenever concurrent branches touch shared reduction/merge state!
 - On `sm_89` (34 SMs), launching a `34`-CTA polling consumer on `stream_b` before its producer launches on `stream_a` permanently deadlocks the GPU; always cap polling grids at `<= sm_count - producer_min_ctas` or launch producer first!

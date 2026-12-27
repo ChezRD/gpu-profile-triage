@@ -5,7 +5,7 @@
 - **Backend:** `cuda`
 - **Verdict:** `WIN`
 - **Source:** `core`
-- **Hook:** Four non-GEMM SMEM conflict eliminations verified on `sm_89`: Blelloch scan `CONFLICT_FREE_OFFSET(n) = n + (n >> 5)` cuts `909,568 -> 0` conflicts (`-45.5%` wavefronts), 32-bit transpose `+1` pad or `sm[y][x ^ y]` XOR accelerates `5.93x` (`58.24 -> 9.82 us`, `4.32M -> 0` BC), 64-bit `sm[16][17]` (`+8 B`) accelerates `5.33x` (`62.14 -> 11.65 us`, `4.18M -> 0` BC), and packing `LDS.S8` -> `LDS.32 + __dp4a` speeds up `3.17x` (`28.22 -> 8.90 us`).
+- **Hook:** Non-GEMM SMEM conflict & alignment eliminations verified on `sm_89`: Blelloch scan `CONFLICT_FREE_OFFSET(n)` (`909,568 -> 0` BC), 32-bit transpose `+1`/XOR (`5.93x`, `0` BC), 64-bit `sm[16][17]` (`5.33x`), `LDS.S8 -> LDS.32` (`3.17x`), **cross-half-warp `LDS.32` chunk swap** (`g >= 4` swaps `+16B/+0B` loads: `1,088 -> 0` BC at `+0 B` SMEM, `0` XOR), and **`static __shared__` misalignment fix** (`smem_shift(raw) = (0u - __cvta_generic_to_shared(raw)) & 31u` fixing `raw_mod32 = 16 -> 0` while guarding `sm_89`'s `101,376 B` cap).
 
 ## Mechanism & Math
 Every SMEM bank is `4 B` wide (`32` banks = `128 B` period). Non-GEMM kernels hit four distinct bank-conflict patterns, each with an exact closed-form cure:
@@ -35,6 +35,9 @@ Every SMEM bank is `4 B` wide (`32` banks = `128 B` period). Non-GEMM kernels hi
 4. **Byte-Wide (`int8_t` / `uint8_t`) `LDS.S8` / `STS.U8` -> Packed `LDS.32` / `LDS.128`:**
    - Reading individual bytes emits `LDS.S8`/`LDS.U8` (flagged by `gpu_diag.py audit` `AUDIT_SMEM_BYTE_WIDE_ACCESS` and `BAN-11`): adjacent lanes reading distinct byte offsets inside the same 4-byte word suffer up to 4-way sub-word serialization, and even conflict-free stride-4 byte reads issue **4x as many SMEM instructions and shared wavefronts** as a packed 32-bit word load.
    - **Fix:** Store and load `4 x int8` as `uint32_t` (`LDS.32` + `__dp4a` / `__byte_perm` `PRMT`) or `16 x int8` as `uint4` (`LDS.128`). For `<= 16`-entry LUTs, keep the table in warp registers (`__shfl_sync` / `PRMT`); for `64..256`-entry LUTs, widen to `__shared__ int32_t lut[256]` (`LDS.32`, `0` sub-word conflicts; broadcast hits to the same word cost `0` conflicts).
+5. **Cross-Half-Warp `LDS.32` Chunk Swap (`0` BC, `+0 B` SMEM, `0` XOR) & `static __shared__` 16 B Misalignment:**
+   - When 32 lanes (`g = lane >> 2`, `t = lane & 3`) read two `LDS.32` `m16n8k16` B-fragments across 8 tokens with an **8-bank (`32 B`) token stride**, `g` and `g + 4` collide 2-way on every `LDS.32`. Having lanes `sw = (g >= 4)` issue chunk 1 (`+16 B`) first and chunk 0 (`+0 B`) second, then swapping registers (`b0 = sw ? x1 : x0; b1 = sw ? x0 : x1;`), hits all 32 distinct banks (**`1,088 -> 0` NCU BC** at `+0 B` SMEM and `0` XOR ops).
+   - **Static + `extern __shared__` misalignment trap:** Declaring both small static `__shared__` state (`16 B`, e.g., `float red[4]`) and `extern __shared__ __align__(16) uint8_t smem_raw[]` places `smem_raw` at SMEM offset `16` (`raw_mod32 = 16`, straddling 32 B `cp.async` lines!). Fix via `smem_shift(raw) = (0u - (unsigned)__cvta_generic_to_shared(raw)) & 31u` (or `__align__(128)` / folding scalars into the dynamic struct), **never** adding `+16 B` unconditionally when `sizeof(S)` is already at `sm_89`'s `101,376 B` (`99 KiB`) cap (`cudaErrorInvalidValue`).
 
 ## Actionable Rule
 1. **Scan / tree reduction:** Wrap indices in `cfo(n) = n + (n >> 5u)` (or replace inner 5 stages with `__shfl_up_sync`/`__shfl_xor_sync`).
@@ -48,6 +51,7 @@ Every SMEM bank is `4 B` wide (`32` banks = `128 B` period). Non-GEMM kernels hi
   - **32-bit `32x32` transpose:** `k_transpose_naive` (`58.24 us`, `4,317,184` LD BC, `32.0w`, `MIO = 85.68x`) -> `k_transpose_pad1` (`9.82 us`, **`5.93x`**, `0` BC) and `k_transpose_xor` (`9.86 us`, **`5.91x`**, `0` BC, `0 B` extra SMEM).
   - **64-bit `16x16` transpose:** `k_u64_transpose_naive` (`62.14 us`, `4,177,920` LD BC, `sh_exc = 32.0w`) -> `k_u64_transpose_pad1` (`11.65 us`, **`5.33x`**, **`0` BC**, clean `nway = 2.0w` baseline).
   - **Byte-wide vs packed 32-bit SMEM:** `k_smem_byte_lds_s8` (`28.22 us`, `1,114,112` LD wavefronts) -> `k_smem_packed_lds32` (`8.90 us`, **`3.17x`**, `278,528` LD wavefronts, `4.0x` reduction).
+  - **Cross-half-warp `LDS.32` chunk swap & static SMEM shift (`ncu`, `nvcc 13.5`):** `k_lds32_halfwarp_swap<false>` (`1,088` LD BC) -> `<true>` (**`0` LD BC**, `+0 B` SMEM, `13` regs); `k_static_smem_shift` live probe confirms `raw_mod32 = 16 -> shift = 16 -> aligned_mod32 = 0`.
 - **Falsifier:** Confirm `l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum == 0` and `..._op_st.sum == 0` in `ncu`, plus `0` `LDS.S8`/`LDS.U8`/`STS.U8` in `gpu_diag.py audit`.
 
 ## Pitfalls

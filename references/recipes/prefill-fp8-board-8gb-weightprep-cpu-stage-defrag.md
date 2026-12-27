@@ -6,7 +6,7 @@ bottleneck: memory-capacity
 hardware: NVIDIA sm_120 (Blackwell 8 GB VRAM, OS/WSL2 shared-memory oversubscription)
 regime: dual-residency (BF16 decode + FP8 prefill) B=1 T=4096 prefill under captured graph replay on 8 GB VRAM
 verdict: WIN
-effect: Quantizing FP8 weights on GPU, staging outputs to host RAM, flushing allocator segments, and re-uploading contiguously eliminates a ~1.6 GB fragmentation tail (reserved 8502 -> 4978 MB, frag 24 MiB), recovering 9.65x prefill throughput (1166 -> 11,253 tok/s) with byte-identical FP8 weights.
+effect: On 8 GB VRAM GPUs with silent host-backed oversubscription (e.g. WSL2), flushing the caching allocator before graph-pool allocation drops reserved VRAM from 8.9-10.5 GB to 5.2 GB (preventing 25x PCIe-paging craters: ~322 -> ~10,566 tok/s), and staging GPU-quantized FP8 weights through host RAM before flushing eliminates the remaining ~1.6 GB pinned-segment fragmentation tail (reserved 8502 -> 4978 MB, frag 24 MiB -> 11,253 tok/s, 9.65x recovery, byte-identical weights; remaining gap vs native FP8 12,338 tok/s is dual-copy 5.3 vs 3.16 GB footprint).
 model-scope: hybrid linear-attention (GDN/SSM) + periodic full-attention decoder
 preconditions: Dual weight residency (BF16 + FP8) approaches physical VRAM limit (8 GB) where allocator fragmentation pushes reserved memory past physical capacity into PCIe paging; strict parity requires GPU-exact FP8 E4M3 rounding
 failure-modes: Quantizing weights on CPU to avoid GPU transients alters ~0.05% of FP8 E4M3 bytes (12,738/25M) and causes parity failures; calling allocator cache flush while persistent FP8 tensors sit interleaved inside transient segments fails to reclaim the ~1.6 GB tail; defragmentation cannot fix underlying dual-copy capacity footprint
@@ -26,6 +26,17 @@ Because a GPU caching allocator can only return a segment to the OS driver when 
 4. Upload all staged FP8 weights back to the GPU contiguously into a clean, unfragmented pool (`reserved = 4978 MB`, fragmentation tail `= 24 MiB`).
 
 Peak drops safely below physical VRAM, prefill recovers `9.65x` (`1166 -> 11,253 tok/s` same-session) and decode improves (`78 -> 87 tok/s`), while FP8 weight hashes remain 100% bitwise identical.
+
+### Footprint Roofline vs GEMM Compute Roofline (`sm_120` 8 GB, `T=4096`)
+
+| Configuration | Resident / Reserved VRAM | Warmed Prefill | Primary Bottleneck |
+| --- | ---: | ---: | --- |
+| Dual BF16 + FP8 (unflushed allocator) | `5.3 GB` (`8.9–10.5 GB` reserved) | `~322 tok/s` (`25x` crater) | Silent WSL2/OS PCIe paging |
+| Dual BF16 + FP8 (post-prep `empty_cache` flush only) | `5.3 GB` (`5.2–6.56 GB` reserved) | `~10,566 tok/s` (`1.24x` BF16) | `~1.6 GB` pinned-segment frag + dual footprint |
+| Dual BF16 + FP8 (GPU quant -> CPU stage -> flush -> contiguous upload) | `5.3 GB` (`4,978 MB` reserved, `24 MiB` frag) | **`11,253 tok/s`** | Dual-copy footprint (vs single-copy FP8) |
+| Native FP8-only weights (no BF16 copy) | `3.16 GB` | `~12,338 tok/s` | Fits with `> 3 GB` headroom |
+
+Microbenchmarks confirm row-wise FP8 GEMM already hits `1.5–2.45x` BF16; on 8 GB cards, adding extra dual-copy FP8 projections without dropping redundant BF16 copies pushes reserved memory back into bimodal PCIe oversubscription craters.
 
 ## Actionable Rule
 1. Whenever offline/load-time GPU weight quantization allocates large FP32/BF16 transients near a physical VRAM ceiling, never keep persistent quantized outputs on the GPU during the loop.

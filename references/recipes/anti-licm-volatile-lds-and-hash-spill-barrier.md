@@ -5,7 +5,7 @@
 - **Backend:** `cuda`
 - **Verdict:** `WIN`
 - **Source:** `kb`
-- **Hook:** When `ptxas` CSE/LICM hoists loop-invariant SMEM scalars (`float4` per-token parameters) or hash offsets across register-heavy phases (e.g., 64-reg recurrent state or trellis Viterbi), register pressure blows past 255 regs into local-memory `STL`/`LDL` spills; blocking hoisting with `asm volatile("ld.shared.v4.f32 ...")` (or `asm volatile("" : "+r"(x))`) slashes register usage **`255 -> 130` (`-125` regs)**, eliminates **`96 B` stack / `256 B` spills -> `0 B`**, and delivers a **`2.16×` speedup** (`122.04 -> 56.40 us`) on `sm_89`.
+- **Hook:** Six concrete `ptxas 12.8..13.5` register-spill triggers and surgical `0`-spill fixes verified on `sm_89`: (1) blocking CSE/LICM SMEM over-hoisting via `asm volatile("ld.shared.v4.f32 ...")` cuts **`255 -> 130` regs, `96 B -> 0 B` stack, `2.16×` faster** (`122.04 -> 56.40 us`); (2) returning `struct Acc` by value vs out-param `float acc[4][4]` eliminates **`20 STL + 20 LDL -> 0`**; (3) rolling in-place weight prefetch (`w[i]`) + post-MMA scale/`gsum` deferral (`-16` regs); (4) wave-outer vs block-outer MMA loop inversion (`2×` fewer temp accum GPRs); (5) `template<bool SplitScales>` isolating light paths from runtime branch register-file unioning; (6) `#pragma unroll 1` on runtime-bounded inner loops + zero-SMEM warp-shuffle `STG.E.128` epilogues.
 
 ## Mechanism & Math
 1. **The `ptxas` CSE/LICM over-hoisting trap:**
@@ -21,6 +21,12 @@
      ```
      (or `asm volatile("" : "+r"(offset));` for cheap loop-invariant ALU hash offsets) prevents `ptxas` from hoisting or CSE-merging the load across phases. Re-reading 16 B from broadcast/conflict-free SMEM costs `~20` cycles once per phase and frees `24..125` registers — keeping the 64-element state array 100% in GPRs (`0 B STACK`, `0 STL/LDL`).
 3. **Companion `sm_89` 100 KiB SMEM split-buffer pattern:** In chunked recurrent TC scans where full double-buffering exceeds `sm_89`'s `101,376 B` opt-in SMEM ceiling (`~125 KiB`), double-buffer only tensors needed through the final state update (`k/q`), single-buffer `v/T/P` (`~97.8 KiB`), and kick off `cp.async` for next-chunk `v/T/P` right after the mid-chunk `__syncthreads()` so DMA overlaps the state-update MMAs.
+4. **Five additional `ptxas 12.8..13.5` register-spill cliffs & zero-overhead rewrites:**
+   - **Out-param `float acc[NOCT][4]` aliasing -> return-by-value `struct Acc`:** Passing caller accumulator arrays by pointer/ref into a non-inlined helper forces `ptxas` to materialize them in local stack (`20 STL + 20 LDL` on `sm_89`); returning `struct Acc { float v[NOCT][4]; };` by value keeps every accumulator in GPRs (`0 STL, 0 LDL`).
+   - **Rolling in-place weight prefetch + post-MMA `gsum`/scale deferral (`-16` GPRs):** Inside multi-octet (`NOCT = 3..6`) `IMMA.16832.S8` loops, unpack `w[i]` once across all octets and immediately overwrite `w[i] = __ldg(...)` instead of double-buffering `w2[4]`; init `int32_t c[NOCT][4] = 0` and defer `ds_buf`/`gsum` loads strictly to post-MMA FP32 fold (split `NOCT = 8` into `2 × 4` passes to avoid the 64-accum-reg spill cliff).
+   - **Wave-outer vs block-outer MMA loop inversion (`2×` fewer temp accum GPRs):** Inverting `for (blk) { float t[k_mw][k_m][4]; for (mw)... }` to `for (mw) { load scales; for (blk) { float t[k_m][4]; ... } }` and recomputing `(lr, chunk)` from `lane` halves peak temp-accumulator GPRs.
+   - **`template <bool SplitScales>` vs runtime `if (w.scales != nullptr)`:** A runtime format branch inside a hot `dp4a` loop unions both register files for the entire kernel; lift it to `template <bool>`.
+   - **Ordered range check & `#pragma unroll 1`:** Use `(amax >= k_min) && (amax < __int_as_float(0x7F800000))` (`0` diffs incl. `NaN`/`±Inf`, avoids `LOP3` bitmask temps on CUDA 12.x; `nvcc 13.5` lowers both `isfinite` and ordered compare to `2× FSETP`), add `#pragma unroll 1` on runtime-bounded loops, and gather 4 contiguous rows/token via `__shfl_sync` into `float4` `STG.E.128` (`0 B` SMEM, `4×` fewer store sectors).
 
 ## Actionable Rule
 1. Whenever `gpu_diag.py ptxas-matrix` reports `STACK > 0` / `STL > 0` / `LDL > 0` or `REG` hitting `255` in a multi-phase kernel that holds a large register state array (`>= 32` accumulators) AND re-reads small SMEM tables or recomputable integer offsets across phases:
@@ -29,9 +35,10 @@
    - Re-verify with `gpu_diag.py ptxas-matrix` (`0 B STACK`, `0 spills`) and benchmark at pinned clocks.
 
 ## Verification & Falsifier
-- **Silicon probe (`RTX 4060 Ti sm_89 @ 2535 MHz`, `136 CTAs × 128t`, `__launch_bounds__(128, 2)`, 64 live FP32 accs + 48 `float4` SMEM scalars reused across 2 phases, `64` iters):**
-  - Plain C++ `s_sc[k]`: **`255` regs, `96 B` stack frame, `128 B` spill stores, `128 B` spill loads**, **`122.04 us`**.
-  - `asm volatile("ld.shared.v4.f32 ...")`: **`130` regs (`-125` regs!), `0 B` stack, `0 B` spill stores, `0 B` spill loads**, **`56.40 us` (`2.16×` speedup!)**.
+- **Silicon probe (`RTX 4060 Ti sm_89 @ 2535 MHz`, `nvcc 13.5`):**
+  - Anti-LICM (`136 CTAs × 128t`, `__launch_bounds__(128, 2)`, 64 live FP32 accs + 48 `float4` SMEM scalars): plain `s_sc[k]` -> **`255` regs, `96 B` stack, `256 B` spills, `122.04 us`**; `asm volatile("ld.shared.v4.f32 ...")` -> **`130` regs (`-125`), `0 B` stack/spills, `56.40 us` (`2.16×`)**.
+  - Out-param vs return-by-value (`cuobjdump -sass`): `k_acc_outparam(float acc[4][4])` -> **`20 STL + 20 LDL`**; `k_acc_retstruct() -> Acc4x4` -> **`0 STL, 0 LDL`**.
+  - Ordered range check vs `isfinite(x)`: **`0` parity diffs** across `{0, subnormal, normal, +Inf, -Inf, NaN}`.
 - **Falsifier:** If `ptxas` already compiles cleanly at `0 B STACK` and does not cross a register occupancy tier (e.g., stays at `<= 64` or `<= 128` regs), adding `asm volatile` SMEM re-reads increases `LDS` MIO traffic unnecessarily and can slightly regress throughput.
 
 ## Pitfalls

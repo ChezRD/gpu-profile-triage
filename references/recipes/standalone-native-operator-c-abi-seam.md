@@ -6,7 +6,7 @@ bottleneck: launch-overhead
 hardware: NVIDIA sm_100 (Blackwell)
 regime: prefill and decode (per-token independent fused add-RMSNorm, BF16)
 verdict: CONDITIONAL
-effect: Compiles a zero-JIT, framework-independent cubin-only C ABI add-RMSNorm shared library linked solely against libcudart/libc with bit-exact residual stream, ~1 BF16 ULP norm accuracy (1.56e-2 vs 6.25e-2, 4x tighter), and decode latency parity within <=1% (2.668->2.658 ms/tok at 4k, 2.808->2.807 at 8k).
+effect: Compiles zero-JIT, framework-independent cubin-only C ABI norm shared libraries (fused add-RMSNorm and zero-SMEM warp-per-head QK-Norm with strided 3-D QKV views) linked solely against libcudart/libc with bit-exact residual stream, <=1-2 BF16 ULP norm accuracy (1.56e-2 add-RMSNorm, 0.0 at N<=16 QK-Norm), and decode latency parity within <=1% (2.668->2.658 ms/tok).
 model-scope: dense GQA decoder
 preconditions: Fixed dtype/architecture target allowing precompiled SASS cubin embedding without runtime PTX JIT, per-token independent operator, caller passes raw device pointers/strides/stream across a C ABI seam, and first launch occurs during eager warmup before GPU graph capture.
 failure-modes: Linking host framework runtime symbols into the operator .so breaks standalone portability; issuing device allocations or host syncs inside the C entry point breaks GPU graph capture; triggering lazy CUDA module loading for the first time inside graph capture fails capture; assuming a prefill-wired seam improves decode latency when decode dispatches a different path.
@@ -22,6 +22,7 @@ Shipping hot GPU primitives (such as fused add-RMSNorm) as standalone precompile
 3. **BF16-rounded residual variance accumulation:** Independent fused add-RMSNorm kernels differ in FP32 warp-reduction order from third-party libraries and should be judged against an FP32/FP64 mathematical reference rather than bitwise against another kernel. Performing the residual add in BF16 (`r_bf16 = bf16(x + residual)`) and then accumulating the FP32 sum-of-squares over **`r_bf16`** (the exact tensor written back to memory) delivers:
    - **Bit-exact residual stream** (zero cross-layer residual drift).
    - **`~1` BF16 ULP normalized output** (`1.56e-2` max-abs vs `6.25e-2` for paths reducing pre-round FP32 sums—`4x` tighter accuracy) and decode latency within `<= 1%` (`2.668 -> 2.658 ms/tok` at 4k, `2.808 -> 2.807 ms/tok` at 8k).
+4. **Zero-SMEM warp-per-head QK-Norm variant (`head_dim <= 256`):** Assign one 32-lane warp to each `(token, head)` row (`head_dim / 32` BF16 elems/lane in registers, 5-stage `__shfl_down_sync` FP32 reduction, `0 B` SMEM, `0` `__syncthreads()`) behind a strided 3-D descriptor `{ptr, tokens, heads, head_dim, stride_t, stride_h}` operating in-place on packed QKV slices with zero copies (`<= 2` BF16 ULP: `0.0` at `N <= 16`, `3.125e-2` max at `N = 8192`, `~2.79 ms/tok` decode parity; always verify via `nsys` that the standalone op is not bypassed by a fused QK+RoPE path).
 
 ## Actionable Rule
 1. Compile standalone native CUDA operators as cubin-only `.so` binaries (`code=sm_XX`, `--cudart shared`) behind a flat C ABI (`device ptrs + strides + dims + dtype + cudaStream_t`) with an explicit arch and ABI-version handshake on load.
