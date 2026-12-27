@@ -65,7 +65,7 @@ Key execution rules (keep data in **registers → SMEM → L2**):
    - `FFN gate+up -> SiLU/GeLU(gate) * up -> quantize int8/int4` inside SMEM (with XOR swizzle `0` bank conflicts) -> `4×` less DRAM than `half*` intermediate. **Lower value epilogues cleanly:** IEEE `x/(1+exp(-x))` lowers to `~60` SASS ops, whereas the `tanh.approx` identity lowers to `~3` ops.
    - `down / o_proj / ssm_out -> coalesced SMEM transpose -> residual += out` directly into residual stream (`float*` or fixed-point `int32_t*` with `FP64`/`Ozaki-2` parity test) -> `0` temporary `d_res_h`.
    - `QKV projection -> per-group int8 + scale` directly into `conv1d` / `attn_prep`.
-   - `lm_head -> in-register FP32 argmax / top-k + LSE -> block reduce` (or certified `Q8` screen + exact survivor recheck) -> `0` materialized `[M, Vocab]` logits tensor (`30–40×` less DRAM).
+   - `lm_head -> in-register FP32 argmax / top-k + LSE -> block reduce` (or certified 4-bit `hi4` `IMMA` bit-plane screen + 8-group upward-rounded FP16 Cauchy-Schwarz + 1-warp Seed-Best exact pass -> `0.01%` survivors, `1.76×–1.79×` faster, `0` false negatives) -> `0` materialized `[M, Vocab]` logits tensor (`30–40×` less DRAM).
    - **Producer-grid & exactness discipline:** Fuse row-local glue on the **producer's grid** (grid-shrinking prologue folds regress); price fusion by the **producer's grid size** (dependent dispatch boundaries grow `0.7 -> 7.6 µs` with grid size). For bit-exact fusions, copy exact reference thread mapping, fold order, and FP contraction mode (scan PTX for `f32x2` `FFMA` re-fusion).
 2. **Fuse Pre-Ops & Normalization in 1 SMEM Pass:**
    - `RMSNorm + Hadamard/FWHT + Activation Quant (INT8/INT4)` in a single pass over SMEM/registers (`0` global round-trip between norm, rotation, and quant).
@@ -76,7 +76,7 @@ Key execution rules (keep data in **registers → SMEM → L2**):
    - Store KV quantized (`K5V5 hi4/lo1`, `K4V4`, `FP8 E4M3 + per-row FP32 scale`, or `Q8_0`; `0 FP16 KV` except sparse-MLA hybrids where KV is `< 150 MiB` and offers `0%` speed gain). Unpack KV to L2 once per layer in prefill and load into swizzled SMEM via `cp.async.ca.16`.
 4. **SMEM Discipline (Zero Bank Conflicts, Zero Spills, Static Coalescing Proofs):**
    - For resident quantized GEMM/GEMV weights (`W8A8`/`W4A8`/`W2A4`/`FP8`/`FP4`), prefer flat **`[K_bytes/16, N, 16 B]` (`FlatK16B`)**: linear SMEM `offset = ks * BN + row` gives mathematically **`0` weight bank conflicts** across ALL `(BM, BN, BK, STAGES, WARPS)` with **zero weight swizzle/padding** while serving BOTH `M=1` coalesced `dp4a` `WarpGemv` (`87.8%` peak) AND batched `IMMA` (`150.49 TOPS` on `sm_89`) from one buffer. Match activation `X`-tile XOR shifts strictly to row width (`32B -> r>>2`, `64B -> r>>1`, `128B -> r&7`), and prove 2D SMEM tiles conflict-free via `z3-layout` + `faial-cost --metric bc/ua`.
-   - Keep `<= 16 B` LUTs in warp registers (`__shfl_sync` / `__byte_perm`), `256`-entry LUTs in `__shared__ int32_t[256]` (preloaded once before K-loop, `0 BAR.SYNC` inside), never divergent `__constant__` LUTs; for multi-tile CTA FWHT (`kLanes > 32, kTiles < 16`), isolate tile syncs via named `bar.sync (tile+1), kLanes`.
+   - Keep `<= 16 B` LUTs in warp registers (`__shfl_sync` / inline PTX `prmt.b32` — **never** `__byte_perm` when relying on selector bit-3 sign-extension/zero-suppression, which strips bit 3 and corrupts `98.0%` of quads; 6-op `prmt.b32` + `lop3 0xf8` E2M1->`int8x4` hits `3,197 Gw/s`), `256`-entry LUTs in `__shared__ int32_t[256]` (preloaded once before K-loop, `0 BAR.SYNC` inside), never divergent `__constant__` LUTs; for `int8 -> fp16x2` boundaries use `__byte_perm(x ^ 0x80808080u, 0x64646464u)` + exact `__hsub2(1152)` + `__hmul2(scale)` (`1.96×` faster, `0 I2F` — never fuse into `HFMA2(bits, scale, -1152*scale)` which corrupts `256/256` values); for unaligned `34 B` `Q8_0` blocks avoid byte-wise `LDG.E.U8` loops (`2.18×` slower on L2-warm/batched loads vs planar `Q8_0P` `LDG.128` and `1.82×` slower vs aligned `u32+__funnelshift_r`); for multi-tile CTA FWHT (`kLanes > 32, kTiles < 16`), isolate tile syncs via named `bar.sync (tile+1), kLanes`.
    - Use multi-stage `cp.async` (`kStages >= 2`, guard `.L2::cache_hint` on `sm_90+` behind CUDA `>= 13.4` to avoid `ptxas` register misencoding; split bursts across sub-tiles so `mio_throttle <= 8%`), batch multi-key warp reductions on a shared XOR butterfly tree (`17` vs `40` shuffles for 8 keys), and never use runtime-indexed local arrays (`STACK == 0 B` always).
 
 ---
@@ -109,7 +109,7 @@ Before editing or certifying any attention decode/verify/MTP kernel, verify all 
 
 ## 4. Automated Recipe Lookup & Advisory
 
-Query all **383 curated `WIN`/`CONDITIONAL`/`ANTI` recipes** directly by operator, bottleneck, or profile manifest:
+Query curated `WIN`/`CONDITIONAL`/`ANTI` recipes directly by operator, bottleneck, or profile manifest:
 ```bash
 DIAG="<path-to-gpu-profile-triage>/scripts/gpu_diag.py"
 python3 "$DIAG" advise /tmp/diag_manifest.json --backend cuda

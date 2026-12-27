@@ -311,8 +311,14 @@ def _normalize_cuda_attrs_same_len(src: str) -> bytes:
 
 
 def _trim_ts_xml_doc(chunk: str) -> str:
-    """Strip any non-XML `tree-sitter` parse-error summary tail emitted after `</translation_unit>`."""
+    """Strip any non-XML `tree-sitter` parse-error summary tail emitted after the root closing tag."""
     s = chunk.strip()
+    m_open = re.match(r"^(?:<\?xml[^>]*\?>\s*)?<([A-Za-z_][A-Za-z0-9_:-]*)\b", s)
+    if m_open:
+        end_tag = f"</{m_open.group(1)}>"
+        idx = s.rfind(end_tag)
+        if idx != -1:
+            return s[: idx + len(end_tag)]
     end_tag = "</translation_unit>"
     idx = s.rfind(end_tag)
     if idx != -1:

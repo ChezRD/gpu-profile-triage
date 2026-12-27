@@ -1964,6 +1964,22 @@ __global__ void k_ozaki_good(const int* in, int* out) {
         self.assertTrue(any(e["buffer"] == "d_acc" and e["dtype"] == "half" for e in errs), errs)
         self.assertTrue(any(e["error_code"] == "FP_MAT_SMEM_HALF_OR_FP64" for e in errs), errs)
 
+    def test_cuda_ast_trims_trailing_stats_after_error_root_tag(self) -> None:
+        from gpu_diag_lib import cuda_ast  # noqa: PLC0415
+
+        xml_err_root = (
+            '<?xml version="1.0"?>\n'
+            '<ERROR srow="0" scol="0" erow="1" ecol="0">\n'
+            '  <comment srow="0" scol="0" erow="0" ecol="5">// ok</comment>\n'
+            '</ERROR>\n'
+            '/tmp/f0.cu\tParse:   23.23 ms\t  5842 bytes/ms\t(ERROR [0, 0] - [1, 0])\n'
+        )
+        trimmed = cuda_ast._trim_ts_xml_doc(xml_err_root)
+        self.assertTrue(trimmed.endswith("</ERROR>"), trimmed)
+        tu = cuda_ast._xml_to_parsed_tu("// ok\n", xml_err_root)
+        self.assertEqual(tu.masked_comments_only.strip(), "")
+
+
 
 
 
