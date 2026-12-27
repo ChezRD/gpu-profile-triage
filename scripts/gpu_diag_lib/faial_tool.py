@@ -1217,6 +1217,10 @@ def run_faial(
                         "elapsed_ms": elapsed_ms,
                     }
 
+        from .kb_routing import surface_kb_pairs_for_signals
+
+        faial_signals = [str(x) for x in failures] + [str(x) for x in cost_warnings]
+        kb_guidance = surface_kb_pairs_for_signals(faial_signals, max_pairs=4)
         return {
             "kind": "faial",
             "source": str(target.resolve()),
@@ -1237,6 +1241,7 @@ def run_faial(
             "warnings": all_warnings,
             "notes": all_notes,
             "failures": failures,
+            "kb_guidance": kb_guidance,
         }
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

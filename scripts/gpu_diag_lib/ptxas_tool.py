@@ -1050,6 +1050,17 @@ def run_ptxas_matrix(
                         "elapsed_ms": elapsed_ms,
                     })
 
+        from .kb_routing import surface_kb_pairs_for_signals
+
+        ptxas_signals: list[str] = []
+        for r in rows:
+            for v in (r.get("violations") or ()):
+                ptxas_signals.append(str(v))
+            for w in (r.get("icache_warnings") or ()):
+                ptxas_signals.append(str(w))
+            if int(r.get("regs") or 0) >= 240 and int(r.get("stack_bytes") or 0) > 0:
+                ptxas_signals.append("PTXAS_SPILL")
+        kb_guidance = surface_kb_pairs_for_signals(ptxas_signals, max_pairs=4)
         return {
             "kind": "ptxas_matrix",
             "source": str(source),
@@ -1059,6 +1070,7 @@ def run_ptxas_matrix(
             "row_count": len(rows),
             "rows": rows,
             "failures": failures,
+            "kb_guidance": kb_guidance,
         }
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

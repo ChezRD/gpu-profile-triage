@@ -470,6 +470,40 @@ def build_manifest(
                     ],
                 },
             )
+        div_ldc_warns = audit_data.get("divergent_ldc_warnings") or []
+        if div_ldc_warns:
+            ranked_ldc = [(*_match_nsys_hot(w), w) for w in div_ldc_warns]
+            ranked_ldc.sort(key=lambda x: (-x[1], -int(x[3].get("divergent_ldc_ops") or 0)))
+            hot_ldc = [x for x in ranked_ldc if x[1] > 0.0]
+            ldc_imp_ms = _dedup_hot_ms(hot_ldc)
+            sample_ldc = ", ".join(
+                f"{_compact_kname(_audit_display_name(w), 44)}(LDC[R*]={w['divergent_ldc_ops']})"
+                for _mk, _tms, _pct, w in (hot_ldc or ranked_ldc)[:5]
+            )
+            add(
+                "AUDIT_DIVERGENT_LDC",
+                "HIGH",
+                ldc_imp_ms,
+                f"Divergent constant-cache LDC c[bank][R*] ({len(div_ldc_warns)} kernel(s); 5.7x-11.0x slower on sm_89): {sample_ldc}",
+                {"kernels": [w for _mk, _tms, _pct, w in ranked_ldc[:15]], "hot_match_count": len(hot_ldc)},
+            )
+        hz_imma_warns = audit_data.get("half_zero_imma_k32_warnings") or []
+        if hz_imma_warns:
+            ranked_hz = [(*_match_nsys_hot(w), w) for w in hz_imma_warns]
+            ranked_hz.sort(key=lambda x: (-x[1], -int(x[3].get("half_zero_imma_k32_ops") or 0)))
+            hot_hz = [x for x in ranked_hz if x[1] > 0.0]
+            hz_imp_ms = _dedup_hot_ms(hot_hz)
+            sample_hz = ", ".join(
+                f"{_compact_kname(_audit_display_name(w), 44)}(hzK32={w['half_zero_imma_k32_ops']})"
+                for _mk, _tms, _pct, w in (hot_hz or ranked_hz)[:5]
+            )
+            add(
+                "AUDIT_HALF_ZERO_IMMA_K32",
+                "HIGH" if hot_hz else "MEDIUM",
+                hz_imp_ms,
+                f"Half-zeroed IMMA.16832 ({len(hz_imma_warns)} kernel(s); 2.30x slower vs native m16n8k16): {sample_hz}",
+                {"kernels": [w for _mk, _tms, _pct, w in ranked_hz[:15]], "hot_match_count": len(hot_hz)},
+            )
         smem_bw_warns = audit_data.get("smem_byte_wide_warnings") or []
         if smem_bw_warns:
             ranked_bw: list[tuple[str, float, float, dict[str, Any]]] = []

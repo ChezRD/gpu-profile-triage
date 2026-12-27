@@ -26,7 +26,7 @@ AI agents guess when optimizing CUDA kernels. They misread partial profiler tabl
 - **Clock-locked capture & parsing** — `nsys-capture` and `ncu-capture` lock GPU clocks, translate C++ template names, and derive exact warp-stall `%` on Nsight Compute 2025/2026.
 - **100% coverage gate** — `triage` groups every bottleneck into `F001..F0NN`; `check-coverage` blocks edits until every finding has a numeric disposition.
 - **SASS & Pure-INT auditing** — `audit` and `sass-verify` enforce 0 B stack spills, catch unintended FP32/FP16 global or SMEM materialization, and separate 64-bit pointer `IMAD.WIDE` from scalar math via CFG liveness.
-- **Formal & cross-arch proof** — `faial` proves data-race and bank-conflict freedom in a pooled Docker container; `ptxas-matrix` compiles across `sm_61..sm_121a`; `sanitize` runs all 4 `compute-sanitizer` tools.
+- **Formal, cross-arch proof & verified codegen** — `faial` proves data-race and bank-conflict freedom in a pooled Docker container; `ptxas-matrix` compiles across `sm_61..sm_121a`; `sanitize` runs all 4 `compute-sanitizer` tools; `codegen` synthesizes and auto-verifies target-SM `gemv`/`norm_quant`/`imma`/`attn_decode`/`moe_route`/`lm_head_screen` kernels from canonical templates.
 
 ## How It Works
 
@@ -128,13 +128,13 @@ python3 "$DIAG" docker prune   # remove managed images too
 ## CLI & Layout
 
 <details>
-<summary><b>Subcommands (31) &amp; Repository Layout</b></summary>
+<summary><b>Subcommands &amp; Repository Layout</b></summary>
 
 | Stage | Subcommands |
 | --- | --- |
 | **Environment & Capture** | `env-check`, `nsys-capture`, `ncu-capture`, `docker`, `cost-fit` |
 | **Analysis & Triage** | `nsys`, `ncu`, `sass-stalls`, `sass-conflicts`, `sass-inspect`, `triage`, `manifest`, `headroom`, `advise`, `scaffold-response`, `check-coverage`, `show` |
-| **Static & Formal Gates** | `audit`, `hygiene`, `sync-check`, `sass-verify`, `faial`, `ptxas-matrix`, `sanitize` |
+| **Static, Formal & Codegen** | `audit`, `hygiene`, `sync-check`, `sass-verify`, `faial`, `ptxas-matrix`, `sanitize`, `codegen` |
 | **KB & Proof** | `recipes`, `kb-lint`, `route-sim`, `diff`, `ablate`, `ledger`, `proof-packet` |
 
 ```text
@@ -144,6 +144,7 @@ gpu-profile-triage/
 ├── LICENSE             # MIT License
 ├── assets/             # Header banner & workflow diagram (SVG)
 ├── docker/             # Patched Faial (OCaml) + CUDA 12.4 / 13.4 Dockerfiles & shims
+├── templates/cuda/     # Canonical Policy-parameterized CUDA primitives & skeletons
 ├── references/         # Curated recipes, index, diagnosis matrix & lever tables
 └── scripts/            # gpu_diag.py, agy_triage_guard.py, gpu_diag_lib/, tests/
 ```

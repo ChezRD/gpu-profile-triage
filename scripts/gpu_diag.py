@@ -24,6 +24,7 @@ from gpu_diag_lib.cli_format import (  # noqa: E402
     _print_ablate,
     _print_advice,
     _print_audit_summary,
+    _print_codegen,
     _print_docker_report,
     _print_faial,
     _print_headroom,
@@ -46,6 +47,7 @@ from gpu_diag_lib.cli_format import (  # noqa: E402
     _write_json_with_hint,
 )
 from gpu_diag_lib.cli_parser import build_arg_parser  # noqa: E402
+from gpu_diag_lib.codegen_tool import run_codegen  # noqa: E402
 from gpu_diag_lib.cost_model import fit_cost_model, fit_cost_model_from_nsys  # noqa: E402
 from gpu_diag_lib.coverage_gate import check_coverage  # noqa: E402
 from gpu_diag_lib.diff_tool import diff_matrix, diff_reports  # noqa: E402
@@ -189,10 +191,13 @@ def _cmd_audit(args: Any, ap: Any) -> int:
     n_mufu = int(sm.get("mufu_offload_warning_count") or 0)
     n_mufu_hi = int(sm.get("mufu_offload_high_count") or 0)
     n_smem_bw = int(sm.get("smem_byte_wide_warning_count") or 0)
-    if (n_imad > 0 or n_mufu > 0 or n_smem_bw > 0) and not args.allow_warnings:
+    n_div_ldc = int(sm.get("divergent_ldc_warning_count") or 0)
+    n_hz_imma = int(sm.get("half_zero_imma_k32_warning_count") or 0)
+    if (n_imad > 0 or n_mufu > 0 or n_smem_bw > 0 or n_div_ldc > 0 or n_hz_imma > 0) and not args.allow_warnings:
         print(
-            f"EXIT 2 [AUDIT_WARNINGS]: imad_wide_hi={n_imad}, mufu_offload={n_mufu} (HIGH={n_mufu_hi}), smem_byte_wide={n_smem_bw} — "
-            "do NOT ignore! Inspect with `--full`, fix SASS (pack LDS.S8->LDS.32/128, F2IP/I2FP, +12582912.0f, tanh.approx, Cody-Waite, 0x7EF311C2u, 32-bit shift-mul) "
+            f"EXIT 2 [AUDIT_WARNINGS]: imad_wide_hi={n_imad}, mufu_offload={n_mufu} (HIGH={n_mufu_hi}), "
+            f"smem_byte_wide={n_smem_bw}, divergent_ldc={n_div_ldc}, half_zero_imma_k32={n_hz_imma} — "
+            "do NOT ignore! Inspect with `--full`, fix SASS (table16 PRMT LUT, native m16n8k16, pack LDS.S8->LDS.32/128, F2IP/I2FP, +12582912.0f, tanh.approx, Cody-Waite) "
             "or wire `--out` into `triage`/`check-coverage` (pass `--allow-warnings` ONLY after proving BW-bound/0-stall via NCU)."
         )
         return 2
@@ -506,12 +511,41 @@ def _cmd_proof_packet(args: Any, _ap: Any) -> int:
     return _emit(data, args.out, _print_proof_packet, full=args.full, rc=(1 if (args.strict and not data["passed"]) else 0))
 
 
+def _cmd_codegen(args: Any, _ap: Any) -> int:
+    try:
+        data = run_codegen(
+            op=args.op,
+            sm=args.sm,
+            quant=args.quant,
+            epilogue=args.epilogue,
+            m_dim=args.m_dim,
+            n_dim=args.n_dim,
+            k_dim=args.k_dim,
+            head_dim=args.head_dim,
+            top_k=args.top_k,
+            max_regs=args.max_regs,
+            threads=args.threads,
+            max_smem_kb=args.max_smem_kb,
+            min_ctas=args.min_ctas,
+            kernel_name=args.name,
+            out_path=args.out,
+            standalone=not args.include_mode,
+            verify=not args.no_verify,
+            max_candidates=args.max_candidates,
+        )
+    except ValueError as exc:
+        print(f"[gpu_diag] CODEGEN ERROR: {exc}", file=sys.stderr)
+        return 1
+    return _emit(data, args.json_out, _print_codegen, as_json=args.as_json, full=args.full, rc=(0 if data["passed"] else 1))
+
+
 _HANDLERS: dict[str, Callable[[Any, Any], int]] = {
     "nsys": _cmd_nsys,
     "ncu": _cmd_ncu,
     "nsys-capture": _cmd_nsys_capture,
     "ncu-capture": _cmd_ncu_capture,
     "audit": _cmd_audit,
+    "codegen": _cmd_codegen,
     "sass-stalls": _cmd_sass_stalls,
     "sass-conflicts": _cmd_sass_stalls,
     "faial": _cmd_faial,

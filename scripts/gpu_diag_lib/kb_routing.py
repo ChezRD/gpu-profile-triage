@@ -7,7 +7,164 @@ import re
 from typing import Any
 
 from .parsing import normalize_kernel_sig
-from .recipes_io import _backend_matches
+from .recipes_io import _backend_matches, load_recipe_index
+
+# Deterministic signal -> (ANTI trap, WIN replacement) KB pairs surfaced directly by hygiene/audit/ptxas/faial.
+SIGNAL_KB_PAIRS: dict[str, dict[str, str]] = {
+    "AUDIT_DIVERGENT_LDC": {
+        "anti": "unaligned-q8-byte-load-storm-and-byte-perm-bit3-anti",
+        "win": "byte-perm-16entry-register-lut-and-packed-3bit-sign-fold",
+    },
+    "AUDIT_HALF_ZERO_IMMA_K32": {
+        "anti": "split-k32-zero-half-mma-anti-and-adjacent-lane-half-load-prefetch",
+        "win": "byte-perm-16entry-register-lut-and-packed-3bit-sign-fold",
+    },
+    "SYNC-08_INLINE_PTX_MISSING_EARLY_CLOBBER": {
+        "anti": "inline-ptx-early-clobber-and-pdl-const-restrict-acqbulk-elimination",
+        "win": "ptx-memory-model-scopes-atomic-ref-mbarrier-and-cluster-sync",
+    },
+    "SYNC-09_PDL_CONST_RESTRICT_ACQBULK_ELISION": {
+        "anti": "inline-ptx-early-clobber-and-pdl-const-restrict-acqbulk-elimination",
+        "win": "ptx-memory-model-scopes-atomic-ref-mbarrier-and-cluster-sync",
+    },
+    "SYNC-06_RELAXED_SPIN_POLL": {
+        "anti": "cuda-graph-node-priority-and-busy-spin-utilization-illusion",
+        "win": "ptx-memory-model-scopes-atomic-ref-mbarrier-and-cluster-sync",
+    },
+    "SYNC-06_VOLATILE_FLAG_SPIN": {
+        "anti": "cuda-graph-node-priority-and-busy-spin-utilization-illusion",
+        "win": "ptx-memory-model-scopes-atomic-ref-mbarrier-and-cluster-sync",
+    },
+    "SYNC-01_INLINE_PTX_NO_VOLATILE_OR_MEM_CLOBBER": {
+        "anti": "inline-ptx-early-clobber-and-pdl-const-restrict-acqbulk-elimination",
+        "win": "ptx-memory-model-scopes-atomic-ref-mbarrier-and-cluster-sync",
+    },
+    "SYNC-03_ACTIVEMASK_IN_COLLECTIVE": {
+        "anti": "ptxas-warpsync-shfl-trampoline-outlining-and-stl-spill-trap",
+        "win": "cuda-syncthreads-syncwarp-its-and-named-barriers",
+    },
+    "SYNC-05_MBARRIER_TRY_WAIT_NO_LOOP": {
+        "anti": "ptxas-sm90-cp-async-cache-hint-and-tma-mispredication-traps",
+        "win": "ptx-memory-model-scopes-atomic-ref-mbarrier-and-cluster-sync",
+    },
+    "AUDIT_SPILL": {
+        "anti": "register-cached-radix-topk-1024t-rf-spill-and-8bank-hist",
+        "win": "anti-licm-volatile-lds-and-hash-spill-barrier",
+    },
+    "PTXAS_SPILL": {
+        "anti": "register-cached-radix-topk-1024t-rf-spill-and-8bank-hist",
+        "win": "anti-licm-volatile-lds-and-hash-spill-barrier",
+    },
+    "PTXAS_SHFL_TRAMPOLINE": {
+        "anti": "ptxas-warpsync-shfl-trampoline-outlining-and-stl-spill-trap",
+        "win": "multivalue-half-split-warp-butterfly-sum",
+    },
+    "PTXAS_ICACHE_BLOAT": {
+        "anti": "ptxas-warpsync-shfl-trampoline-outlining-and-stl-spill-trap",
+        "win": "pragma-unroll-sra-mlp-icache-rf-and-smem-rules",
+    },
+    "AUDIT_SMEM_BYTE_WIDE_ACCESS": {
+        "anti": "unaligned-q8-byte-load-storm-and-byte-perm-bit3-anti",
+        "win": "smem-bank-conflict-cookbook-scan-transpose-64b-and-byte-pack",
+    },
+    "AUDIT_SFU_MUFU_OFFLOAD": {
+        "anti": "imad-wide-hi-vs-ffma-int-pipe-tradeoff",
+        "win": "epilogue-transcendental-lowering",
+    },
+    "AUDIT_IMAD_WIDE_HI": {
+        "anti": "imad-wide-hi-vs-ffma-int-pipe-tradeoff",
+        "win": "ozaki2-crt-coprime-moduli-and-fma-magic-mod-reduction",
+    },
+    "AUDIT_HOST_POLLING_LOOP": {
+        "anti": "cuda-host-callback-lazy-worker-affinity-starvation",
+        "win": "host-usleep-polling-trap-and-cuda-event-or-mapped-wake",
+    },
+    "FP_MAT_VIOLATION": {
+        "anti": "prescaled-pow2-split-fp16-tc-and-nvfp4-scale-subnormal-cliff",
+        "win": "inplace-i32-to-f32-imma-epilogue-and-zero-vram-q8-repack",
+    },
+    "FAIAL_COST_BC_NONZERO": {
+        "anti": "register-cached-radix-topk-1024t-rf-spill-and-8bank-hist",
+        "win": "quarter-warp-flipped-sts128-and-stride40-epilogue",
+    },
+    "FAIAL_COST_UA_UNCOALESCED": {
+        "anti": "unaligned-q8-byte-load-storm-and-byte-perm-bit3-anti",
+        "win": "linearized-atomicmax-top2-and-preshuffled-imma-lmhead-screen",
+    },
+    "FAIAL_DRF_RACE": {
+        "anti": "cuda-graph-node-priority-and-busy-spin-utilization-illusion",
+        "win": "cuda-syncthreads-syncwarp-its-and-named-barriers",
+    },
+    "UNROLL_HAZARD": {
+        "anti": "ptxas-warpsync-shfl-trampoline-outlining-and-stl-spill-trap",
+        "win": "pragma-unroll-sra-mlp-icache-rf-and-smem-rules",
+    },
+}
+
+
+def surface_kb_pairs_for_signals(
+    signals: list[str],
+    *,
+    max_pairs: int = 4,
+    recipes: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Map triggered hygiene/audit/ptxas/faial defect signals to deduplicated ANTI+WIN KB pairs."""
+    if not signals:
+        return []
+    db = recipes if recipes is not None else load_recipe_index()
+    if not db:
+        return []
+    by_id = {r["id"]: r for r in db}
+    out: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for raw_sig in signals:
+        sig = str(raw_sig or "").strip()
+        if not sig:
+            continue
+        spec = SIGNAL_KB_PAIRS.get(sig)
+        if spec is None:
+            if sig.startswith("FP_MAT_") or sig.startswith("AUDIT_FP_MAT_"):
+                spec = SIGNAL_KB_PAIRS.get("FP_MAT_VIOLATION")
+            elif sig.startswith("UNROLL-"):
+                spec = SIGNAL_KB_PAIRS.get("UNROLL_HAZARD")
+            elif "SPILL" in sig or "STACK(" in sig or "REG_CAP" in sig:
+                spec = SIGNAL_KB_PAIRS.get("PTXAS_SPILL")
+            elif "SHFL_TRAMPOLINE" in sig:
+                spec = SIGNAL_KB_PAIRS.get("PTXAS_SHFL_TRAMPOLINE")
+            elif "ICACHE" in sig:
+                spec = SIGNAL_KB_PAIRS.get("PTXAS_ICACHE_BLOAT")
+            elif "SMEM_BANK" in sig or "BC_NONZERO" in sig:
+                spec = SIGNAL_KB_PAIRS.get("FAIAL_COST_BC_NONZERO")
+            elif "UA_UNCOALESCED" in sig:
+                spec = SIGNAL_KB_PAIRS.get("FAIAL_COST_UA_UNCOALESCED")
+            elif "DRF_RACE" in sig:
+                spec = SIGNAL_KB_PAIRS.get("FAIAL_DRF_RACE")
+        if not spec:
+            continue
+        anti_id = spec.get("anti", "")
+        win_id = spec.get("win", "")
+        pk = (anti_id, win_id)
+        if pk in seen_pairs:
+            continue
+        anti_r = by_id.get(anti_id) if anti_id else None
+        win_r = by_id.get(win_id) if win_id else None
+        if not anti_r and not win_r:
+            continue
+        seen_pairs.add(pk)
+        out.append({
+            "signal": sig,
+            "anti": (
+                {"id": anti_r["id"], "verdict": anti_r["verdict"], "hook": anti_r["hook"][:190]}
+                if anti_r else None
+            ),
+            "win": (
+                {"id": win_r["id"], "verdict": win_r["verdict"], "hook": win_r["hook"][:190]}
+                if win_r else None
+            ),
+        })
+        if len(out) >= max_pairs:
+            break
+    return out
 
 # Symmetric bottleneck synonym groups (auto-expanded bidirectionally).
 _BOTTLENECK_GROUPS: tuple[tuple[str, ...], ...] = (
@@ -158,6 +315,14 @@ def infer_finding_targets(finding: dict[str, Any]) -> tuple[set[str], set[str], 
         ops.update({"elementwise.epilogue", "cuda.kernel"})
         bns.add("compute-bound")
         kws.update({"imad", "ffma", "wide", "hi", "cycle", "int-pipe"})
+    elif cat == "AUDIT_DIVERGENT_LDC":
+        ops.update({"gemm.quant", "cuda.kernel"})
+        bns.update({"smem-bank-conflict", "compute-bound", "memory-latency"})
+        kws.update({"ldc", "lut", "table16", "prmt", "byte_perm", "constant"})
+    elif cat == "AUDIT_HALF_ZERO_IMMA_K32":
+        ops.update({"gemm.quant", "gemm.projection"})
+        bns.add("compute-bound")
+        kws.update({"m16n8k32", "m16n8k16", "scale", "imma", "split"})
     elif cat == "AUDIT_DEAD_CODE":
         ops.update({"campaign.method", "kernel.hygiene"})
         bns.update({"measurement", "dispatch-fallback"})

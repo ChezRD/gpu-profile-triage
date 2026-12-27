@@ -749,9 +749,21 @@ def _xml_to_parsed_tu(src: str, xml_str: str) -> ParsedCudaTU:
                 for ch in node
             )
             tpl = _extract_asm_template(_child_by_field(node, "assembly_code"), raw, line_starts)
+            out_el = _child_by_field(node, "output_operands")
+            in_el = _child_by_field(node, "input_operands")
             clob_el = _child_by_field(node, "clobbers")
+            outputs = _raw_slice(out_el, raw, line_starts) if out_el is not None else ""
+            inputs = _raw_slice(in_el, raw, line_starts) if in_el is not None else ""
             clob = _raw_slice(clob_el, raw, line_starts) if clob_el is not None else ""
-            asms.append({"line": sl, "is_volatile": is_vol, "template": tpl, "clobbers": clob, "in_loop": in_loop})
+            asms.append({
+                "line": sl,
+                "is_volatile": is_vol,
+                "template": tpl,
+                "outputs": outputs,
+                "inputs": inputs,
+                "clobbers": clob,
+                "in_loop": in_loop,
+            })
             return
         if tag == "assignment_expression":
             lhs = _child_by_field(node, "left")
@@ -1042,9 +1054,20 @@ def _xml_to_parsed_tu(src: str, xml_str: str) -> ParsedCudaTU:
             body = _child_by_field(node, "body")
             fn_name, nm_el, is_meth = _extract_func_name(decl_el, raw, line_starts)
             sl, el = _node_lines(node)
+            fn_params = _emit_func_params(decl_el)
             if "__global__" in quals and fn_name:
                 qname = "::".join([*ns_stack, fn_name]) if ns_stack else fn_name
-                globals_list.append({"name": fn_name, "qual_name": qname, "line": sl, "end_line": el})
+                cr_params = [
+                    p.name for p in fn_params
+                    if p.ptr_depth > 0 and p.is_pointee_const and p.is_restrict
+                ]
+                globals_list.append({
+                    "name": fn_name,
+                    "qual_name": qname,
+                    "line": sl,
+                    "end_line": el,
+                    "const_restrict_params": cr_params,
+                })
             elif (
                 at_free_scope and fn_name and nm_el is not None and body is not None
                 and not is_meth and "__global__" not in quals and "extern" not in quals
@@ -1064,7 +1087,7 @@ def _xml_to_parsed_tu(src: str, xml_str: str) -> ParsedCudaTU:
                 kind="function",
                 name=fn_name,
                 template_params=_emit_tparams(tpl_el),
-                params=_emit_func_params(decl_el),
+                params=fn_params,
                 line=sl,
             )
             if body is not None:

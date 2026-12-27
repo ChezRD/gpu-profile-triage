@@ -17,6 +17,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -1168,22 +1169,36 @@ def run_cuobjdump(
     """
     bin_resolved = Path(binary_path).resolve()
     host_bin = find_nvidia_bin_optional("cuobjdump")
+    target = "cuda-modern"
+    host_legacy_err: subprocess.CompletedProcess[str] | None = None
     if host_bin:
-        return run_cmd([host_bin, *flags, str(binary_path)], timeout=timeout)
+        host_res = run_cmd([host_bin, *flags, str(binary_path)], timeout=timeout)
+        if host_res.returncode == 0:
+            return host_res
+        combined = f"{host_res.stderr or ''}\n{host_res.stdout or ''}"
+        if re.search(r"CUDA architecture[^\n]*deprecated|SM[567]\d[^\n]*deprecated", combined, re.I):
+            target = "cuda-legacy"
+            host_legacy_err = host_res
+        else:
+            return host_res
 
     daemon_ok, daemon_err = docker_daemon_ready()
     if not daemon_ok:
+        if host_legacy_err is not None:
+            return host_legacy_err
         raise RuntimeError(
             "Missing NVIDIA binary 'cuobjdump' on host PATH/CUDA_HOME "
             f"and Docker fallback is unavailable: {daemon_err}"
         )
 
     eff_auto_build = auto_build_default() if auto_build is None else auto_build
-    target = "cuda-modern"
-    if not inspect_docker_image(CUDA_MODERN_IMAGE_DEFAULT)["present"] and not eff_auto_build:
+    img_default = CUDA_LEGACY_IMAGE_DEFAULT if target == "cuda-legacy" else CUDA_MODERN_IMAGE_DEFAULT
+    if not inspect_docker_image(img_default)["present"] and not eff_auto_build:
+        if host_legacy_err is not None:
+            return host_legacy_err
         raise RuntimeError(
-            f"Docker image `{CUDA_MODERN_IMAGE_DEFAULT}` is not built and `--no-auto-build` is set "
-            "(build with `gpu_diag.py docker build cuda-modern` or install host `cuobjdump`)."
+            f"Docker image `{img_default}` is not built and `--no-auto-build` is set "
+            f"(build with `gpu_diag.py docker build {target}` or install host `cuobjdump`)."
         )
 
     work_dir = Path(tempfile.mkdtemp(prefix="gd_cuobj_", dir=str(get_work_tmp_root())))

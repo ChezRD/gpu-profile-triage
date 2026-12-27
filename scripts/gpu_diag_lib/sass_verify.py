@@ -197,6 +197,18 @@ SASS_METHOD_SIGNATURES: dict[str, dict[str, Any]] = {
         "forbid_any": [r"\bF2I\b", r"\bI2F\b", r"\bF2F\b"],
         "note": "Zero scalar mio_pipe F2I/I2F/F2F conversions (use int_pipe F2IP/I2FP/F2FP or magic-bias FADD to avoid VQ_MUFU contention).",
     },
+    "pdl_wait": {
+        "require_any": [],
+        "require_all": [r"\bACQBULK\b"],
+        "forbid_any": [r"\bLDG\.E(?:\.[A-Z0-9_]+)*\.CONSTANT\b"],
+        "note": "Hopper+ sm_90 PDL `griddepcontrol.wait` MUST emit `ACQBULK` and avoid `LDG.E.CONSTANT` hoisting/elision caused by `const __restrict__` on dependent inputs before wait.",
+    },
+    "no_divergent_ldc": {
+        "require_any": [],
+        "require_all": [],
+        "forbid_any": [r"\bLDC(?:\.[A-Z0-9]+)*\b[^\n]*c\[[^\]]+\]\[\s*(?:[^\]]*\+\s*)?R\d+\b"],
+        "note": "Zero divergent constant-cache `LDC c[bank][R*]` lookups (11.0x slower than 4-word `table16` PRMT register LUT on sm_89).",
+    },
 }
 
 _FUNC_HDR_RE = re.compile(r"^\s*Function\s*:\s*(\S+)", re.M)

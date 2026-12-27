@@ -13,6 +13,7 @@ from .audit_fp import (
 from .audit_sass import _audit_sass_pipe_cycles
 from .docker_tool import run_cuobjdump
 from .cuda_ast import parse_cuda_source, prefetch_cuda_asts
+from .kb_routing import surface_kb_pairs_for_signals
 
 def _is_test_cuda_file(path: Path) -> bool:
     name = path.name.lower()
@@ -46,6 +47,8 @@ def audit_binary_and_sources(
         "imad_wide_hi_warnings": [],
         "mufu_offload_warnings": [],
         "smem_byte_wide_warnings": [],
+        "divergent_ldc_warnings": [],
+        "half_zero_imma_k32_warnings": [],
         "verified_smem_byte_wide": [],
         "source_fp_buffers": [],
         "source_smem_fp_scratch": [],
@@ -80,17 +83,19 @@ def audit_binary_and_sources(
                 if rec["stack"] > 0 or rec["local"] > 0:
                     out["binary_spills"].append(rec)
                 cur_func = None
-        sass_rows, imad_warns, mufu_warns, smem_bw_warns = _audit_sass_pipe_cycles(binary_path)
+        sass_rows, imad_warns, mufu_warns, smem_bw_warns, div_ldc_warns, hz_imma_warns = _audit_sass_pipe_cycles(binary_path)
         from .ptxas_tool import _demangle_symbols
         all_syms = [r["symbol"] for r in sass_rows] + [s["symbol"] for s in out["binary_spills"]]
         dmap = _demangle_symbols(all_syms)
-        for lst in (sass_rows, imad_warns, mufu_warns, smem_bw_warns, out["binary_spills"]):
+        for lst in (sass_rows, imad_warns, mufu_warns, smem_bw_warns, div_ldc_warns, hz_imma_warns, out["binary_spills"]):
             for item in lst:
                 item["display_name"] = dmap.get(item["symbol"], item["symbol"])
         out["sass_pipe_audit"] = sass_rows
         out["imad_wide_hi_warnings"] = imad_warns
         out["mufu_offload_warnings"] = mufu_warns
         out["smem_byte_wide_warnings"] = smem_bw_warns
+        out["divergent_ldc_warnings"] = div_ldc_warns
+        out["half_zero_imma_k32_warnings"] = hz_imma_warns
 
     if src_paths:
         files_seen: set[Path] = set()
@@ -265,9 +270,35 @@ def audit_binary_and_sources(
         "mufu_offload_warning_count": len(out["mufu_offload_warnings"]),
         "mufu_offload_high_count": sum(1 for w in out["mufu_offload_warnings"] if w.get("severity") == "HIGH"),
         "smem_byte_wide_warning_count": len(out["smem_byte_wide_warnings"]),
+        "divergent_ldc_warning_count": len(out["divergent_ldc_warnings"]),
+        "half_zero_imma_k32_warning_count": len(out["half_zero_imma_k32_warnings"]),
         "verified_smem_byte_wide_count": len(out["verified_smem_byte_wide"]),
-        "warning_count": len(out["imad_wide_hi_warnings"]) + len(out["mufu_offload_warnings"]) + len(out["smem_byte_wide_warnings"]),
+        "warning_count": (
+            len(out["imad_wide_hi_warnings"])
+            + len(out["mufu_offload_warnings"])
+            + len(out["smem_byte_wide_warnings"])
+            + len(out["divergent_ldc_warnings"])
+            + len(out["half_zero_imma_k32_warnings"])
+        ),
     }
+    audit_signals: list[str] = []
+    if out["binary_spills"]:
+        audit_signals.append("AUDIT_SPILL")
+    if out["divergent_ldc_warnings"]:
+        audit_signals.append("AUDIT_DIVERGENT_LDC")
+    if out["half_zero_imma_k32_warnings"]:
+        audit_signals.append("AUDIT_HALF_ZERO_IMMA_K32")
+    if out["smem_byte_wide_warnings"]:
+        audit_signals.append("AUDIT_SMEM_BYTE_WIDE_ACCESS")
+    if out["mufu_offload_warnings"]:
+        audit_signals.append("AUDIT_SFU_MUFU_OFFLOAD")
+    if out["imad_wide_hi_warnings"]:
+        audit_signals.append("AUDIT_IMAD_WIDE_HI")
+    if out["fp_materialization_errors"]:
+        audit_signals.append("FP_MAT_VIOLATION")
+    if out["host_polling_loops"]:
+        audit_signals.append("AUDIT_HOST_POLLING_LOOP")
+    out["kb_guidance"] = surface_kb_pairs_for_signals(audit_signals, max_pairs=5)
     return out
 
 

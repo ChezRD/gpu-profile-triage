@@ -126,6 +126,13 @@ _REQUIRED_BUNDLE_FILES = (
     "docker/Dockerfile.cuda-legacy",
     "docker/Dockerfile.cuda-modern",
     "docker/faial_shims/gpu_triage_cuda_shims.h",
+    "templates/cuda/arch_primitives.cuh",
+    "templates/cuda/skel_gemv_quant.cuh",
+    "templates/cuda/skel_norm_quant_epi.cuh",
+    "templates/cuda/skel_imma_gemm.cuh",
+    "templates/cuda/skel_attn_decode.cuh",
+    "templates/cuda/skel_moe_route.cuh",
+    "templates/cuda/skel_lm_head_screen.cuh",
 )
 
 _BANNED_LEAK_RE = re.compile(
@@ -506,6 +513,7 @@ def lint_kb(
         for sub_dir, exts in (
             (ref_dir, {".md", ".json"}),
             (skill_dir / "scripts", {".py"}),
+            (skill_dir / "templates", {".cu", ".cuh", ".h", ".hpp"}),
             (skill_dir / "docker", {".faial", ".cuda-legacy", ".cuda-modern", ".h", ".cuh", ".sh", ".patch", ""}),
         ):
             if not sub_dir.is_dir():

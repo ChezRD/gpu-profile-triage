@@ -33,6 +33,23 @@ def _print_more(total: int, shown: int, full: bool, label: str = "more; pass --f
         print(f"{indent}... (+{total - shown} {label})")
 
 
+def _print_kb_guidance(data: dict[str, Any], full: bool = False) -> None:
+    pairs = data.get("kb_guidance") or []
+    if not pairs:
+        return
+    lim = len(pairs) if full else 3
+    print("KB Guidance (ANTI+WIN pairs for triggered signals; read via `gpu_diag.py recipes --read <id>`):")
+    for p in pairs[:lim]:
+        sig = p.get("signal") or "?"
+        anti = p.get("anti")
+        win = p.get("win")
+        if anti:
+            print(f"  [KB ANTI] ({sig}) {anti['id']} — {anti['hook'][: (180 if full else 105)]}")
+        if win:
+            print(f"  [KB WIN ] ({sig}) {win['id']} — {win['hook'][: (180 if full else 105)]}")
+    _print_more(len(pairs), lim, full, "more KB guidance pair(s); pass --full")
+
+
 def _print_nsys_summary(data: dict[str, Any], top: int = 12, full: bool = False) -> None:
     g, s = data["gpu"], data["summary"]
     eff_top = 10_000 if full else top
@@ -223,7 +240,11 @@ def _print_audit_summary(data: dict[str, Any], top: int = 15, full: bool = False
     kpat = re.compile(kernel_regex) if kernel_regex else None
     raw_syms = [
         str(w.get("symbol") or "")
-        for sec in ("binary_spills", "sass_pipe_audit", "imad_wide_hi_warnings", "mufu_offload_warnings", "smem_byte_wide_warnings")
+        for sec in (
+            "binary_spills", "sass_pipe_audit", "imad_wide_hi_warnings",
+            "mufu_offload_warnings", "smem_byte_wide_warnings",
+            "divergent_ldc_warnings", "half_zero_imma_k32_warnings",
+        )
         for w in (data.get(sec) or [])
         if not w.get("display_name") and str(w.get("symbol") or "").startswith("_Z")
     ]
@@ -356,6 +377,24 @@ def _print_audit_summary(data: dict[str, Any], top: int = 15, full: bool = False
         _print_more(len(bwarns), lim, full)
         print("  FIX -> Pack 4x int8 into uint32_t (LDS.32 + PRMT/dp4a) or 16x int8 into uint4/LDSM.x4 (LDS.128) with XOR swizzle or +4B/+16B pad (or annotate proven regressions/cold repacks with `// SMEM_BYTE_WIDE_OK(reason=..., proof=<numeric >=20 chars>)`).")
 
+    lwarns = _filter_w("divergent_ldc_warnings")
+    if lwarns:
+        print(f"WARN [DIVERGENT_LDC] Divergent constant-cache LDC c[bank][R*] ({len(lwarns)} kernel(s); 5.7x-11.0x slower on sm_89):")
+        for w in lwarns[:lim]:
+            print(f"  {_kname(_w_name(w), full, 56)} | LDC[R*]={w['divergent_ldc_ops']}")
+        _print_more(len(lwarns), lim, full)
+        print("  FIX -> Replace <=16-entry __constant__ LUT with 4-word `table16` __byte_perm register LUT (0 LDC/SMEM) or 64..256-entry LUT with __shared__ int32_t lut[256].")
+
+    hzwarns = _filter_w("half_zero_imma_k32_warnings")
+    if hzwarns:
+        print(f"WARN [HALF_ZERO_IMMA_K32] Half-zeroed IMMA.16832 ({len(hzwarns)} kernel(s); wastes 2.30x TC cycles vs m16n8k16):")
+        for w in hzwarns[:lim]:
+            print(f"  {_kname(_w_name(w), full, 56)} | half_zero_K32={w['half_zero_imma_k32_ops']}")
+        _print_more(len(hzwarns), lim, full)
+        print("  FIX -> Replace half-zeroed mma.m16n8k32 with native mma.sync.aligned.m16n8k16 (2.30x faster, -8 regs).")
+
+    _print_kb_guidance(data, full=full)
+
     if full:
         pipe_rows = _filter_w("sass_pipe_audit")
         if pipe_rows:
@@ -385,7 +424,7 @@ def _print_manifest(m: dict[str, Any], top: int | None = None, severities: set[s
             rec_tag = (f" | TRY: {', '.join(rec['try'][:2])}" if rec.get("try") else "") + (f" | AVOID: {rec['avoid'][0]}" if rec.get("avoid") else "")
             title = f["title"]
         else:
-            rec_tag = f" | TRY:{rec['try'][0]}" if rec.get("try") else ""
+            rec_tag = (f" | TRY:{rec['try'][0]}" if rec.get("try") else "") + (f" | AVOID:{rec['avoid'][0]}" if rec.get("avoid") else "")
             title = str(f["title"])
             if len(title) > 95:
                 title = title[:92] + "..."
@@ -459,8 +498,8 @@ def _print_advice(rep: dict[str, Any], full: bool = False) -> None:
             print(f"  [!] {lw['code']} {lw['hypothesis_id']}: {lw['summary']} | revisit_when: {lw['revisit_when']}")
     if rep.get("top_anti_traps"):
         print("\nTop ANTI Traps:")
-        for a in rep["top_anti_traps"][: (6 if full else 3)]:
-            print(f"  ! ({','.join(a['findings'][:4])}) {a['id']} — {a['hook'][: (155 if full else 90)]}")
+        for a in rep["top_anti_traps"][: (8 if full else 5)]:
+            print(f"  ! ({','.join(a['findings'][:4])}) {a['id']} — {a['hook'][: (155 if full else 95)]}")
     if rep.get("hot_op_checklists"):
         print("\nHot-Op Architectural KB Checklists (mandatory WIN + ANTI per hot op):")
         for chk in rep["hot_op_checklists"]:
@@ -511,6 +550,7 @@ def _print_ptxas_matrix(data: dict[str, Any], full: bool = False, kernel_regex: 
             print(_fmt_row(r))
         for fl in failures[: (200 if full else 10)]:
             print(f"  [FAIL] {fl}")
+        _print_kb_guidance(data, full=full)
         return
 
     by_arch: dict[str, list[dict[str, Any]]] = {}
@@ -562,6 +602,7 @@ def _print_ptxas_matrix(data: dict[str, Any], full: bool = False, kernel_regex: 
     else:
         for fl in failures[:10]:
             print(f"  [FAIL] {fl}")
+    _print_kb_guidance(data, full=full)
 
 
 def _print_faial(data: dict[str, Any], full: bool = False) -> None:
@@ -591,6 +632,7 @@ def _print_faial(data: dict[str, Any], full: bool = False) -> None:
         print(f"  [WARN] {cw}")
     for fl in (data.get("failures") or [])[:10]:
         print(f"  [FAIL] {fl}")
+    _print_kb_guidance(data, full=full)
 
 
 def _print_docker_report(data: dict[str, Any], full: bool = False) -> None:
@@ -637,6 +679,7 @@ def _print_hygiene(data: dict[str, Any], full: bool = False) -> None:
             print(f"  {fs['file']:32s} LOC={fs['loc']:4d}/{fs['limit']:4d} non_ascii={fs['non_ascii_lines']} arch_if={fs['arch_ifdef_lines']} bans={fs['ban_hits']}")
     for v in (data.get("violations") or [])[: (100 if full else 12)]:
         print(f"  [{v['severity']:6s}] {v['rule']} {v['file']}:{v['line']} | {v['snippet'][:110]}")
+    _print_kb_guidance(data, full=full)
     nrec = data.get("naming_recommendations") or {}
     n_items = nrec.get("items") or []
     if n_items:
@@ -820,8 +863,52 @@ def _project_dot_fields(data: dict[str, Any], fields_csv: str) -> dict[str, Any]
     return out
 
 
+def _print_codegen(data: dict[str, Any], full: bool = False) -> None:
+    status = "PASS" if data.get("passed") else "FAIL"
+    mode = data.get("quant") or data.get("epilogue") or "-"
+    vtag = "verified" if data.get("verified") else "no-verify"
+    out_s = f" -> {data['out_path']}" if data.get("out_path") else ""
+    print(
+        f"CUDA Codegen ({data.get('op')}/{mode} @ {data.get('sm')} [{data.get('rung')}], {vtag}): "
+        f"{status} | kernel={data.get('kernel_name')} ({data.get('source_lines', 0)}L, {data.get('elapsed_ms', 0)}ms){out_s}"
+    )
+    pol = data.get("selected_policy")
+    if isinstance(pol, dict):
+        tile_s = f" tile={pol['bm']}x{pol['bn']}x{pol['bk']} s={pol['stages']}" if "bm" in pol else ""
+        rpw_s = f" rows/warp={pol['rows_per_warp']}" if "rows_per_warp" in pol else ""
+        print(
+            f"  Policy[{pol.get('name')}]: threads={pol.get('threads')} max_regs={pol.get('max_regs')} "
+            f"min_ctas={pol.get('min_ctas')} smem={pol.get('static_smem_bytes', 0)}B(+{pol.get('reserved_smem_bytes', 0)}B){tile_s}{rpw_s} "
+            f"est_occ={pol.get('est_occupancy_pct')}% ({pol.get('est_ctas_per_sm')} CTA/SM)"
+        )
+    for w in data.get("warnings") or []:
+        print(f"  [WARN] {w}")
+    for att in data.get("attempts") or []:
+        st = "PASS" if att.get("passed") else "FAIL"
+        ptx = att.get("ptxas") or {}
+        fai = att.get("faial") or {}
+        hyg = att.get("hygiene") or {}
+        aud = att.get("audit") or {}
+        print(
+            f"  Attempt[{att.get('candidate')}]: {st} ({att.get('elapsed_ms')}ms) | "
+            f"ptxas(reg={ptx.get('regs')},stk={ptx.get('stack_bytes')}B,occ={ptx.get('occupancy_pct')}%) | "
+            f"faial(drf={fai.get('drf')},bc={fai.get('bc_max')},ua={fai.get('ua_verdict')}) | "
+            f"audit(pure_int={aud.get('pure_int_gate_passed')},mufu={aud.get('mufu_offload')}) | "
+            f"hygiene(pass={hyg.get('passed')},dead={hyg.get('dead_helpers')},clones={hyg.get('clones')})"
+        )
+        if full or not att.get("passed"):
+            for n in att.get("notes") or []:
+                print(f"    [NOTE] {n}")
+            for fl in att.get("failures") or []:
+                print(f"    [FAIL] {fl}")
+    if full and data.get("source_preview"):
+        print("\n--- Generated Kernel ---")
+        print(data["source_preview"])
+
+
 _SIMPLE_SHOW_PRINTERS: dict[str, Callable[[dict[str, Any], bool], None]] = {
     "advice": _print_advice,
+    "codegen": _print_codegen,
     "headroom": _print_headroom,
     "faial": _print_faial,
     "sanitize": _print_sanitize,

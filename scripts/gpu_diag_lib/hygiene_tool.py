@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from .common import get_work_tmp_root, run_cmd
 from .cuda_ast import mask_cpp, prefetch_cuda_asts
+from .kb_routing import surface_kb_pairs_for_signals
 from .hygiene_scanners import (
     _scan_dead_helpers,
     _scan_naming_recommendations,
@@ -66,7 +67,7 @@ def _prev_open_paren_is_ctrl(code_lines: list[str], start: int) -> bool:
 
 
 def _span_is_sig_tail_short_prologue(code_lines: list[str], start: int, end: int, min_lines: int) -> bool:
-    """Return True if `[start..end]` (1-based) straddles an unmatched parameter-list `) {` with `< min_lines` body lines."""
+    """Return True if `[start..end]` (1-based) is purely a function parameter-list fragment or straddles `) {` with `< min_lines` body lines."""
     if start < 1 or end < start or start > len(code_lines):
         return False
     # Reject control-flow conditions (`if ((a == 1) &&\n b == 2) {`) whose `(` opened on a preceding line
@@ -77,6 +78,7 @@ def _span_is_sig_tail_short_prologue(code_lines: list[str], start: int, end: int
     depth = 0
     brace_pos: int | None = None
     in_str: str | None = None
+    has_stmt_punct = False
     i = 0
     while i < len(frag):
         ch = frag[i]
@@ -92,6 +94,8 @@ def _span_is_sig_tail_short_prologue(code_lines: list[str], start: int, end: int
             in_str = ch
             i += 1
             continue
+        if ch in (";", "{", "}"):
+            has_stmt_punct = True
         if ch == "(":
             depth += 1
         elif ch == ")":
@@ -101,9 +105,31 @@ def _span_is_sig_tail_short_prologue(code_lines: list[str], start: int, end: int
                 if m_open:
                     brace_pos = i + 1 + m_open.end()
                     break
+                # Span ends cleanly at `)` of a multi-line parameter list with zero body statements
+                if not has_stmt_punct and not frag[i + 1 :].strip():
+                    return True
                 return False
+            if depth == 0 and not has_stmt_punct:
+                m_open = _SIG_CLOSE_QUAL_RE.match(frag[i + 1 :])
+                if m_open and not _CTRL_KW_BEFORE_PAREN_RE.search(frag[:i]):
+                    brace_pos = i + 1 + m_open.end()
+                    break
         i += 1
     if brace_pos is None:
+        # Pure interior slice of a multi-line function parameter list (no `;`, `{`, `}`, and inside an unmatched non-control `(`)
+        if not has_stmt_punct and depth == 0:
+            prev_ctx = "\n".join(code_lines[max(0, start - 65) : start - 1])
+            pdepth = 0
+            for idx in range(len(prev_ctx) - 1, -1, -1):
+                c = prev_ctx[idx]
+                if c == ")":
+                    pdepth += 1
+                elif c == "(":
+                    if pdepth == 0:
+                        return not bool(_CTRL_KW_BEFORE_PAREN_RE.search(prev_ctx[:idx]))
+                    pdepth -= 1
+                elif pdepth == 0 and c in (";", "{", "}"):
+                    return False
         return False
     tail = frag[brace_pos:]
     body_lines = [ln.strip() for ln in tail.splitlines() if ln.strip() and ln.strip() != "}"]
@@ -442,6 +468,7 @@ def run_hygiene(
                 })
 
     high_viols = [v for v in violations if v["severity"] == "HIGH"]
+    kb_guidance = surface_kb_pairs_for_signals([str(v.get("rule") or "") for v in violations], max_pairs=5)
     return {
         "kind": "hygiene",
         "passed": len(high_viols) == 0 and counts["non_ascii"] == 0,
@@ -451,6 +478,7 @@ def run_hygiene(
         "dead_helpers_report": dead_report,
         "dead_helpers": dead_report["dead_helpers"],
         "violations": violations,
+        "kb_guidance": kb_guidance,
         "naming_recommendations": {
             "advisory_only": True,
             "ask_user_before_renaming": True,

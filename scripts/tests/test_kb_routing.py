@@ -542,6 +542,7 @@ class KbRoutingTests(GpuDiagTestCase):
         fake_skill = self.td / "portable_lint_skill"
         (fake_skill / "references" / "recipes").mkdir(parents=True)
         (fake_skill / "docker" / "faial_shims").mkdir(parents=True)
+        (fake_skill / "templates" / "cuda").mkdir(parents=True)
         (fake_skill / "scripts").mkdir(parents=True)
         (fake_skill / "SKILL.md").write_text("# Skill\nTotal recipes: **1**\n", encoding="utf-8")
         (fake_skill / "references" / "recipes-index.md").write_text(
@@ -559,8 +560,15 @@ class KbRoutingTests(GpuDiagTestCase):
             "docker/Dockerfile.cuda-legacy",
             "docker/Dockerfile.cuda-modern",
             "docker/faial_shims/gpu_triage_cuda_shims.h",
+            "templates/cuda/arch_primitives.cuh",
+            "templates/cuda/skel_gemv_quant.cuh",
+            "templates/cuda/skel_norm_quant_epi.cuh",
+            "templates/cuda/skel_imma_gemm.cuh",
+            "templates/cuda/skel_attn_decode.cuh",
+            "templates/cuda/skel_moe_route.cuh",
+            "templates/cuda/skel_lm_head_screen.cuh",
         ):
-            (fake_skill / req).write_text("# clean\n", encoding="utf-8")
+            (fake_skill / req).write_text("// clean\n", encoding="utf-8")
 
         # 1. Clean bundle passes kb-lint with portability enabled
         ok = run_diag("kb-lint", "--skill-dir", str(fake_skill))

@@ -36,9 +36,16 @@ _RUNG_DIR_RE = re.compile(r"/(r\d+[a-z]?_[a-z0-9_]+)/")
 _DEAD_HELPER_OK_RE = re.compile(r"(?:DEAD_HELPER_OK|FORWARD_API)\s*\(\s*reason\s*=\s*[^)]{15,}\)")
 
 _SYNC_ASM_OK_RE = re.compile(r"SYNC_ASM_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
+_SYNC_PDL_OK_RE = re.compile(r"SYNC_PDL_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
 _SYNC_MASK_OK_RE = re.compile(r"SYNC_MASK_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
 _SYNC_MBAR_OK_RE = re.compile(r"SYNC_MBAR_LOOP_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
 _COOP_LAUNCH_OK_RE = re.compile(r"COOP_LAUNCH_OK\s*\(\s*reason\s*=\s*[^)]{10,}\)")
+_PDL_WAIT_RE = re.compile(r"\b(?:griddepcontrol\.wait|cudaGridDependencySynchronize)\b")
+_PTX_ST_REL_RE = re.compile(r"\bst\.release\.(?:gpu|sys)\b")
+_PTX_LD_RELX_RE = re.compile(r"\bld\.relaxed\.(?:gpu|sys)\b")
+_ASM_OUT_CONSTRAINT_RE = re.compile(r'"([^"]*)"')
+_PTX_DST_OPERAND_RE = re.compile(r"^\s*(?:@!?%\w+\s+)?[a-z][a-z0-9_.]*\s+(?:\{([^}]*)\}|(%\d+))\s*,", re.I)
+_PTX_OPERAND_IDX_RE = re.compile(r"%(\d+)\b")
 _PTX_SYNC_INSN_RE = re.compile(
     r"\b(?:bar(?:\.cta)?\.(?:sync|arrive|red)|barrier(?:\.(?:cta|cluster))?\.(?:sync|arrive)"
     r"|bar\.warp\.sync|cp\.async\.(?:wait_group|wait_all|bulk\.\w+)|mbarrier\.\w+"
@@ -87,7 +94,11 @@ def _scan_sync_hazards(
         masked_lines = masked.splitlines()
         tu_has_coop_launch = ("cudaLaunchCooperativeKernel" in masked or "cuLaunchCooperativeKernel" in masked)
 
-        # SYNC-01, SYNC-04 (>1024 CTA overflow only — ptxas rejects ID>15 and cnt%32!=0), & SYNC-05 (inline PTX + C++ ptx::mbarrier_try_wait)
+        # SYNC-01, SYNC-04 (>1024 CTA overflow only — ptxas rejects ID>15 and cnt%32!=0), SYNC-05, SYNC-08, SYNC-09, & SYNC-06 relaxed poll
+        tu_has_st_release = any(
+            not bool(a.get("is_cpp_api")) and bool(_PTX_ST_REL_RE.search(str(a.get("template") or "")))
+            for a in parsed.asms
+        )
         for asm_node in parsed.asms:
             raw_tpl = str(asm_node.get("template") or "")
             tpl_str = _PTX_COMMENT_RE.sub(" ", raw_tpl) if raw_tpl else ""
@@ -135,6 +146,92 @@ def _scan_sync_hazards(
                             "line": line_no,
                             "snippet": f"Named barrier `bar.{bkind} {bid}, {bcnt}` exceeds max 1024 threads/CTA (deadlocks silently; ptxas accepts >1024)",
                         })
+
+                # SYNC-08: multi-instruction inline PTX writing an output operand before later instructions read inputs without '&' early-clobber
+                out_raw = str(asm_node.get("outputs") or "")
+                in_raw = str(asm_node.get("inputs") or "")
+                if out_raw and in_raw and not _SYNC_ASM_OK_RE.search(ctx_lines):
+                    out_constraints = _ASM_OUT_CONSTRAINT_RE.findall(out_raw)
+                    in_constraints = _ASM_OUT_CONSTRAINT_RE.findall(in_raw)
+                    n_outs = len(out_constraints)
+                    n_ins = len(in_constraints)
+                    # Split PTX statements cleanly (strip labels/directives)
+                    stmts = [
+                        st.strip() for st in tpl_str.split(";")
+                        if st.strip() and not st.strip().startswith(".") and not st.strip().endswith(":")
+                    ]
+                    if len(stmts) >= 2 and n_outs > 0 and n_ins > 0:
+                        in_indices = set(range(n_outs, n_outs + n_ins))
+                        for o_idx, o_con in enumerate(out_constraints):
+                            if "&" in o_con or ("=" not in o_con and "+" not in o_con):
+                                continue
+                            first_write: int | None = None
+                            last_in_read: int | None = None
+                            for s_i, st in enumerate(stmts):
+                                m_dst = _PTX_DST_OPERAND_RE.match(st)
+                                if m_dst:
+                                    dst_txt = m_dst.group(1) or m_dst.group(2) or ""
+                                    dst_ids = {int(x) for x in _PTX_OPERAND_IDX_RE.findall(dst_txt)}
+                                    if o_idx in dst_ids and first_write is None:
+                                        first_write = s_i
+                                    rhs_txt = st[m_dst.end():]
+                                    rhs_ids = {int(x) for x in _PTX_OPERAND_IDX_RE.findall(rhs_txt)}
+                                    if rhs_ids & in_indices:
+                                        last_in_read = s_i
+                                else:
+                                    all_ids = {int(x) for x in _PTX_OPERAND_IDX_RE.findall(st)}
+                                    if all_ids & in_indices:
+                                        last_in_read = s_i
+                            if first_write is not None and last_in_read is not None and first_write < last_in_read:
+                                counts["sync_hazards"] += 1
+                                violations.append({
+                                    "rule": "SYNC-08_INLINE_PTX_MISSING_EARLY_CLOBBER",
+                                    "severity": "HIGH",
+                                    "file": str(f),
+                                    "line": line_no,
+                                    "snippet": (
+                                        f"Multi-instruction inline PTX writes `%{o_idx}` (`\"{o_con}\"`) before later read of input operands "
+                                        "(silent register-aliasing corruption when inputs alias output -> use fresh `\"=&r\"` early-clobber)"
+                                    ),
+                                })
+                                break
+
+                # SYNC-06 extension: st.release.{gpu,sys} paired with ld.relaxed.{gpu,sys} inside spin loop without acquire fence
+                if tu_has_st_release and bool(asm_node.get("in_loop")) and _PTX_LD_RELX_RE.search(tpl_str):
+                    win_r = "\n".join(masked_lines[max(0, line_no - 6) : min(len(masked_lines), line_no + 8)])
+                    if not re.search(r"ld\.acquire|fence\.acq_rel|__threadfence|cuda::atomic", win_r):
+                        counts["sync_hazards"] += 1
+                        violations.append({
+                            "rule": "SYNC-06_RELAXED_SPIN_POLL",
+                            "severity": "MEDIUM",
+                            "file": str(f),
+                            "line": line_no,
+                            "snippet": (
+                                "`ld.relaxed.{gpu,sys}` spin-poll paired with `st.release` lacks acquire ordering -> "
+                                "use `ld.acquire.gpu` / `ld.acquire.sys` (or post-loop `fence.acq_rel`)"
+                            ),
+                        })
+
+            # SYNC-09: sm_90+ PDL griddepcontrol.wait inside __global__ with const __restrict__ parameters (ptxas deletes ACQBULK!)
+            if _PDL_WAIT_RE.search(tpl_str) and not _SYNC_PDL_OK_RE.search(ctx_lines):
+                enclosing_g = next(
+                    (g for g in parsed.globals if int(g["line"]) <= line_no <= int(g["end_line"])),
+                    None,
+                )
+                cr_params = list((enclosing_g or {}).get("const_restrict_params") or [])
+                if enclosing_g is not None and cr_params:
+                    counts["sync_hazards"] += 1
+                    violations.append({
+                        "rule": "SYNC-09_PDL_CONST_RESTRICT_ACQBULK_ELISION",
+                        "severity": "HIGH",
+                        "file": str(f),
+                        "line": line_no,
+                        "snippet": (
+                            f"`{enclosing_g['name']}` uses `griddepcontrol.wait` with `const __restrict__` param(s) "
+                            f"`{', '.join(cr_params[:4])}` -> ptxas 13+ emits `LDG.E.CONSTANT` and may hoist/delete `ACQBULK`; "
+                            "keep dependent inputs non-const (`T*`) across `griddepcontrol.wait`"
+                        ),
+                    })
 
             # SYNC-05: mbarrier.try_wait / ptx::mbarrier_try_wait[_parity] without retry loop (PTX backward bra OR AST loop)
             if _MBAR_TRY_WAIT_RE.search(tpl_str) and not _SYNC_MBAR_OK_RE.search(ctx_lines):

@@ -135,8 +135,19 @@ def _sass_compute_addr64_live_out(
     return live_out
 
 
-def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Count per-kernel SASS pipe ops, MUFU sub-opcodes, scalar F2I/I2F (8.0c VQ_MUFU), byte-wide SMEM LDS.S8/U8/STS.U8, & calibrated cycle budget (FFMA/FADD=1.0, FMNMX/INT32/IMAD/I2FP=2.0, IMAD.WIDE/HI=4.0, F2I/I2F/MUFU=8.0)."""
+_DIV_LDC_OP_RE = re.compile(r"c\[[^\]]+\]\[\s*(?:[^\]]*\+\s*)?R\d+\b")
+_REG_NUM_RE = re.compile(r"^R(\d+)(?:\.[A-Za-z0-9_]+)*$")
+
+
+def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
+    """Count per-kernel SASS pipe ops, MUFU sub-opcodes, scalar F2I/I2F, byte-wide SMEM, divergent LDC c[bank][R*], and half-zeroed IMMA.16832."""
     if cuobj:
         res = run_cmd([cuobj, "-sass", str(binary_path)], timeout=120)
     else:
@@ -147,6 +158,8 @@ def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tupl
     warnings: list[dict[str, Any]] = []
     mufu_warnings: list[dict[str, Any]] = []
     smem_bw_warnings: list[dict[str, Any]] = []
+    div_ldc_warnings: list[dict[str, Any]] = []
+    half_zero_imma_warnings: list[dict[str, Any]] = []
     raw_sass = res.stdout or ""
     arch_marks = [(m.start(), m.group(1).lower()) for m in _ARCH_HDR_RE.finditer(raw_sass)]
     fn_matches = list(re.finditer(r"Function\s*:\s*", raw_sass))
@@ -165,7 +178,7 @@ def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tupl
             continue
         sym = lines[0].strip()
         tot = ffma = fp_alu = int32 = imad_arith_wh = imad_ptr = conv_packed = scalar_f2i_i2f = mufu = tc_int = fp16_64 = bars = 0
-        lds_byte = sts_byte = 0
+        lds_byte = sts_byte = div_ldc = half_zero_imma_k32 = 0
         mufu_sub: dict[str, int] = {"RCP": 0, "RSQ": 0, "EX2": 0, "LG2": 0, "TANH": 0, "TRIG": 0}
         parsed_insts: list[tuple[int, str, str, str, list[str], str, set[str], set[str], set[str]]] = []
         has_imad_wide_or_x = False
@@ -186,8 +199,42 @@ def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tupl
         if not parsed_insts:
             continue
         addr_live_out = _sass_compute_addr64_live_out(parsed_insts) if has_imad_wide_or_x else []
+        zero_regs: set[str] = set()
         for idx, (_pc, _pred, op_full, base, parts_op, operands, dsts, _addrs, _srcs) in enumerate(parsed_insts):
             tot += 1
+            if base in ("BRA", "CALL", "RET", "EXIT", "BRX", "BSSY", "BSYNC"):
+                zero_regs.clear()
+            if base == "LDC" and _DIV_LDC_OP_RE.search(operands):
+                div_ldc += 1
+            if base == "IMMA" and ("16832" in op_full or "8832" in op_full):
+                im_parts = [p.strip() for p in operands.split(",")]
+                if len(im_parts) >= 3:
+                    ma = _REG_NUM_RE.match(im_parts[1])
+                    mb = _REG_NUM_RE.match(im_parts[2])
+                    is_hz = False
+                    if mb:
+                        b0 = int(mb.group(1))
+                        if f"R{b0}" in zero_regs or f"R{b0 + 1}" in zero_regs:
+                            is_hz = True
+                    if not is_hz and ma:
+                        a0 = int(ma.group(1))
+                        if (f"R{a0}" in zero_regs and f"R{a0 + 1}" in zero_regs) or (
+                            f"R{a0 + 2}" in zero_regs and f"R{a0 + 3}" in zero_regs
+                        ):
+                            is_hz = True
+                    if is_hz:
+                        half_zero_imma_k32 += 1
+            # Track per-BB constant-zero GPRs (`MOV Rk, RZ` / `MOV Rk, 0x0` / `IMAD.MOV* Rk, RZ, RZ, RZ`)
+            if dsts:
+                op_parts = [p.strip() for p in operands.split(",")]
+                is_zero_def = (
+                    (base == "MOV" and len(op_parts) >= 2 and op_parts[1] in ("RZ", "0x0", "0"))
+                    or (base == "IMAD" and ".MOV" in op_full and len(op_parts) >= 4 and op_parts[3] in ("RZ", "0x0", "0"))
+                )
+                if is_zero_def and not _pred:
+                    zero_regs.update(dsts)
+                else:
+                    zero_regs.difference_update(dsts)
             if base == "LDS" and any(tok in ("U8", "S8", "8") for tok in parts_op[1:]):
                 lds_byte += 1
             elif base == "STS" and any(tok in ("U8", "S8", "8") for tok in parts_op[1:]):
@@ -262,6 +309,8 @@ def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tupl
             "scalar_f2i_i2f_ops": scalar_f2i_i2f,
             "lds_byte_ops": lds_byte,
             "sts_byte_ops": sts_byte,
+            "divergent_ldc_ops": div_ldc,
+            "half_zero_imma_k32_ops": half_zero_imma_k32,
             "mufu_ops": mufu,
             "mufu_breakdown": {k: v for k, v in mufu_sub.items() if v > 0},
             "mufu_share_pct": mufu_share,
@@ -274,6 +323,24 @@ def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tupl
             "imad_wide_hi_share_pct": wh_share,
         }
         rows.append(rec)
+        if div_ldc > 0:
+            div_ldc_warnings.append({
+                "symbol": sym,
+                "divergent_ldc_ops": div_ldc,
+                "advice": (
+                    "Divergent constant-cache `LDC c[bank][R*]` serializes across warp lanes (5.7x-11.0x slower on sm_89 even for 16B LUTs). "
+                    "Replace <=16-entry LUTs with 4-word `table16` `__byte_perm` (`PRMT`) register LUT (`0` LDC/SMEM) or 64..256-entry LUTs with `__shared__ int32_t lut[256]`."
+                ),
+            })
+        if half_zero_imma_k32 > 0:
+            half_zero_imma_warnings.append({
+                "symbol": sym,
+                "half_zero_imma_k32_ops": half_zero_imma_k32,
+                "advice": (
+                    "Half-zeroed `IMMA.16832` (zeroing upper/lower K=16 half via `RZ`) wastes 2.30x TC cycles and +8 regs vs native `mma.sync.aligned.m16n8k16`. "
+                    "Use native `m16n8k16` for `scale_stride == 16` formats (`Q6_K`, `NVFP4`, `IQ1_M`)."
+                ),
+            })
         if lds_byte > 0 or sts_byte > 0:
             smem_bw_warnings.append({
                 "symbol": sym,
@@ -337,6 +404,8 @@ def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tupl
     warnings.sort(key=lambda w: -w["imad_wide_hi_cycles"])
     mufu_warnings.sort(key=lambda w: (0 if w.get("severity") == "HIGH" else 1, -w["mufu_cycles"], -w["scalar_f2i_i2f_ops"]))
     smem_bw_warnings.sort(key=lambda w: -(w["lds_byte_ops"] + w["sts_byte_ops"]))
-    return rows, warnings, mufu_warnings, smem_bw_warnings
+    div_ldc_warnings.sort(key=lambda w: -w["divergent_ldc_ops"])
+    half_zero_imma_warnings.sort(key=lambda w: -w["half_zero_imma_k32_ops"])
+    return rows, warnings, mufu_warnings, smem_bw_warnings, div_ldc_warnings, half_zero_imma_warnings
 
 

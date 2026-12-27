@@ -45,10 +45,10 @@ python3 "$DIAG" sass-stalls    /tmp/ncu_batch/*.ncu-rep* --top 5
 python3 "$DIAG" sass-inspect   <exe_or_cubin> --kernel <re> [--grep "IMMA|LDS|STS|MUFU"] [--context 2] [--resources-only]
 python3 "$DIAG" sass-verify    <exe_or_cubin> --expect aligned_vec_copy imma_s8 [--kernel <re>]   # fail-closed required + forbidden SASS gate
 
-# 1d. Binary spills (STACK==0), Pure-INT global+SMEM FP gate, SASS IMAD.WIDE/HI + MUFU offload audit, & source hygiene + jscpd clone gate:
+# 1d. Binary spills (STACK==0), Pure-INT global+SMEM FP gate, SASS IMAD.WIDE/HI + MUFU + divergent LDC[R*] + half-zero IMMA.16832 audit, & source hygiene + jscpd clone gate (all auto-surface ANTI+WIN KB pairs):
 python3 "$DIAG" audit --binary <exe> --src-dir <src...> --strict-int [--ban-regex "fp16out|EP_HALF"] --out /tmp/diag_audit.json
-# Exit codes: 0=clean, 1=hard Pure-INT/spill/ban fail, 2=SASS IMAD/MUFU warnings (do NOT ignore; `--allow-warnings` only after NCU/manifest proof).
-python3 "$DIAG" hygiene <src...> --strict   # LOC, ASCII, __CUDA_ARCH__, static bans, SYNC-01..07 guards, Pure-INT FP, dup #includes, kernel zoo, launch magic, dead __device__/inline helpers (`dead_helper_count==0`), & jscpd clones (`--min-dup-lines 6 --min-dup-tokens 50`)
+# Exit codes: 0=clean, 1=hard Pure-INT/spill/ban fail, 2=SASS IMAD/MUFU/SMEM-byte/LDC[R*]/half-zero-IMMA warnings (do NOT ignore; `--allow-warnings` only after NCU/manifest proof).
+python3 "$DIAG" hygiene <src...> --strict   # LOC, ASCII, __CUDA_ARCH__, static bans, SYNC-01..09 guards (incl. early-clobber & sm_90 PDL const __restrict__), Pure-INT FP, dup #includes, kernel zoo, launch magic, dead __device__/inline helpers (`dead_helper_count==0`), & jscpd clones (`--min-dup-lines 6 --min-dup-tokens 50`)
 # Naming Convention (ADVISORY ONLY — never blocks `--strict`; ask the user before renaming existing files/kernels!):
 #   Dirs:    `arch/` (`arch_common.cuh`, `arch_ops.cuh`, `r<N>[a-z]?_<arch>_ops.cuh`), `rungs/` (`r<N>[a-z]?_<arch>.cu`), `<op_domain>/` (`attn/`, `gemm/`, `ssm/`, `epilogue/`, `gather/`, `core/`)
 #   Kernels: `k_[<rung>_]<op_domain>_<stage>[_<variant>]` (lowercase snake_case; keeps `nsys`/`ncu`/`advise` op matchers & KB checklists 100% deterministic; opt-out per file/kernel via `// NAMING_SCHEME_OK(reason=...)`).
@@ -92,7 +92,9 @@ Fix top-down by descending `loss_ms` after `check-coverage == 0` (always edit `.
    python3 "$DIAG" ablate --champion "<cmd>" --variant no_opt="<cmd>" --clocks <SM_MHZ> --iters 5 --strict
    python3 "$DIAG" ledger add --file /tmp/hyp_ledger.jsonl --id <id> --category <cat> --verdict WIN|LOSE|NOISE --summary "<what>" --revisit-when "<condition>"
    python3 "$DIAG" proof-packet --workload <name> --claim "<claim>" --nsys ... --ncu ... --headroom ... --audit ... --faial ... --sanitize ... --diff ... --coverage ... --parity-passed --out /tmp/proof.json --strict
+   python3 "$DIAG" codegen --op gemv|norm_quant|imma|attn_decode|moe_route|lm_head_screen --sm sm_89 [--quant ...] [--epilogue ...] [--head-dim 128] [--top-k 2] [--max-regs 64] [--max-smem-kb 48] [-o out.cu] [--no-verify]
    ```
+   - `codegen` synthesizes SM-aware Policy candidates (enforcing `+reserved_smem_bytes`, `sm_86/89` `88..120 @ 256t` dead-zone avoidance, `BK >= 64` on `sm_80+`, closed-form 0-BC XOR swizzles, zero `#if __CUDA_ARCH__`, zero `F2I`/`LDG.U8`/`LDS.U8`) from canonical `templates/cuda/` skeletons and auto-verifies via `hygiene` + `ptxas-matrix` + `audit --strict-int` + `faial --mode all --strict-cost` (fail-closed if all candidates fail).
    - `ptxas-matrix`, `audit`/`sass-verify` (`cuobjdump`), and `faial` follow a strict **`host -> docker` fallback chain**: host `nvcc` + `cuobjdump` are used per-arch whenever the host toolkit supports the target SM (including `sm_61`/`sm_70` on CUDA 12.4 hosts), and unsupported rungs or missing host binaries transparently fall back to the bundled minimal warm Docker images (`gpu-triage-cuda-legacy:12.4` for `sm_61`/`sm_70`, `gpu-triage-cuda-modern:13.4` for `sm_75..sm_121a` or `--docker-modern`, `gpu-triage-faial:2024.08` when native host `faial-drf`/`faial-cost`/`cu-to-json` are absent). `ptxas-matrix` asserts `0 B STACK`, `0 spills`, `0 STL/LDL`, `0 warnings`, and filters `ptxas 13+` `CALL.REL.NOINC` exit/warp-collective micro-thunks (printing callee details on any real `OUTLINED_CALL`). Run `hygiene`/`audit`/`ptxas-matrix`/`sanitize` across **all** active targets, never a cherry-picked subset.
    - `diff` fails closed on `0` matched kernels (`DIFF_ZERO_KERNEL_OVERLAP`) and catches template-parameter renames via unique base-name fallback.
    - Stop after 3 consecutive noise-level candidates and re-profile from Step 0.

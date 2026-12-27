@@ -463,4 +463,46 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_pp.add_argument("--out", "--json-out", dest="out", type=Path, default=None)
     p_pp.add_argument("--full", action="store_true")
 
+    p_cg = sub.add_parser(
+        "codegen",
+        help="Synthesize and auto-verify a target-SM CUDA kernel (`gemv`, `norm_quant`, `imma`, `attn_decode`, `moe_route`, `lm_head_screen`).",
+    )
+    p_cg.add_argument(
+        "--op",
+        type=str,
+        required=True,
+        choices=["gemv", "norm_quant", "imma", "attn_decode", "moe_route", "lm_head_screen"],
+        help="Kernel family.",
+    )
+    p_cg.add_argument("--sm", type=str, required=True, help="Target SM architecture (e.g. sm_61, sm_75, sm_80, sm_86, sm_89, sm_90a, sm_120a).")
+    p_cg.add_argument(
+        "--quant",
+        type=str,
+        default=None,
+        help="Quant format (`gemv`: q8_0|q8_0p|q4_0|mxfp4; `imma`: int8|q8_0p|q4_0|mxfp4; `attn_decode`: q8_kv|k4v4_kv; `lm_head_screen`: q8_cert|bitplane_screen).",
+    )
+    p_cg.add_argument(
+        "--epilogue",
+        type=str,
+        default=None,
+        help="Mode for `norm_quant` (rmsnorm_quant|rmsnorm_fwht_quant|swiglu_quant|silu_quant) or `moe_route` (topk_softmax|topk_sigmoid|route_dedup_ballot).",
+    )
+    p_cg.add_argument("-M", "--m-dim", dest="m_dim", type=int, default=None, help="Optional problem M / n_tokens / n_rows dimension.")
+    p_cg.add_argument("-N", "--n-dim", dest="n_dim", type=int, default=None, help="Optional problem N / n_experts / vocab_size dimension.")
+    p_cg.add_argument("-K", "--k-dim", dest="k_dim", type=int, default=None, help="Optional problem K / hidden D / seq_len dimension.")
+    p_cg.add_argument("--head-dim", type=int, default=None, help="Head dimension for `attn_decode` (64, 128, or 256; default: 128).")
+    p_cg.add_argument("--top-k", type=int, default=None, help="Top-K active experts for `moe_route` (1..8; default: 2).")
+    p_cg.add_argument("--max-regs", type=int, default=None, help="Hard per-thread register ceiling.")
+    p_cg.add_argument("--threads", type=int, default=None, help="Force CTA thread count (multiple of 32).")
+    p_cg.add_argument("--max-smem-kb", type=float, default=None, help="Hard per-CTA SMEM cap in KiB (includes hardware reserved SMEM).")
+    p_cg.add_argument("--min-ctas", type=int, default=None, help="Minimum co-resident CTAs per SM required.")
+    p_cg.add_argument("--name", type=str, default=None, help="Custom `__global__` kernel symbol name (default: `k_<rung>_<op>_<mode>`).")
+    p_cg.add_argument("-o", "--out", type=Path, default=None, help="Write generated `.cu`/`.cuh` kernel to this path.")
+    p_cg.add_argument("--json-out", type=Path, default=None, help="Write structured codegen verification report JSON to this path.")
+    p_cg.add_argument("--include-mode", action="store_true", help="Emit `#include` referencing `templates/cuda/` instead of single-file standalone output.")
+    p_cg.add_argument("--no-verify", action="store_true", help="Skip closed-loop ptxas/faial/audit/hygiene verification (fast dry-run).")
+    p_cg.add_argument("--max-candidates", type=int, default=3, help="Max ranked Policy candidates to attempt during `--verify` (default: 3).")
+    p_cg.add_argument("--json", dest="as_json", action="store_true", help="Print JSON report to stdout.")
+    p_cg.add_argument("--full", action="store_true")
+
     return ap
