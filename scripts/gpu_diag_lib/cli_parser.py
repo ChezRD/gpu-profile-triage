@@ -469,13 +469,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_cg = sub.add_parser(
         "codegen",
-        help="Synthesize and auto-verify a target-SM CUDA kernel (`gemv`, `norm_quant`, `imma`, `attn_decode`, `moe_route`, `lm_head_screen`).",
+        help="Synthesize and auto-verify a target-SM CUDA kernel (`gemv`, `norm_quant`, `imma`, `attn_decode`, `moe_route`, `lm_head_screen`, `trellis_dp`).",
     )
     p_cg.add_argument(
         "--op",
         type=str,
         required=True,
-        choices=["gemv", "norm_quant", "imma", "attn_decode", "moe_route", "lm_head_screen"],
+        choices=["gemv", "norm_quant", "imma", "attn_decode", "moe_route", "lm_head_screen", "trellis_dp"],
         help="Kernel family.",
     )
     p_cg.add_argument("--sm", type=str, required=True, help="Target SM architecture (e.g. sm_61, sm_75, sm_80, sm_86, sm_89, sm_90a, sm_120a).")
@@ -483,14 +483,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--quant",
         type=str,
         default=None,
-        help="Quant format (`gemv`: q8_0|q8_0p|q4_0|mxfp4; `imma`: int8|q8_0p|q4_0|mxfp4; `attn_decode`: q8_kv|k4v4_kv; `lm_head_screen`: q8_cert|bitplane_screen).",
+        help=(
+            "Quant format (`gemv`: q8_0|q8_0p|q4_0|mxfp4|int8_row|int8_g64|int4_g128|lut16|vq2d_dup4|sym64_12b|sym64_16b|mxfp4_s3|trellis_2b|trellis_4b|trellis_8b_pair; "
+            "`imma`: int8|q8_0p|q4_0|mxfp4|int8_g64|int4_g128|lut16|vq2d_dup8|sym64_12b|sym64_16b|mxfp4_s3|trellis_2b|trellis_4b|trellis_8b_pair; "
+            "`attn_decode`: q8_kv|k4v4_kv; `lm_head_screen`: q8_cert|bitplane_screen)."
+        ),
     )
     p_cg.add_argument(
         "--epilogue",
         type=str,
         default=None,
-        help="Mode for `norm_quant` (rmsnorm_quant|rmsnorm_fwht_quant|swiglu_quant|silu_quant) or `moe_route` (topk_softmax|topk_sigmoid|route_dedup_ballot).",
+        help=(
+            "Mode for `norm_quant` (rmsnorm_quant|rmsnorm_fwht_quant|swiglu_quant|silu_quant|fwht128_quant|kronecker_fwht_quant), "
+            "`moe_route` (topk_softmax|topk_sigmoid|route_dedup_ballot), or `trellis_dp` (prmt_fp32|vabsdiff4_int)."
+        ),
     )
+    p_cg.add_argument(
+        "--out-epilogue",
+        type=str,
+        default=None,
+        choices=["plain", "fwht128_out"],
+        help="Output epilogue for `imma` SwapAB kernels (`plain` or fused 0-BC `fwht128_out` unrotate + residual).",
+    )
+    p_cg.add_argument("--group-m", type=int, default=None, help="L2 CTA swizzle strip height GROUP_M for `imma` SwapAB (1..32; default: 8).")
+    p_cg.add_argument("--states", type=int, default=None, help="State count for `trellis_dp` (16, 32, or 64; default: 64).")
+    p_cg.add_argument("--steps", type=int, default=None, help="Step count per tile for `trellis_dp` (4..64; default: 32).")
     p_cg.add_argument("-M", "--m-dim", dest="m_dim", type=int, default=None, help="Optional problem M / n_tokens / n_rows dimension.")
     p_cg.add_argument("-N", "--n-dim", dest="n_dim", type=int, default=None, help="Optional problem N / n_experts / vocab_size dimension.")
     p_cg.add_argument("-K", "--k-dim", dest="k_dim", type=int, default=None, help="Optional problem K / hidden D / seq_len dimension.")
@@ -502,6 +519,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_cg.add_argument("--min-ctas", type=int, default=None, help="Minimum co-resident CTAs per SM required.")
     p_cg.add_argument("--name", type=str, default=None, help="Custom `__global__` kernel symbol name (default: `k_<rung>_<op>_<mode>`).")
     p_cg.add_argument("-o", "--out", type=Path, default=None, help="Write generated `.cu`/`.cuh` kernel to this path.")
+    p_cg.add_argument("--shared-header", type=Path, default=None, help="Idempotently emit/merge ONLY used `__device__ __forceinline__` helpers into this project-local `.cuh` header and `#include` it from `-o` (0 clones, 0 dead helpers, 0 CALL overhead across multi-kernel projects).")
+    p_cg.add_argument("--emit-bench", type=Path, default=None, help="Also emit a standalone cold-DRAM PRNG benchmark + CPU FP64 parity + `--plant-fault` harness `.cu`.")
     p_cg.add_argument("--json-out", type=Path, default=None, help="Write structured codegen verification report JSON to this path.")
     p_cg.add_argument("--include-mode", action="store_true", help="Emit `#include` referencing `templates/cuda/` instead of single-file standalone output.")
     p_cg.add_argument("--no-verify", action="store_true", help="Skip closed-loop ptxas/faial/audit/hygiene verification (fast dry-run).")

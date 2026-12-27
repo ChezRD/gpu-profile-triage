@@ -92,24 +92,104 @@ __device__ __forceinline__ int32_t q4_nibbles_to_s8x4(uint32_t packed_word, uint
 // @prim:end q4_swar_s8
 
 // @prim:begin mxfp4_raw4_s8
-// Silicon-proven 6-op inline-PTX E2M1 -> int8x4 (exact 2x scale; fold 0.5f into block scale).
+// Silicon-proven 4-op inline-PTX E2M1 -> int8x4 (exact 2x scale; fold 0.5f into block scale).
+// Handles negative zero (0b1000 -> 0) automatically via per-byte __vsub4(pos, neg).
 // MUST use inline PTX `prmt.b32` (never CUDA C++ `__byte_perm`, which strips bit 3).
 __device__ __forceinline__ int32_t mxfp4_raw4_s8(uint32_t nib4) {
-    int32_t d;
-    asm("{\n\t"
-        ".reg .b32 p, n, c, y, z;\n\t"
-        "xor.b32 c, %1, 0x8888;\n\t"
-        "prmt.b32 p, 0x03020100, 0x0c080604, %1;\n\t"
-        "prmt.b32 n, 0x7d7e7f00, 0x74787a7c, c;\n\t"
-        "or.b32 y, p, n;\n\t"
-        "shl.b32 z, y, 1;\n\t"
-        "lop3.b32 %0, y, z, 0x80808080, 0xf8;\n\t"
-        "}"
-        : "=r"(d)
-        : "r"(nib4));
-    return d;
+    uint32_t pos, neg;
+    asm("prmt.b32 %0, 0x03020100, 0x0c080604, %1;" : "=r"(pos) : "r"(nib4));
+    asm("prmt.b32 %0, 0x03020100, 0x0c080604, %1;" : "=r"(neg) : "r"(nib4 ^ 0x8888u));
+    return static_cast<int32_t>(__vsub4(pos, neg));
 }
 // @prim:end mxfp4_raw4_s8
+
+// @prim:begin mxfp4_s3_s8
+// Load-gated MXFP4 (exp_off in 0..3 -> max 12<<3 = 96 <= 127) -> exact int8x4 in 4 ops (kScaleK=0).
+// Auto-sanitizes -0 (0b1000 -> 0); caller folds 0.5f * 2^(e_min - 127) into row epilogue scale.
+__device__ __forceinline__ uint32_t mxfp4_s3_4(uint32_t nib4, uint32_t exp_off) {
+    const uint32_t p_lo = 0x03020100u << exp_off;
+    const uint32_t p_hi = 0x0C080604u << exp_off;
+    uint32_t pos, neg;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(pos) : "r"(p_lo), "r"(p_hi), "r"(nib4));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(neg) : "r"(p_lo), "r"(p_hi), "r"(nib4 ^ 0x8888u));
+    return __vsub4(pos, neg);
+}
+// @prim:end mxfp4_s3_s8
+
+// @prim:begin dp4a_u8s8
+__device__ __forceinline__ int32_t dp4a_u8s8(uint32_t a, uint32_t b, int32_t c) {
+    int32_t out;
+    asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(out) : "r"(a), "r"(b), "r"(c));
+    return out;
+}
+// @prim:end dp4a_u8s8
+
+// @prim:begin prmt_lo16
+__device__ __forceinline__ uint32_t prmt_lo16(uint32_t a, uint32_t b) {
+    uint32_t r;
+    asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(r) : "r"(a), "r"(b));
+    return r;
+}
+// @prim:end prmt_lo16
+
+// @prim:begin table16_dec8
+// Branchless 0-SMEM 16-entry nonlinear int8 codebook decode (4 register words -> 8 signed int8 weights).
+// Uses __byte_perm (intentional bit-3 masking inside low/high halves + bit-3 selector mux).
+__device__ __forceinline__ void table16_decode8(
+    uint32_t q4, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3, uint32_t& lo4, uint32_t& hi4
+) {
+    const uint32_t sel0 = 0x3210u | ((q4 & 0x8888u) >> 1u);
+    lo4 = __byte_perm(__byte_perm(t0, t1, q4), __byte_perm(t2, t3, q4), sel0);
+    const uint32_t qhi = q4 >> 16u;
+    const uint32_t sel1 = 0x3210u | ((qhi & 0x8888u) >> 1u);
+    hi4 = __byte_perm(__byte_perm(t0, t1, qhi), __byte_perm(t2, t3, qhi), sel1);
+}
+// @prim:end table16_dec8
+
+// @prim:begin sym64_swar_neg
+// 64x symmetry-factored 4D int8x4 codebook decode: 1x shf.r.wrap.b32 + carryless SWAR negate (0 PRMT).
+// Base table entries MUST stay in symmetric [-127, +127] to avoid -128 two's-complement wrap.
+__device__ __forceinline__ uint32_t sym64_swar_neg(uint32_t val, uint32_t rot_bits, uint32_t sb) {
+    uint32_t rv;
+    asm("shf.r.wrap.b32 %0, %1, %1, %2;" : "=r"(rv) : "r"(val), "r"(rot_bits));
+    const uint32_t m1 = (sb * 0x00204081u) & 0x01010101u;
+    const uint32_t x = (m1 * 0xFFu) ^ rv;
+    return ((x & 0x7F7F7F7Fu) + m1) ^ (x & 0x80808080u);
+}
+// @prim:end sym64_swar_neg
+
+// @prim:begin trellis_ring_base
+// Procedural bit-ring trellis hash constants and 0-LUT SWAR state assembly.
+__device__ __forceinline__ uint32_t trellis_k0(uint32_t ph) {
+    const uint32_t i = ph & 3u;
+    return (i == 0u) ? 0xA4B0A0D3u : ((i == 1u) ? 0x56A38BFBu : ((i == 2u) ? 0x67BC822Du : 0xED744423u));
+}
+
+__device__ __forceinline__ uint32_t trellis_k1(uint32_t ph) {
+    const uint32_t i = ph & 3u;
+    return (i == 0u) ? 0xCA260199u : ((i == 1u) ? 0xE0A3BAE7u : ((i == 2u) ? 0x30541CA5u : 0x6764AA37u));
+}
+
+__device__ __forceinline__ uint32_t trellis_ring_state(uint32_t c_lo, uint32_t c_hi, uint32_t tg) {
+    return (tg == 3u) ? c_lo : __funnelshift_l(c_lo, c_hi, (tg + 1u) << 3u);
+}
+// @prim:end trellis_ring_base
+
+// @prim:begin trellis_q3_op
+__device__ __forceinline__ uint32_t trellis_q3_u8x4(uint32_t st, uint32_t k0, uint32_t k1) {
+    const uint32_t a = st * k0;
+    const uint32_t b = st * k1;
+    return (a - 15u * ((a >> 4u) & 0x0F0F0F0Fu)) + (b & 0x0F0F0F0Fu);
+}
+// @prim:end trellis_q3_op
+
+// @prim:begin trellis_q4_op
+__device__ __forceinline__ uint32_t trellis_q4_u8x4(uint32_t st, uint32_t k0, uint32_t k1) {
+    const uint32_t a = st * k0;
+    const uint32_t b = st * k1;
+    return (a - 15u * ((a >> 4u) & 0x0F0F0F0Fu)) + (b - 15u * ((b >> 4u) & 0x0F0F0F0Fu));
+}
+// @prim:end trellis_q4_op
 
 // @prim:begin warp_sum_f32
 __device__ __forceinline__ float warp_sum_f32(float v) {
@@ -238,13 +318,9 @@ __device__ __forceinline__ float fast_silu_f32(float x) {
 }
 // @prim:end fast_silu_legacy
 
-// @prim:begin cp_async_sm80
+// @prim:begin cp_async_base_sm80
 __device__ __forceinline__ uint32_t smem_u32_addr(const void* ptr) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
-}
-
-__device__ __forceinline__ void cp_async_cg_16(uint32_t smem_addr, const void* gmem_ptr) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(smem_addr), "l"(gmem_ptr) : "memory");
 }
 
 __device__ __forceinline__ void cp_async_commit() {
@@ -255,9 +331,15 @@ template <int N>
 __device__ __forceinline__ void cp_async_wait_group() {
     asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory");
 }
-// @prim:end cp_async_sm80
+// @prim:end cp_async_base_sm80
 
-// @prim:begin ldmatrix_sm75
+// @prim:begin cp_async_cg16_sm80
+__device__ __forceinline__ void cp_async_cg_16(uint32_t smem_addr, const void* gmem_ptr) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(smem_addr), "l"(gmem_ptr) : "memory");
+}
+// @prim:end cp_async_cg16_sm80
+
+// @prim:begin ldmatrix_x4_sm75
 __device__ __forceinline__ void ldmatrix_x4(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr
 ) {
@@ -267,7 +349,9 @@ __device__ __forceinline__ void ldmatrix_x4(
         : "r"(smem_addr)
     );
 }
+// @prim:end ldmatrix_x4_sm75
 
+// @prim:begin ldmatrix_x2_sm75
 __device__ __forceinline__ void ldmatrix_x2(
     uint32_t& r0, uint32_t& r1, uint32_t smem_addr
 ) {
@@ -277,7 +361,7 @@ __device__ __forceinline__ void ldmatrix_x2(
         : "r"(smem_addr)
     );
 }
-// @prim:end ldmatrix_sm75
+// @prim:end ldmatrix_x2_sm75
 
 // @prim:begin ldmatrix_x1_sm75
 __device__ __forceinline__ void ldmatrix_x1(uint32_t& r0, uint32_t smem_addr) {
@@ -296,20 +380,9 @@ __device__ __forceinline__ uint32_t smem_u32_addr(const void* ptr) {
 // @prim:end smem_addr_only
 
 // @prim:begin mma_imma_sm80
-__device__ __forceinline__ void mma_s8_m16n8k32(
-    int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
-    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-    uint32_t b0, uint32_t b1,
-    int32_t c0, int32_t c1, int32_t c2, int32_t c3
-) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
-        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
-          "r"(b0), "r"(b1),
-          "r"(c0), "r"(c1), "r"(c2), "r"(c3)
-    );
+__device__ __forceinline__ void mma_s8_m16n8k32(int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1, int32_t c0, int32_t c1, int32_t c2, int32_t c3) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};"
+                 : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(c0), "r"(c1), "r"(c2), "r"(c3));
 }
 // @prim:end mma_imma_sm80
 
@@ -335,6 +408,85 @@ __device__ __forceinline__ int swizzle_col_u4(int row, int col_u4, int shift, in
     return col_u4 ^ ((row >> shift) & mask);
 }
 // @prim:end swizzle_xor
+
+// @prim:begin cp_async_l2_sm80
+__device__ __forceinline__ void cp_async_cg_l2_16(uint32_t smem_addr, const void* gmem_ptr, int src_bytes) {
+    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16, %2;"
+                 :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes) : "memory");
+}
+// @prim:end cp_async_l2_sm80
+
+// @prim:begin cta_swizzle
+// L2-bounded GROUP_M CTA swizzle: walks GROUP_M-tall M-strips before advancing N to keep A in L2.
+__device__ __forceinline__ void cta_swizzle_group_m(
+    int grid_m, int grid_n, int group_m, int& bm_idx, int& bn_idx
+) {
+    if (group_m <= 1) {
+        bm_idx = static_cast<int>(blockIdx.y);
+        bn_idx = static_cast<int>(blockIdx.x);
+        return;
+    }
+    const int linear = static_cast<int>(blockIdx.x) + static_cast<int>(blockIdx.y) * static_cast<int>(gridDim.x);
+    const int group_size = group_m * grid_n;
+    const int grp = linear / group_size;
+    const int rem = linear - grp * group_size;
+    const int first_m = grp * group_m;
+    const int cur_gm = min(group_m, grid_m - first_m);
+    bm_idx = first_m + (rem % cur_gm);
+    bn_idx = rem / cur_gm;
+}
+// @prim:end cta_swizzle
+
+// @prim:begin mma_imma_u8s8_sm80
+__device__ __forceinline__ void mma_u8s8_m16n8k32(int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1, int32_t c0, int32_t c1, int32_t c2, int32_t c3) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};"
+                 : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(c0), "r"(c1), "r"(c2), "r"(c3));
+}
+// @prim:end mma_imma_u8s8_sm80
+
+// @prim:begin quant_pack_sum_sm80
+// Zero-F2I symmetric INT8 quant + pack + int32 row sum (needed for unsigned trellis centering) on sm_80+.
+__device__ __forceinline__ uint32_t quant_f32x4_to_s8x4_sum(
+    float v0, float v1, float v2, float v3, float inv_scale, int32_t& qsum
+) {
+    int32_t q0 = __float_as_int(fminf(fmaxf(v0 * inv_scale, -127.0f), 127.0f) + 12582912.0f) - 0x4B400000;
+    int32_t q1 = __float_as_int(fminf(fmaxf(v1 * inv_scale, -127.0f), 127.0f) + 12582912.0f) - 0x4B400000;
+    int32_t q2 = __float_as_int(fminf(fmaxf(v2 * inv_scale, -127.0f), 127.0f) + 12582912.0f) - 0x4B400000;
+    int32_t q3 = __float_as_int(fminf(fmaxf(v3 * inv_scale, -127.0f), 127.0f) + 12582912.0f) - 0x4B400000;
+    qsum += (q0 + q1) + (q2 + q3);
+    uint32_t hi16, packed;
+    asm("cvt.pack.sat.s8.s32.b32 %0, %1, %2, 0;" : "=r"(hi16) : "r"(q3), "r"(q2));
+    asm("cvt.pack.sat.s8.s32.b32 %0, %1, %2, %3;" : "=r"(packed) : "r"(q1), "r"(q0), "r"(hi16));
+    return packed;
+}
+// @prim:end quant_pack_sum_sm80
+
+// @prim:begin quant_pack_sum_legacy
+// Zero-F2I symmetric INT8 quant + pack + int32 row sum for sm_61..sm_75.
+__device__ __forceinline__ uint32_t quant_f32x4_to_s8x4_sum(
+    float v0, float v1, float v2, float v3, float inv_scale, int32_t& qsum
+) {
+    int32_t q0 = __float_as_int(fminf(fmaxf(v0 * inv_scale, -127.0f), 127.0f) + 12582912.0f) - 0x4B400000;
+    int32_t q1 = __float_as_int(fminf(fmaxf(v1 * inv_scale, -127.0f), 127.0f) + 12582912.0f) - 0x4B400000;
+    int32_t q2 = __float_as_int(fminf(fmaxf(v2 * inv_scale, -127.0f), 127.0f) + 12582912.0f) - 0x4B400000;
+    int32_t q3 = __float_as_int(fminf(fmaxf(v3 * inv_scale, -127.0f), 127.0f) + 12582912.0f) - 0x4B400000;
+    qsum += (q0 + q1) + (q2 + q3);
+    return (static_cast<uint32_t>(q0) & 0xFFu)
+         | ((static_cast<uint32_t>(q1) & 0xFFu) << 8u)
+         | ((static_cast<uint32_t>(q2) & 0xFFu) << 16u)
+         | ((static_cast<uint32_t>(q3) & 0xFFu) << 24u);
+}
+// @prim:end quant_pack_sum_legacy
+
+// @prim:begin vabsdiff4_sq_u8
+// Pure-INT squared L2 distance across 4 packed uint8 elements via __vabsdiffu4 + dp4a.u32.u32 (0 I2F).
+__device__ __forceinline__ uint32_t vabsdiff4_sq_u8(uint32_t a, uint32_t b) {
+    const uint32_t diff = __vabsdiffu4(a, b);
+    uint32_t sq;
+    asm("dp4a.u32.u32 %0, %1, %1, 0;" : "=r"(sq) : "r"(diff));
+    return sq;
+}
+// @prim:end vabsdiff4_sq_u8
 
 // @prim:begin fwht128_warp
 // Exact 128-point orthonormal Walsh-Hadamard transform across 32 lanes x 4 floats (0 SMEM, 0 BAR.SYNC).

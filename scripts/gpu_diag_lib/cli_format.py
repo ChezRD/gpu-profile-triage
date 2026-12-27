@@ -875,11 +875,16 @@ def _project_dot_fields(data: dict[str, Any], fields_csv: str) -> dict[str, Any]
 def _print_codegen(data: dict[str, Any], full: bool = False) -> None:
     status = "PASS" if data.get("passed") else "FAIL"
     mode = data.get("quant") or data.get("epilogue") or "-"
+    oe = data.get("out_epilogue")
+    if oe and oe != "plain":
+        mode = f"{mode}+{oe}"
     vtag = "verified" if data.get("verified") else "no-verify"
     out_s = f" -> {data['out_path']}" if data.get("out_path") else ""
+    hdr_s = f" (shared: {data['shared_header_path']})" if data.get("shared_header_path") else ""
+    bench_s = f" (bench: {data['bench_path']})" if data.get("bench_path") else ""
     print(
         f"CUDA Codegen ({data.get('op')}/{mode} @ {data.get('sm')} [{data.get('rung')}], {vtag}): "
-        f"{status} | kernel={data.get('kernel_name')} ({data.get('source_lines', 0)}L, {data.get('elapsed_ms', 0)}ms){out_s}"
+        f"{status} | kernel={data.get('kernel_name')} ({data.get('source_lines', 0)}L, {data.get('elapsed_ms', 0)}ms){out_s}{hdr_s}{bench_s}"
     )
     pol = data.get("selected_policy")
     if isinstance(pol, dict):

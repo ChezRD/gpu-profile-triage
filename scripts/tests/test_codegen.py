@@ -20,13 +20,16 @@ from gpu_diag_lib.codegen_policy import (  # noqa: E402
     ATTN_QUANTS,
     GEMV_QUANTS,
     IMMA_QUANTS,
+    IMMA_SWAPAB_ONLY_QUANTS,
     LM_HEAD_QUANTS,
     MOE_EPILOGUES,
     NORM_EPILOGUES,
+    TRELLIS_DP_EPILOGUES,
     closed_form_swizzle,
     synthesize_policies,
 )
 from gpu_diag_lib.codegen_tool import TEMPLATES_DIR, render_kernel_source, run_codegen  # noqa: E402
+from gpu_diag_lib.codegen_bench import render_bench_harness  # noqa: E402
 from gpu_diag_lib.common import find_nvidia_bin_optional  # noqa: E402
 from gpu_diag_lib import docker_tool  # noqa: E402
 from gpu_diag_lib.hygiene_tool import run_hygiene  # noqa: E402
@@ -141,19 +144,21 @@ class CodegenPolicyContractTests(unittest.TestCase):
         plan_120 = synthesize_policies(op="gemv", sm="sm_120a", quant="q8_0p")
         self.assertTrue(any("0.5x" in w for w in plan_120["warnings"]), plan_120["warnings"])
 
-    def test_05_all_19_standalone_render_hygiene_clean(self) -> None:
-        """All 19 (op, mode) standalone emissions across all 6 families pass hygiene --strict (0 __CUDA_ARCH__, 0 dead helpers, 0 clones, 0 naming recs)."""
-        cases = (
-            [("gemv", q, None) for q in GEMV_QUANTS]
-            + [("norm_quant", None, e) for e in NORM_EPILOGUES]
-            + [("imma", q, None) for q in IMMA_QUANTS]
-            + [("attn_decode", q, None) for q in ATTN_QUANTS]
-            + [("moe_route", None, e) for e in MOE_EPILOGUES]
-            + [("lm_head_screen", q, None) for q in LM_HEAD_QUANTS]
+    def test_05_all_standalone_render_hygiene_clean(self) -> None:
+        """All (op, mode) standalone emissions across all 7 families (incl. SwapAB fwht128_out & trellis_dp) pass hygiene --strict."""
+        cases: list[tuple[str, str | None, str | None, str | None]] = (
+            [("gemv", q, None, None) for q in GEMV_QUANTS]
+            + [("norm_quant", None, e, None) for e in NORM_EPILOGUES]
+            + [("imma", q, None, None) for q in IMMA_QUANTS]
+            + [("imma", q, None, "fwht128_out") for q in ("int8", "lut16", "trellis_8b_pair")]
+            + [("attn_decode", q, None, None) for q in ATTN_QUANTS]
+            + [("moe_route", None, e, None) for e in MOE_EPILOGUES]
+            + [("lm_head_screen", q, None, None) for q in LM_HEAD_QUANTS]
+            + [("trellis_dp", None, e, None) for e in TRELLIS_DP_EPILOGUES]
         )
         with tempfile.TemporaryDirectory(prefix="gd_cg_hyg_") as td:
-            for op, q, e in cases:
-                plan = synthesize_policies(op=op, sm="sm_89", quant=q, epilogue=e)
+            for op, q, e, oe in cases:
+                plan = synthesize_policies(op=op, sm="sm_89", quant=q, epilogue=e, out_epilogue=oe)
                 cand = plan["candidates"][0]
                 src = render_kernel_source(plan=plan, cand=cand, kernel_name=plan["kernel_name"], standalone=True)
                 self.assertNotIn("__CUDA_ARCH__", src, f"Standalone {op}/{q or e} leaked __CUDA_ARCH__")
@@ -168,7 +173,7 @@ class CodegenPolicyContractTests(unittest.TestCase):
                     check_dead_helpers=True,
                     check_naming=True,
                 )
-                self.assertTrue(hyg["passed"], f"Hygiene failed on {op}/{q or e}: {hyg['violations']}")
+                self.assertTrue(hyg["passed"], f"Hygiene failed on {op}/{q or e}/{oe}: {hyg['violations']}")
                 self.assertEqual(hyg["dead_helpers_report"]["dead_count"], 0, f"Dead helpers in {op}/{q or e}: {hyg['dead_helpers']}")
                 self.assertEqual(hyg["duplicates"]["clones"], 0, f"Clones in {op}/{q or e}: {hyg['duplicates']}")
                 self.assertEqual(hyg["naming_recommendations"]["count"], 0, f"Naming rec in {op}/{q or e}")
@@ -239,6 +244,129 @@ class CodegenPolicyContractTests(unittest.TestCase):
                 res2 = docker_tool.run_cuobjdump(dummy_cubin, ["-sass"])
             self.assertEqual(res2.returncode, 1)
             self.assertEqual(captured_targets, [])
+
+    def test_11_swapab_policy_and_trellis_dp_fail_closed_contracts(self) -> None:
+        """SwapAB quant/epilogue guards, 48 KiB static SMEM ceiling, and trellis_dp parameter validation."""
+        # SwapAB-only quants MUST fail closed on sm_75 (no cp.async / m16n8k32)
+        for q in IMMA_SWAPAB_ONLY_QUANTS:
+            with self.assertRaises(ValueError):
+                synthesize_policies(op="imma", sm="sm_75", quant=q)
+
+        # fwht128_out on classic-only quant or sm_75 MUST fail closed
+        with self.assertRaises(ValueError):
+            synthesize_policies(op="imma", sm="sm_89", quant="q4_0", out_epilogue="fwht128_out")
+        with self.assertRaises(ValueError):
+            synthesize_policies(op="imma", sm="sm_75", quant="int8", out_epilogue="fwht128_out")
+
+        # imma/int8 selects swapab on large GEMM (M>=512, N>=512) and classic when dims omitted
+        p_large = synthesize_policies(op="imma", sm="sm_89", quant="int8", m_dim=2048, n_dim=4096, k_dim=4096)
+        self.assertEqual(p_large["candidates"][0]["engine"], "swapab")
+        p_default = synthesize_policies(op="imma", sm="sm_89", quant="int8")
+        self.assertEqual(p_default["candidates"][0]["engine"], "classic")
+
+        # Every SwapAB candidate MUST fit default 48 KiB static SMEM ceiling
+        for q in ("int8", *IMMA_SWAPAB_ONLY_QUANTS):
+            for oe in ("plain", "fwht128_out"):
+                plan = synthesize_policies(op="imma", sm="sm_89", quant=q, out_epilogue=oe, m_dim=2048, n_dim=4096, k_dim=4096)
+                self.assertTrue(plan["candidates"], f"No candidates for {q}/{oe}")
+                for c in plan["candidates"]:
+                    self.assertLessEqual(c["static_smem_bytes"], 49152, f"Static SMEM > 48 KiB on {q}/{oe}: {c}")
+                    self.assertEqual(c["engine"], "swapab")
+
+        # trellis_dp fail-closed validation
+        with self.assertRaises(ValueError):
+            synthesize_policies(op="trellis_dp", sm="sm_89", epilogue="vabsdiff4_int", states=128)
+        with self.assertRaises(ValueError):
+            synthesize_policies(op="trellis_dp", sm="sm_89", epilogue="vabsdiff4_int", steps=2)
+        with self.assertRaises(ValueError):
+            synthesize_policies(op="trellis_dp", sm="sm_89", epilogue="bad_mode")
+
+    def test_12_shared_header_multi_kernel_zero_clones_and_idempotent(self) -> None:
+        """Multi-kernel `--shared-header` merges ONLY used helpers, is byte-idempotent, and passes `hygiene --strict` with 0 clones & 0 dead helpers."""
+        with tempfile.TemporaryDirectory(prefix="gd_cg_sh_") as td:
+            td_p = Path(td)
+            hdr = td_p / "cg_common.cuh"
+            specs = [
+                ("imma", "int8_g64", None, "plain"),
+                ("imma", "lut16", None, "fwht128_out"),
+                ("imma", "sym64_16b", None, "plain"),
+                ("imma", "trellis_4b", None, "plain"),
+                ("gemv", "vq2d_dup4", None, None),
+                ("gemv", "mxfp4_s3", None, None),
+            ]
+            for op, q, _e, oe in specs:
+                cmd = ["codegen", "--op", op, "--sm", "sm_89", "--quant", q, "--shared-header", str(hdr), "--no-verify", "-o", str(td_p / f"k_{op}_{q}.cu")]
+                if oe and oe != "plain":
+                    cmd.extend(["--out-epilogue", oe])
+                _run_diag(*cmd)
+
+            hdr_once = hdr.read_text(encoding="utf-8")
+            # Re-emitting an existing kernel MUST be byte-identical (idempotent merge)
+            _run_diag("codegen", "--op", "imma", "--sm", "sm_89", "--quant", "lut16", "--out-epilogue", "fwht128_out", "--shared-header", str(hdr), "--no-verify", "-o", str(td_p / "k_imma_lut16.cu"))
+            self.assertEqual(hdr.read_text(encoding="utf-8"), hdr_once)
+
+            # Unused families MUST NOT be pulled into the shared header
+            self.assertNotIn("attn_decode_impl", hdr_once)
+            self.assertNotIn("moe_route_topk", hdr_once)
+            self.assertNotIn("trellis_dp_", hdr_once)
+            # Thin wrapper uses 1-line Policy alias & includes shared header
+            k_txt = (td_p / "k_imma_lut16.cu").read_text(encoding="utf-8")
+            self.assertIn('#include "cg_common.cuh"', k_txt)
+            self.assertIn("using Policy_", k_txt)
+            self.assertNotIn("__CUDA_ARCH__", k_txt)
+
+            # Full project directory hygiene MUST pass with 0 clones and 0 dead helpers
+            hyg = run_hygiene(
+                [td_p],
+                audit_fn=audit_binary_and_sources,
+                check_duplicates=True,
+                check_dead_helpers=True,
+                check_naming=True,
+            )
+            self.assertTrue(hyg["passed"], f"Multi-kernel shared-header hygiene failed: {hyg['violations']}")
+            self.assertEqual(hyg["duplicates"]["clones"], 0, hyg["duplicates"])
+            self.assertEqual(hyg["dead_helpers_report"]["dead_count"], 0, hyg["dead_helpers"])
+            self.assertEqual(hyg["naming_recommendations"]["count"], 0)
+
+    def test_13_emit_bench_clean_strings_and_hygiene_cuda_inline_clone_hint(self) -> None:
+        """`--emit-bench` emits valid single-line C++ string literals with `--plant-fault`, and `hygiene` warns against out-of-line `.cu` helper extraction."""
+        for op, q, e, oe in (
+            ("imma", "lut16", None, "fwht128_out"),
+            ("gemv", "vq2d_dup4", None, None),
+            ("trellis_dp", None, "vabsdiff4_int", None),
+        ):
+            plan = synthesize_policies(op=op, sm="sm_89", quant=q, epilogue=e, out_epilogue=oe, m_dim=256, n_dim=256, k_dim=256)
+            cand = plan["candidates"][0]
+            bsrc = render_bench_harness(
+                plan=plan, cand=cand, kernel_name=plan["kernel_name"],
+                kernel_include_name="k.cu", bench_filename="bench.cu",
+            )
+            self.assertTrue(bsrc.isascii())
+            self.assertIn("--plant-fault", bsrc)
+            self.assertIn("\\n\"", bsrc, f"Bench for {op}/{q or e} missing escaped newline in printf")
+            # Catch unescaped literal newlines inside printf string literals
+            self.assertNotRegex(bsrc, r'printf\([^;]*\n[^"]*"')
+
+        # Verify hygiene clone fix hint on CUDA files warns about CALL.REL.NOINC and points to header-only __forceinline__ + --shared-header
+        dup_block = "\n".join(
+            f"    acc += (in[idx + {i}] ^ 0x5Au) * {i + 3} + (in[idx + {i + 1}] & 0xFFu);"
+            for i in range(10)
+        )
+        cu_dup = (
+            "#include <cstdint>\n"
+            f"__global__ void k_a(const int* __restrict__ in, int* __restrict__ out, int n) {{\n    int idx = blockIdx.x * blockDim.x + threadIdx.x; int acc = 0;\n    if (idx + 12 < n) {{\n{dup_block}\n        out[idx] = acc;\n    }}\n}}\n"
+            f"__global__ void k_b(const int* __restrict__ in, int* __restrict__ out, int n) {{\n    int idx = blockIdx.x * blockDim.x + threadIdx.x; int acc = 0;\n    if (idx + 12 < n) {{\n{dup_block}\n        out[idx] = acc;\n    }}\n}}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="gd_hyg_hint_") as td:
+            p = Path(td) / "dup_test.cu"
+            p.write_text(cu_dup, encoding="utf-8")
+            hyg = run_hygiene([p], audit_fn=audit_binary_and_sources, check_duplicates=True, check_dead_helpers=False)
+            clone_viols = [v for v in hyg["violations"] if v["rule"] == "CODE_DUPLICATION"]
+            self.assertTrue(clone_viols, hyg["violations"])
+            snip = clone_viols[0]["snippet"]
+            self.assertIn("__forceinline__", snip)
+            self.assertIn("CALL.REL.NOINC", snip)
+            self.assertIn("--shared-header", snip)
 
 
 @unittest.skipUnless(_LIVE_SM is not None and _FAIAL_DOCKER_READY, "Requires live NVIDIA GPU + nvcc + Faial Docker image")
@@ -320,6 +448,65 @@ class CodegenLiveSiliconTests(unittest.TestCase):
                 "-I", str(TEMPLATES_DIR), "--max-regs", "128",
             )
             self.assertIn("PASS", pm.stdout)
+
+    def test_14_live_v3_codegen_verify_bench_parity_plant_fault_and_sanitize(self) -> None:
+        """Live closed-loop verify + compiled `--emit-bench` CPU FP64 parity + `--plant-fault` exit 2 + 4/4 compute-sanitizer."""
+        assert _LIVE_SM is not None
+        if int(_LIVE_SM.replace("sm_", "").rstrip("af")) < 80:
+            self.skipTest("SwapAB codegen requires sm_80+")
+        nvcc = find_nvidia_bin_optional("nvcc")
+        assert nvcc
+
+        verify_specs = [
+            ("imma", "lut16", None, "fwht128_out"),
+            ("imma", "int8_g64", None, "plain"),
+            ("imma", "trellis_4b", None, "plain"),
+            ("gemv", "vq2d_dup4", None, None),
+            ("norm_quant", None, "fwht128_quant", None),
+            ("trellis_dp", None, "vabsdiff4_int", None),
+        ]
+        with tempfile.TemporaryDirectory(prefix="gd_cg_v3_live_") as td:
+            td_p = Path(td)
+            for op, q, e, oe in verify_specs:
+                tag = f"{op}_{q or e}_{oe or 'std'}"
+                out_cu = td_p / f"{tag}.cu"
+                bench_cu = td_p / f"bench_{tag}.cu" if op in ("imma", "gemv", "trellis_dp") else None
+                rep = run_codegen(
+                    op=op, sm=_LIVE_SM, quant=q, epilogue=e, out_epilogue=oe,
+                    out_path=out_cu, emit_bench_path=bench_cu, standalone=True, verify=True,
+                )
+                self.assertTrue(rep["passed"], f"Live verify failed on {tag}: {rep['attempts']}")
+                att = rep["attempts"][-1]
+                self.assertEqual(att["ptxas"]["stack_bytes"], 0, tag)
+                self.assertEqual(att["ptxas"]["spill_stores"], 0, tag)
+                self.assertEqual(att["faial"]["drf"], "PASS", tag)
+                self.assertEqual(att["faial"]["bc_verdict"], "PASS", tag)
+                if q != "vq2d_dup4":
+                    self.assertEqual(att["faial"]["bc_max"], 0, tag)
+                self.assertEqual(att["hygiene"]["clones"], 0, tag)
+                self.assertEqual(att["hygiene"]["dead_helpers"], 0, tag)
+
+            # Compile & execute `--emit-bench` for SwapAB IMMA, GEMV, and Trellis DP (parity + plant-fault + 4x sanitize)
+            bench_runs = [
+                ("bench_imma_lut16_fwht128_out.cu", ["--M", "128", "--N", "256", "--K", "256", "--layers", "1", "--warmup", "0", "--iters", "1"]),
+                ("bench_gemv_vq2d_dup4_std.cu", ["--N", "256", "--K", "256", "--layers", "1", "--iters", "1", "--no-graph"]),
+                ("bench_trellis_dp_vabsdiff4_int_std.cu", ["--tiles", "16", "--iters", "1"]),
+            ]
+            for bname, bargs in bench_runs:
+                b_src = td_p / bname
+                b_exe = td_p / bname.replace(".cu", "")
+                cr = subprocess.run(
+                    [nvcc, "-O3", "-std=c++20", "--use_fast_math", f"-arch={_LIVE_SM}", "-I", str(td_p), str(b_src), "-o", str(b_exe)],
+                    text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(cr.returncode, 0, f"nvcc failed on {bname}:\n{cr.stderr}")
+                rr = subprocess.run([str(b_exe), *bargs], text=True, capture_output=True, check=False)
+                self.assertEqual(rr.returncode, 0, f"Bench failed on {bname}:\n{rr.stdout}\n{rr.stderr}")
+                self.assertIn("PARITY: PASS", rr.stdout)
+                pf = subprocess.run([str(b_exe), *bargs, "--plant-fault"], text=True, capture_output=True, check=False)
+                self.assertEqual(pf.returncode, 2, f"--plant-fault did not exit 2 on {bname}: rc={pf.returncode}")
+                sr = _run_diag("sanitize", "--", str(b_exe), *bargs)
+                self.assertIn("Compute-Sanitizer (4-tool): PASS", sr.stdout)
 
 
 if __name__ == "__main__":

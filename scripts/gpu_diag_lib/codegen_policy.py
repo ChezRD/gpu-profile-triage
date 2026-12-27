@@ -6,30 +6,84 @@ from typing import Any
 
 from .ptxas_tool import _estimate_occupancy, _resolve_sm_hw_caps
 
-SUPPORTED_OPS: tuple[str, ...] = ("gemv", "norm_quant", "imma", "attn_decode", "moe_route", "lm_head_screen")
-GEMV_QUANTS: tuple[str, ...] = ("q8_0", "q8_0p", "q4_0", "mxfp4")
-IMMA_QUANTS: tuple[str, ...] = ("int8", "q8_0p", "q4_0", "mxfp4")
-NORM_EPILOGUES: tuple[str, ...] = ("rmsnorm_quant", "rmsnorm_fwht_quant", "swiglu_quant", "silu_quant")
+SUPPORTED_OPS: tuple[str, ...] = (
+    "gemv",
+    "norm_quant",
+    "imma",
+    "attn_decode",
+    "moe_route",
+    "lm_head_screen",
+    "trellis_dp",
+)
+GEMV_QUANTS: tuple[str, ...] = (
+    "q8_0",
+    "q8_0p",
+    "q4_0",
+    "mxfp4",
+    "int8_row",
+    "int8_g64",
+    "int4_g128",
+    "lut16",
+    "vq2d_dup4",
+    "sym64_12b",
+    "sym64_16b",
+    "mxfp4_s3",
+    "trellis_2b",
+    "trellis_4b",
+    "trellis_8b_pair",
+)
+IMMA_SWAPAB_ONLY_QUANTS: tuple[str, ...] = (
+    "int8_g64",
+    "int4_g128",
+    "lut16",
+    "vq2d_dup8",
+    "sym64_12b",
+    "sym64_16b",
+    "mxfp4_s3",
+    "trellis_2b",
+    "trellis_4b",
+    "trellis_8b_pair",
+)
+IMMA_QUANTS: tuple[str, ...] = ("int8", "q8_0p", "q4_0", "mxfp4", *IMMA_SWAPAB_ONLY_QUANTS)
+IMMA_OUT_EPILOGUES: tuple[str, ...] = ("plain", "fwht128_out")
+NORM_EPILOGUES: tuple[str, ...] = (
+    "rmsnorm_quant",
+    "rmsnorm_fwht_quant",
+    "swiglu_quant",
+    "silu_quant",
+    "fwht128_quant",
+    "kronecker_fwht_quant",
+)
 ATTN_QUANTS: tuple[str, ...] = ("q8_kv", "k4v4_kv")
 MOE_EPILOGUES: tuple[str, ...] = ("topk_softmax", "topk_sigmoid", "route_dedup_ballot")
 LM_HEAD_QUANTS: tuple[str, ...] = ("q8_cert", "bitplane_screen")
+TRELLIS_DP_EPILOGUES: tuple[str, ...] = ("prmt_fp32", "vabsdiff4_int")
+
+_MAX_STATIC_SMEM_BYTES = 49152
 
 _QUANT_MODE_MAP: dict[str, dict[str, int]] = {
-    "gemv": {"q8_0": 0, "q8_0p": 1, "q4_0": 2, "mxfp4": 3},
-    "imma": {"int8": 0, "q8_0p": 1, "q4_0": 2, "mxfp4": 3},
+    "gemv": {q: i for i, q in enumerate(GEMV_QUANTS)},
+    "imma": {q: i for i, q in enumerate(IMMA_QUANTS)},
     "attn_decode": {"q8_kv": 0, "k4v4_kv": 1},
     "lm_head_screen": {"q8_cert": 0, "bitplane_screen": 1},
 }
-_EPI_MODE_MAP: dict[str, int] = {
-    "rmsnorm_quant": 0,
-    "rmsnorm_fwht_quant": 1,
-    "swiglu_quant": 2,
-    "silu_quant": 3,
-}
-_MOE_MODE_MAP: dict[str, int] = {
-    "topk_softmax": 0,
-    "topk_sigmoid": 1,
-    "route_dedup_ballot": 2,
+_EPI_MODE_MAP: dict[str, int] = {e: i for i, e in enumerate(NORM_EPILOGUES)}
+_MOE_MODE_MAP: dict[str, int] = {e: i for i, e in enumerate(MOE_EPILOGUES)}
+_TRELLIS_DP_MODE_MAP: dict[str, int] = {e: i for i, e in enumerate(TRELLIS_DP_EPILOGUES)}
+
+# SwapAB 2-CTA/SM static SMEM geometry per quant: (bm, warps_m, warps_n, w_stage_u4, aux_words)
+_SWAPAB_SPEC: dict[str, tuple[int, int, int, int, int]] = {
+    "int8": (128, 2, 4, 128 * 4, 0),
+    "int8_g64": (64, 1, 8, 128 * 4, 3 * 32),
+    "int4_g128": (64, 1, 8, 128 * 2, 0),
+    "lut16": (128, 2, 4, 128 * 2, 0),
+    "vq2d_dup8": (128, 2, 4, 128 * 2, 1024),
+    "sym64_12b": (128, 2, 4, 192, 64),
+    "sym64_16b": (128, 2, 4, 128 * 2, 1024),
+    "mxfp4_s3": (128, 2, 4, 128 * 2, 3 * 128),
+    "trellis_2b": (128, 2, 4, 128, 0),
+    "trellis_4b": (128, 2, 4, 256, 0),
+    "trellis_8b_pair": (64, 1, 8, 512, 0),
 }
 
 _SM_NUM_RE = re.compile(r"^(?:sm_)?(\d+)([af])?$", re.I)
@@ -68,7 +122,13 @@ def rung_label(sm_num: int) -> str:
     return "r5"
 
 
-def default_kernel_name(op: str, sm_num: int, quant: str | None, epilogue: str | None) -> str:
+def default_kernel_name(
+    op: str,
+    sm_num: int,
+    quant: str | None,
+    epilogue: str | None,
+    out_epilogue: str | None = None,
+) -> str:
     rung = rung_label(sm_num)
     if op == "gemv":
         return f"k_{rung}_gemv_{quant}"
@@ -80,6 +140,10 @@ def default_kernel_name(op: str, sm_num: int, quant: str | None, epilogue: str |
         return f"k_{rung}_moe_{epilogue}"
     if op == "lm_head_screen":
         return f"k_{rung}_argmax_{quant}"
+    if op == "trellis_dp":
+        return f"k_{rung}_quant_trellis_{epilogue}"
+    if out_epilogue and out_epilogue != "plain":
+        return f"k_{rung}_imma_{quant}_{out_epilogue}"
     return f"k_{rung}_imma_{quant}"
 
 
@@ -120,6 +184,10 @@ def synthesize_policies(
     sm: str,
     quant: str | None = None,
     epilogue: str | None = None,
+    out_epilogue: str | None = None,
+    group_m: int | None = None,
+    states: int | None = None,
+    steps: int | None = None,
     m_dim: int | None = None,
     n_dim: int | None = None,
     k_dim: int | None = None,
@@ -169,13 +237,18 @@ def synthesize_policies(
     warnings: list[str] = []
     q_norm: str | None = None
     e_norm: str | None = None
+    oe_norm: str | None = None
+
+    if group_m is not None and (group_m < 1 or group_m > 32):
+        raise ValueError(f"`--group-m` must be in [1, 32] (got {group_m}).")
 
     if op_norm == "gemv":
         q_norm = (quant or "q8_0p").strip().lower()
         if q_norm not in GEMV_QUANTS:
             raise ValueError(f"Unsupported `--quant` `{quant}` for `gemv` (supported: {', '.join(GEMV_QUANTS)}).")
-        if k_dim is not None and (k_dim <= 0 or k_dim % 32 != 0):
-            raise ValueError(f"`gemv` requires `-K` to be a positive multiple of 32 (got {k_dim}).")
+        k_req = 128 if q_norm in ("int4_g128", "trellis_2b", "trellis_4b", "trellis_8b_pair") else (64 if q_norm == "int8_g64" else 32)
+        if k_dim is not None and (k_dim <= 0 or k_dim % k_req != 0):
+            raise ValueError(f"`gemv` ({q_norm}) requires `-K` to be a positive multiple of {k_req} (got {k_dim}).")
         if sm_num >= 120:
             warnings.append(
                 f"{sm_norm} throttles `IDP.4A` (`dp4a`) by 0.5x (4.0 cyc vs 2.0 cyc on sm_89); "
@@ -188,7 +261,7 @@ def synthesize_policies(
                 f"Unsupported `--epilogue` `{epilogue}` for `norm_quant` (supported: {', '.join(NORM_EPILOGUES)})."
             )
         if k_dim is not None:
-            align_req = 128 if e_norm == "rmsnorm_fwht_quant" else 4
+            align_req = 128 if e_norm in ("rmsnorm_fwht_quant", "fwht128_quant", "kronecker_fwht_quant") else 4
             if k_dim <= 0 or k_dim % align_req != 0:
                 raise ValueError(
                     f"`norm_quant` ({e_norm}) requires `-K` (hidden dim D) to be a positive multiple of {align_req} (got {k_dim})."
@@ -217,6 +290,18 @@ def synthesize_policies(
             )
         if k_dim is not None and (k_dim <= 0 or k_dim % 32 != 0):
             raise ValueError(f"`lm_head_screen` requires `-K` to be a positive multiple of 32 (got {k_dim}).")
+    elif op_norm == "trellis_dp":
+        e_norm = (epilogue or "prmt_fp32").strip().lower()
+        if e_norm not in TRELLIS_DP_EPILOGUES:
+            raise ValueError(
+                f"Unsupported `--epilogue` `{epilogue}` for `trellis_dp` (supported: {', '.join(TRELLIS_DP_EPILOGUES)})."
+            )
+        st_n = states if states is not None else 64
+        if st_n not in (16, 32, 64):
+            raise ValueError(f"`trellis_dp` requires `--states` in {{16, 32, 64}} (got {st_n}).")
+        steps_n = steps if steps is not None else 32
+        if steps_n < 4 or steps_n > 64:
+            raise ValueError(f"`trellis_dp` requires `--steps` in [4, 64] (got {steps_n}).")
     else:  # imma
         if sm_num < 75:
             raise ValueError(
@@ -226,19 +311,40 @@ def synthesize_policies(
         q_norm = (quant or "int8").strip().lower()
         if q_norm not in IMMA_QUANTS:
             raise ValueError(f"Unsupported `--quant` `{quant}` for `imma` (supported: {', '.join(IMMA_QUANTS)}).")
-        k_align = 64 if sm_num >= 80 else 32
+        oe_norm = (out_epilogue or "plain").strip().lower()
+        if oe_norm not in IMMA_OUT_EPILOGUES:
+            raise ValueError(
+                f"Unsupported `--out-epilogue` `{out_epilogue}` for `imma` (supported: {', '.join(IMMA_OUT_EPILOGUES)})."
+            )
+        if q_norm in IMMA_SWAPAB_ONLY_QUANTS and sm_num < 80:
+            raise ValueError(
+                f"`imma/{q_norm}` uses sm_80+ SwapAB `cp.async` + `m16n8k32` (not available on `{sm_norm}`). "
+                "Use `sm_80+` or `--quant int8|q8_0p|q4_0|mxfp4` on `sm_75`."
+            )
+        if oe_norm == "fwht128_out" and (sm_num < 80 or q_norm not in _SWAPAB_SPEC):
+            raise ValueError(
+                f"`--out-epilogue fwht128_out` requires `sm_80+` with a SwapAB quant (`int8` or {', '.join(IMMA_SWAPAB_ONLY_QUANTS)})."
+            )
+        k_align = 128 if q_norm == "int4_g128" else (64 if sm_num >= 80 else 32)
         if k_dim is not None and (k_dim <= 0 or k_dim % k_align != 0):
-            raise ValueError(f"`imma` on {sm_norm} requires `-K` to be a positive multiple of {k_align} (got {k_dim}).")
+            raise ValueError(f"`imma` ({q_norm}) on {sm_norm} requires `-K` to be a positive multiple of {k_align} (got {k_dim}).")
 
     raw_templates: list[dict[str, Any]] = []
 
     if op_norm == "gemv":
         q_mode = _QUANT_MODE_MAP["gemv"][q_norm or "q8_0p"]
+        is_trellis = q_norm in ("trellis_2b", "trellis_4b", "trellis_8b_pair")
         if threads is not None:
             raw_templates = [
                 {"name": "user_rows2", "threads": threads, "rows_per_warp": 2, "max_regs": 64, "min_ctas": 2, "quant_mode": q_mode},
                 {"name": "user_rows1", "threads": threads, "rows_per_warp": 1, "max_regs": 64, "min_ctas": 2, "quant_mode": q_mode},
                 {"name": "user_lowreg", "threads": threads, "rows_per_warp": 1, "max_regs": 48, "min_ctas": 3, "quant_mode": q_mode},
+            ]
+        elif is_trellis:
+            raw_templates = [
+                {"name": "trellis_128t_4w", "threads": 128, "rows_per_warp": 4, "max_regs": 64, "min_ctas": 4, "quant_mode": q_mode},
+                {"name": "trellis_256t_8w", "threads": 256, "rows_per_warp": 2, "max_regs": 64, "min_ctas": 2, "quant_mode": q_mode},
+                {"name": "trellis_128t_lean", "threads": 128, "rows_per_warp": 4, "max_regs": 48, "min_ctas": 6, "quant_mode": q_mode},
             ]
         else:
             raw_templates = [
@@ -247,8 +353,21 @@ def synthesize_policies(
                 {"name": "streaming_r1_128t_lean", "threads": 128, "rows_per_warp": 1, "max_regs": 48, "min_ctas": 4, "quant_mode": q_mode},
             ]
         for t in raw_templates:
-            t["static_smem_bytes"] = 0
-            t["barriers"] = 0
+            warps = t["threads"] // 32
+            if q_norm == "vq2d_dup4":
+                t["static_smem_bytes"], t["barriers"] = 512 * 4, 1
+            elif q_norm == "sym64_12b":
+                t["static_smem_bytes"], t["barriers"] = 64 * 4, 1
+            elif q_norm == "sym64_16b":
+                t["static_smem_bytes"], t["barriers"] = 1024 * 4, 1
+            elif q_norm in ("trellis_2b", "trellis_4b"):
+                t["static_smem_bytes"], t["barriers"] = warps * 16 * 4 + 4, 1
+            elif q_norm == "trellis_8b_pair":
+                t["static_smem_bytes"], t["barriers"] = 2 * warps * 16 * 4, 1
+            elif q_norm in ("lut16", "mxfp4_s3"):
+                t["static_smem_bytes"], t["barriers"] = 4, 0
+            else:
+                t["static_smem_bytes"], t["barriers"] = 0, 0
             t["forbid_evict_first"] = False
             t["require_evict_first"] = sm_num >= 80
 
@@ -260,7 +379,7 @@ def synthesize_policies(
                 {"name": "user_norm_lean", "threads": threads, "max_regs": 48, "min_ctas": 3, "epi_mode": e_mode},
             ]
         else:
-            narrow = (k_dim is not None and k_dim <= 1024)
+            narrow = (k_dim is not None and k_dim <= 1024) or e_norm in ("fwht128_quant", "kronecker_fwht_quant")
             if narrow:
                 raw_templates = [
                     {"name": "norm_128t_narrow", "threads": 128, "max_regs": 64, "min_ctas": 3, "epi_mode": e_mode},
@@ -275,9 +394,8 @@ def synthesize_policies(
                 ]
         for t in raw_templates:
             warps = t["threads"] // 32
-            # __shared__ float s_sum[kWarps] + s_max[kWarps]
-            t["static_smem_bytes"] = 2 * warps * 4
-            t["barriers"] = 1
+            t["static_smem_bytes"] = (warps * 4) if e_norm == "kronecker_fwht_quant" else (2 * warps * 4)
+            t["barriers"] = 2 if e_norm == "fwht128_quant" else 1
 
     elif op_norm == "attn_decode":
         q_mode = _QUANT_MODE_MAP["attn_decode"][q_norm or "q8_kv"]
@@ -343,38 +461,125 @@ def synthesize_policies(
             t["require_evict_first"] = sm_num >= 80
             t["forbid_evict_first"] = False
 
+    elif op_norm == "trellis_dp":
+        dp_mode = _TRELLIS_DP_MODE_MAP[e_norm or "prmt_fp32"]
+        st_n = states if states is not None else 64
+        steps_n = steps if steps is not None else 32
+        base_th = threads if threads is not None else max(64, st_n)
+        raw_templates = [
+            {
+                "name": f"trellis_dp_s{st_n}_t{base_th}",
+                "threads": base_th,
+                "states": st_n,
+                "branch": 4,
+                "branch_bits": 2,
+                "steps": steps_n,
+                "max_regs": 80,
+                "min_ctas": 3 if base_th <= 128 else 2,
+                "dp_mode": dp_mode,
+            },
+            {
+                "name": f"trellis_dp_s{st_n}_t{base_th}_wide",
+                "threads": base_th,
+                "states": st_n,
+                "branch": 4,
+                "branch_bits": 2,
+                "steps": steps_n,
+                "max_regs": 96,
+                "min_ctas": 2,
+                "dp_mode": dp_mode,
+            },
+        ]
+        for t in raw_templates:
+            t["static_smem_bytes"] = (2 * st_n + steps_n * st_n) * 4
+            t["barriers"] = 2
+
     else:  # imma
         q_mode = _QUANT_MODE_MAP["imma"][q_norm or "int8"]
-        if sm_num >= 80:
+        use_swapab = (
+            sm_num >= 80
+            and (
+                (q_norm in IMMA_SWAPAB_ONLY_QUANTS)
+                or (
+                    q_norm == "int8"
+                    and (
+                        oe_norm == "fwht128_out"
+                        or group_m is not None
+                        or (m_dim is not None and m_dim >= 512 and n_dim is not None and n_dim >= 512)
+                    )
+                )
+            )
+        )
+        if use_swapab:
+            bm_s, wm_s, wn_s, w_u4, aux_w = _SWAPAB_SPEC[q_norm or "int8"]
+            gm_eff = group_m if group_m is not None else 8
+            aux_b = (aux_w if aux_w > 0 else 1) * 4
+            epi_b = (16 * 128 if oe_norm == "fwht128_out" else 1) * 4
+            cands_swapab: list[dict[str, Any]] = []
+            for stg in (3, 2):
+                smem_b = stg * (bm_s * 4 + w_u4) * 16 + aux_b + epi_b
+                if smem_b > _MAX_STATIC_SMEM_BYTES:
+                    continue
+                cands_swapab.append(
+                    {
+                        "name": f"swapab_{bm_s}x128x64_s{stg}_256t",
+                        "engine": "swapab",
+                        "out_epilogue": oe_norm or "plain",
+                        "group_m": gm_eff,
+                        "bm": bm_s, "bn": 128, "bk": 64, "stages": stg,
+                        "warps_m": wm_s, "warps_n": wn_s, "threads": 256,
+                        "max_regs": 128, "min_ctas": 2, "quant_mode": q_mode,
+                        "static_smem_bytes": smem_b,
+                    }
+                )
+            raw_templates = cands_swapab
+            for t in raw_templates:
+                sw_shift, sw_mask = closed_form_swizzle(t["bk"])
+                t["swizzle_shift"] = sw_shift
+                t["swizzle_mask"] = sw_mask
+                t["barriers"] = 3 if oe_norm == "fwht128_out" else 2
+                t["forbid_evict_first"] = True
+                t["require_evict_first"] = False
+        elif sm_num >= 80:
             # Enforce BK >= 64 on sm_80+ (BAN-18: BK=32 has kSbCount=1 and loses 35-58% TOPS)
             # 256t (4x2 warps) on 64x64x64 gives kWm=1, kWn=4 (16 accs -> <=80..128 regs, 0 B stack across all quants)
             cands_imma: list[dict[str, Any]] = [
                 {
                     "name": "imma_64x64x64_s3_256t",
+                    "engine": "classic",
+                    "out_epilogue": "plain",
                     "bm": 64, "bn": 64, "bk": 64, "stages": 3,
                     "warps_m": 4, "warps_n": 2, "threads": 256,
                     "max_regs": 128, "min_ctas": 2, "quant_mode": q_mode,
                 },
                 {
                     "name": "imma_64x64x64_s2_256t_lean",
+                    "engine": "classic",
+                    "out_epilogue": "plain",
                     "bm": 64, "bn": 64, "bk": 64, "stages": 2,
                     "warps_m": 4, "warps_n": 2, "threads": 256,
                     "max_regs": 80, "min_ctas": 3, "quant_mode": q_mode,
                 },
                 {
                     "name": "imma_64x64x64_s3_128t",
+                    "engine": "classic",
+                    "out_epilogue": "plain",
                     "bm": 64, "bn": 64, "bk": 64, "stages": 3,
                     "warps_m": 2, "warps_n": 2, "threads": 128,
                     "max_regs": 128, "min_ctas": 4, "quant_mode": q_mode,
                 },
                 {
                     "name": "imma_128x64x64_s2_256t",
+                    "engine": "classic",
+                    "out_epilogue": "plain",
                     "bm": 128, "bn": 64, "bk": 64, "stages": 2,
                     "warps_m": 4, "warps_n": 2, "threads": 256,
                     "max_regs": 128, "min_ctas": 2, "quant_mode": q_mode,
                 },
                 {
                     "name": "imma_128x128x64_s2_256t_wide",
+                    "engine": "classic",
+                    "out_epilogue": "plain",
                     "bm": 128, "bn": 128, "bk": 64, "stages": 2,
                     "warps_m": 4, "warps_n": 2, "threads": 256,
                     "max_regs": 240, "min_ctas": 1, "quant_mode": q_mode,
@@ -389,36 +594,50 @@ def synthesize_policies(
             ):
                 cands_imma = [cands_imma[4], cands_imma[3], cands_imma[0], cands_imma[1]]
             raw_templates = cands_imma
+            for t in raw_templates:
+                sw_shift, sw_mask = closed_form_swizzle(t["bk"])
+                t["swizzle_shift"] = sw_shift
+                t["swizzle_mask"] = sw_mask
+                t["static_smem_bytes"] = t["stages"] * (t["bm"] + t["bn"]) * t["bk"]
+                t["barriers"] = 2
+                t["forbid_evict_first"] = True
+                t["require_evict_first"] = False
         else:
             # sm_75 Turing IMMA.8816 (64 KiB SMEM, 32 max warps/SM)
             raw_templates = [
                 {
                     "name": "imma75_64x64x32_s2_128t",
+                    "engine": "classic",
+                    "out_epilogue": "plain",
                     "bm": 64, "bn": 64, "bk": 32, "stages": 2,
                     "warps_m": 2, "warps_n": 2, "threads": 128,
                     "max_regs": 80, "min_ctas": 2, "quant_mode": q_mode,
                 },
                 {
                     "name": "imma75_64x32x32_s2_128t",
+                    "engine": "classic",
+                    "out_epilogue": "plain",
                     "bm": 64, "bn": 32, "bk": 32, "stages": 2,
                     "warps_m": 2, "warps_n": 2, "threads": 128,
                     "max_regs": 80, "min_ctas": 2, "quant_mode": q_mode,
                 },
                 {
                     "name": "imma75_32x32x32_s2_128t",
+                    "engine": "classic",
+                    "out_epilogue": "plain",
                     "bm": 32, "bn": 32, "bk": 32, "stages": 2,
                     "warps_m": 2, "warps_n": 2, "threads": 128,
                     "max_regs": 64, "min_ctas": 2, "quant_mode": q_mode,
                 },
             ]
-        for t in raw_templates:
-            sw_shift, sw_mask = closed_form_swizzle(t["bk"])
-            t["swizzle_shift"] = sw_shift
-            t["swizzle_mask"] = sw_mask
-            t["static_smem_bytes"] = t["stages"] * (t["bm"] + t["bn"]) * t["bk"]
-            t["barriers"] = 2
-            t["forbid_evict_first"] = True
-            t["require_evict_first"] = False
+            for t in raw_templates:
+                sw_shift, sw_mask = closed_form_swizzle(t["bk"])
+                t["swizzle_shift"] = sw_shift
+                t["swizzle_mask"] = sw_mask
+                t["static_smem_bytes"] = t["stages"] * (t["bm"] + t["bn"]) * t["bk"]
+                t["barriers"] = 2
+                t["forbid_evict_first"] = True
+                t["require_evict_first"] = False
 
     # Filter & score candidates against exact SM hardware caps and user constraints
     valid: list[dict[str, Any]] = []
@@ -482,7 +701,8 @@ def synthesize_policies(
         "rung": rung_label(sm_num),
         "quant": q_norm,
         "epilogue": e_norm,
-        "kernel_name": default_kernel_name(op_norm, sm_num, q_norm, e_norm),
+        "out_epilogue": oe_norm,
+        "kernel_name": default_kernel_name(op_norm, sm_num, q_norm, e_norm, oe_norm),
         "hw_caps": {
             "max_regs_per_sm": max_regs_per_sm,
             "max_warps_per_sm": max_warps_per_sm,
