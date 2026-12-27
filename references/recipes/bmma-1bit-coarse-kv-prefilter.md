@@ -28,7 +28,8 @@ Because `BMMA.168256.XOR.POPC` evaluates 256-bit binary dot products per instruc
 
 ## Verification & Falsifier
 
-- Profile with `ncu`: confirm total DRAM bytes read (`dram__bytes_read.sum`) drops proportionally to $(1/b_{\text{exact}} + f_{\text{surv}})$ and net decode attention latency improves over full-cache exact `K5V5` at 16K and 64K context.
+- Profile with `ncu` and `cuobjdump` (`sass-inspect`): confirm `BMMA.168256.XOR.POPC` is emitted with `0 B` stack (e.g., `REG:86 STACK:0` on `sm_89`), total DRAM bytes read (`dram__bytes_read.sum`) drops proportionally to $(1/b_{\text{exact}} + f_{\text{surv}})$, and net decode attention latency improves over full-cache exact `K5V5` at 16K and 64K context.
+- **Boundary contrast (`p * q < 8` vs multi-bit GEMM):** On `sm_89`, `BMMA.168256.XOR.POPC` wins cleanly on 1-bit KV coarse screening (`p * q = 1 < 8`), whereas applying bitplane `BMMA` to 2-bit/multi-bit GEMM (`k_pack_x_2b` overhead `32.58 us`) **lost `-2.3%`** against native `IMMA.16832` (`64.79 TOPS` vs `66.31 TOPS` pair-row) — confirming that `BMMA` should stay strictly in the $p \cdot q < 8$ regime (1-bit coarse KV / `W1A1` / opt-in `W1A4`).
 - Validate accuracy on 16K/64K needle-in-a-haystack retrieval and greedy token parity against exact `K5V5` (target 0% quality degradation).
 - Falsifier: if required $f_{\text{surv}}$ for 0% retrieval loss exceeds the bandwidth break-even threshold (including coarse-pass read + top-K selection overhead), disable pre-filtering for that head or layer.
 

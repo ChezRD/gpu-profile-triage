@@ -34,12 +34,15 @@ python3 "$DIAG" nsys-capture -o /tmp/nsys_run --json-out /tmp/diag_nsys.json --c
 
 # 1b. Multi-kernel NCU capture (auto-selects top hot NSYS kernels to >=75% cov, auto-translates C++ `<128, true>`, locks GPU+clocks, auto-merges JSON):
 python3 "$DIAG" ncu-capture -o /tmp/ncu_batch --from-nsys /tmp/diag_nsys.json --top 8 --clocks <SM_MHZ> --json-out /tmp/diag_ncu.json -- <cmd>
-# Or single/explicit kernels (repeatable -k):
-python3 "$DIAG" ncu-capture -o /tmp/ncu_k -k 'k_name<128, 2, true>' -c 1 -- <cmd>
+# Or single/explicit kernels (repeatable -k; forwards --launch-skip-before-match, --target-processes all, repeatable --extra/--extra-ncu-arg):
+python3 "$DIAG" ncu-capture -o /tmp/ncu_k -k 'k_name<128, 2, true>' -c 1 [--launch-skip-before-match 4] [--target-processes all] [--extra=--cache-control=none] -- <cmd>
+# Extract raw metrics from an existing .ncu-repz without raw `ncu --import --page raw --csv`:
+python3 "$DIAG" ncu /tmp/ncu_k.ncu-repz --raw-metrics bank_conflicts,shared_ld
 
-# 1c. Per-line SASS bank conflicts (L1 Conflicts Shared N-Way, never drops samples==0!), warp stalls, and declarative SASS signature proof:
+# 1c. Per-line SASS bank conflicts (L1 Conflicts Shared N-Way, never drops samples==0!), warp stalls, single-kernel SASS/resource inspector, and declarative SASS signature proof:
 python3 "$DIAG" sass-conflicts /tmp/ncu_batch/*.ncu-rep* --top 10
 python3 "$DIAG" sass-stalls    /tmp/ncu_batch/*.ncu-rep* --top 5
+python3 "$DIAG" sass-inspect   <exe_or_cubin> --kernel <re> [--grep "IMMA|LDS|STS|MUFU"] [--context 2] [--resources-only]
 python3 "$DIAG" sass-verify    <exe_or_cubin> --expect aligned_vec_copy imma_s8 [--kernel <re>]   # fail-closed required + forbidden SASS gate
 
 # 1d. Binary spills (STACK==0), Pure-INT global+SMEM FP gate, SASS IMAD.WIDE/HI + MUFU offload audit, & source hygiene + jscpd clone gate:
@@ -55,7 +58,7 @@ python3 "$DIAG" sync-check <target.cu|.cuh> [-I "$SRC"] [--instantiate 'ns::k_fo
 python3 "$DIAG" triage --nsys /tmp/diag_nsys.json --ncu /tmp/diag_ncu.json --audit /tmp/diag_audit.json \
   --out-dir /tmp/triage [--bytes-per-round <GB> --bw-gb-s <BW>] [--ledger /tmp/hyp_ledger.jsonl] [--read-recipes 3]
 ```
-*(Inspect any JSON with `show <file.json> [--full] [--kernel <re>]` — never ad-hoc `json.load()`; full-text BM25 recipe search: `recipes --search "<free text>"`; MoE cache ceiling sim: `route-sim <trace.jsonl|--demo skewed> --fraction 0.5`; KB integrity gate: `kb-lint`.)*
+*(Inspect any JSON with `show <file.json> [--full] [--kernel <re>] [--json --fields a,b.c]` — never ad-hoc `json.load()`; full-text BM25 recipe search: `recipes --search "<free text>" [--top|--limit N]` / `recipes --read|--id <slug>`; MoE cache ceiling sim: `route-sim <trace.jsonl|--demo skewed> --fraction 0.5`; KB integrity gate: `kb-lint`.)*
 
 ### Step 2 — 100% Coverage Before First Edit
 ```bash
@@ -83,7 +86,7 @@ Fix top-down by descending `loss_ms` after `check-coverage == 0` (always edit `.
 4. **Unified Cross-Rung `ptxas` + All-4 `compute-sanitizer` + Multi-Context `diff` + Causal Ablation & Proof Packet (strictly AFTER the final edit!):**
    ```bash
    python3 "$DIAG" ptxas-matrix <target.cu> --archs sm_61,sm_70,sm_75,sm_80,sm_86,sm_89,sm_90a,sm_100a,sm_120a [-I "$SRC"] [--max-regs 128]
-   python3 "$DIAG" sanitize -- <test_binary> [args...]   # memcheck + initcheck(global+shared!) + racecheck(hazard, fails on warnings>0) + synccheck
+   python3 "$DIAG" sanitize [--tools memcheck,synccheck --launch-timeout 10 --timeout 60] -- <test_binary> [args...]   # default: all 4 tools (memcheck + initcheck[global+shared!] + racecheck[hazard, fails on warnings>0] + synccheck)
    python3 "$DIAG" diff --matrix 4K=/tmp/b4k.json:/tmp/a4k.json 16K=/tmp/b16k.json:/tmp/a16k.json 64K=/tmp/b64k.json:/tmp/a64k.json --max-regress-pct 3.0
    python3 "$DIAG" ablate --champion "<cmd>" --variant no_opt="<cmd>" --clocks <SM_MHZ> --iters 5 --strict
    python3 "$DIAG" ledger add --file /tmp/hyp_ledger.jsonl --id <id> --category <cat> --verdict WIN|LOSE|NOISE --summary "<what>" --revisit-when "<condition>"
@@ -98,4 +101,4 @@ Fix top-down by descending `loss_ms` after `check-coverage == 0` (always edit `.
 ## Full Reference Docs (Read On Demand)
 - **[references/gpu-autonomy-and-levers.md](references/gpu-autonomy-and-levers.md)** — GPU autonomy patterns, Pure-INT/Ozaki-2/3/bit-trick catalog, SASS `IMAD` cycle table, Dense/MoE/Hybrid lever matrix.
 - **[references/diagnosis-matrix.md](references/diagnosis-matrix.md)** — Full `nsys`/`ncu` signal-to-fix lookup, bare-metal rules, measurement traps.
-- **[references/recipes-index.md](references/recipes-index.md)** — 377 `WIN`/`CONDITIONAL`/`ANTI` recipes (query via `gpu_diag.py recipes` / `advise` / `triage --read-recipes`).
+- **[references/recipes-index.md](references/recipes-index.md)** — 380 `WIN`/`CONDITIONAL`/`ANTI` recipes (query via `gpu_diag.py recipes` / `advise` / `triage --read-recipes`).
