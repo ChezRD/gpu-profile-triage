@@ -16,116 +16,108 @@ _STOPWORDS = frozenset({
     "using", "via", "when", "with", "without", "how", "why", "vs",
 })
 
-# Pure hardware/CUDA/SASS domain synonym expansion (zero engine/framework names)
-_DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
-    "umma": ("tcgen05", "sm_100"),
-    "tcgen05": ("umma", "sm_100"),
-    "imma": ("dp4a", "int8"),
-    "dp4a": ("imma", "int8"),
-    "smem": ("shared", "bank"),
-    "bc": ("bank", "conflict", "swizzle"),
-    "swizzle": ("xor", "bank", "conflict"),
-    "ldgsts": ("cp.async", "async"),
-    "cp.async": ("ldgsts", "async"),
-    "tma": ("utmaldg", "utmastg", "sm_90"),
-    "ex2": ("exp2", "mufu", "softmax"),
-    "exp2": ("ex2", "mufu", "softmax"),
-    "sfu": ("mufu", "vq_mufu"),
-    "mufu": ("sfu", "ex2"),
-    "sm89": ("sm_89", "ada"),
-    "ada": ("sm_89",),
-    "sm90": ("sm_90", "hopper"),
-    "hopper": ("sm_90", "wgmma"),
-    "sm100": ("sm_100", "blackwell", "tcgen05"),
-    "sm120": ("sm_120", "blackwell"),
-    "gdn": ("deltanet", "wy", "recurrence"),
-    "deltanet": ("gdn", "wy", "recurrence"),
-    "ozaki": ("ozaki-2", "ozaki-3", "mantissa"),
-    "ldsm": ("ldmatrix", "swizzle"),
-    "ldmatrix": ("ldsm", "swizzle"),
-    "sts128": ("sts.128", "bank", "swizzle"),
-    "spill": ("stl", "ldl", "register"),
-    "pdl": ("griddepcontrol", "prologue"),
-    "clc": ("clusterlaunchcontrol", "work-stealing"),
-    "l2": ("persisting", "flush", "cache"),
-    "e0m3": ("omma", "sm_120", "int4", "scale_vec"),
-    "e3m4": ("qmma", "sm_120", "int5", "int6"),
-    "omma": ("e0m3", "fp4", "sm_120"),
-    "qmma": ("e3m4", "fp8", "sm_89", "sm_120"),
-    "redux": ("reduce_max_sync", "warp", "absmax"),
-    "f2ip": ("cvt.pack", "int8", "pack"),
-    "swar": ("lop3", "sub-byte", "unpack"),
-    "mxfp4": ("e8m0", "e2m1", "prmt"),
-    "e8m0": ("mxfp4", "octave", "spread"),
-    "w4a8": ("ldsm", "imma", "kscalek", "int16"),
-    "w2a4": ("ldsm", "imma.s4", "0x83b"),
-    "flatk16b": ("flat", "zero-swizzle", "gemv", "imma", "ldsm"),
-    "fwht": ("hadamard", "bar.sync", "butterfly"),
-    "hadamard": ("fwht", "bar.sync", "rotation"),
-    "nvrtc": ("pch", "precompiled", "autotune"),
-    "pch": ("nvrtc", "precompiled", "heap"),
-    "raster": ("group_m", "l2", "swizzle"),
-    "streamk": ("stream-k", "wave", "merge", "divisor"),
-    "rcp": ("mufu.rcp", "0x7ef311c2", "newton", "sfu"),
-    "rsq": ("rsqrt", "mufu.rsq", "0x5f375a86", "sfu"),
-    "rsqrt": ("rsq", "mufu.rsq", "0x5f375a86", "sfu"),
-    "lg2": ("log2", "mufu.lg2", "sfu"),
-    "log2": ("lg2", "mufu.lg2", "sfu"),
-    "tanh": ("mufu.tanh", "silu", "sigmoid", "sfu"),
-    "silu": ("tanh", "mufu.tanh", "epilogue"),
-    "crt": ("ozaki", "coprime", "moduli", "modulo"),
-    "modulo": ("mod", "crt", "ozaki", "12582912"),
-    "f2i": ("vq_mufu", "f2ip", "magic-bias"),
-    "i2f": ("vq_mufu", "i2fp", "int_pipe"),
-    "i2fp": ("f2ip", "int_pipe", "vq_mufu"),
-    "vimnmx3": ("fmnmx3", "clamp", "sm_90"),
-    "fmnmx3": ("vimnmx3", "ffma2", "sm_100"),
-    "ffma2": ("fadd2", "fmul2", "fp32x2", "sm_100"),
-    "esc": ("ozaki", "unsigned", "slice", "exponent"),
-    "numa": ("ccx", "interleave", "threads", "offload"),
-    "ccx": ("numa", "threads", "offload", "barrier"),
-    "dimm": ("thermal", "throttle", "ddr4", "ddr5", "offload"),
-    "skew": ("router", "decaying", "cache", "weak-skew", "moe"),
-    "decaying": ("cache", "lfu", "lru", "skew", "moe"),
-    "interleave": ("numa", "channels", "ddr4", "offload"),
-    "belady": ("route-sim", "lru", "heat", "cache", "moe"),
-    "pruning": ("tree", "draft", "budgeting", "cold", "moe"),
-    "budgeting": ("moe-spec", "coprune", "pruning", "cold", "moe"),
-    "btrfs": ("zstd", "nodatacow", "chattr", "o_direct", "nvme"),
-    "zstd": ("btrfs", "nodatacow", "chattr", "o_direct", "compression"),
-    "nodatacow": ("btrfs", "chattr", "zstd", "o_direct", "cow"),
-    "tmpfs": ("o_direct", "einval", "mincore", "nvme", "cgroup"),
-    "p2p": ("posted-write", "iommu", "acs", "all-reduce", "pcie"),
-    "mmproj": ("vision", "vit", "lent-vram", "streaming", "multimodal"),
-    "nvfp4": ("e2m1", "ue4m3", "two-limb", "limb", "fp16"),
-    "v-skip": ("sparsity", "softmax", "decode", "attention", "anti"),
-    "qjl": ("turboquant", "polarquant", "fwht", "kv-cache", "residual"),
-    "turboquant": ("qjl", "polarquant", "fwht", "kv-cache", "rotated"),
-    "batch-invariant": ("determinism", "split_size", "split-kv", "reproducible", "ulp"),
-    "rescaling": ("softmax", "conditional", "flashattention", "exp2", "sfu"),
-    "piecewise": ("cudagraph", "graph_pool", "execupdate", "vram", "buckets"),
-    "page-first": ("layer-first", "hicache", "offload", "dma", "coalescing"),
-    "dbo": ("tbo", "alltoall", "shared-expert", "overlap", "ep"),
-    "syncthreads": ("barrier", "bar.sync", "its", "divergence", "uniformity"),
-    "syncwarp": ("bar.warp.sync", "its", "activemask", "shfl", "mask"),
-    "its": ("syncthreads", "syncwarp", "activemask", "divergence", "reconverge"),
-    "activemask": ("syncwarp", "its", "mask", "divergence", "collective"),
-    "mbarrier": ("try_wait", "parity", "expect_tx", "inval", "proxy"),
-    "uniformity": ("divergence", "syncthreads", "barrier", "clang", "llvm"),
-    "synccheck": ("racecheck", "sanitize", "mbarrier", "divergence", "syncwarp"),
-    "racecheck": ("synccheck", "sanitize", "hazard", "cp.async", "proxy"),
-    "decoupled-lookback": ("forward-progress", "coop", "grid.sync", "deadlock", "stream-k"),
-    "gpuverify": ("faial", "weft", "scord", "iguard", "verifier"),
-}
+# Symmetric pure hardware/CUDA/SASS domain synonym groups (auto-expanded bidirectionally, zero framework names)
+_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("umma", "tcgen05", "sm_100", "sm100", "blackwell"),
+    ("imma", "dp4a", "int8"),
+    ("smem", "shared", "bank", "bc", "swizzle", "xor", "conflict"),
+    ("ldgsts", "cp.async", "async"),
+    ("tma", "utmaldg", "utmastg", "sm_90", "sm90", "hopper", "wgmma"),
+    ("ex2", "exp2"),
+    ("mufu", "sfu", "vq_mufu"),
+    ("sm89", "sm_89", "ada"),
+    ("sm120", "sm_120", "blackwell"),
+    ("gdn", "deltanet", "wy", "recurrence"),
+    ("ozaki", "ozaki-2", "ozaki-3", "mantissa", "crt", "coprime", "moduli", "modulo", "esc"),
+    ("ldsm", "ldmatrix", "swizzle"),
+    ("sts128", "sts.128", "bank", "swizzle"),
+    ("spill", "stl", "ldl", "register"),
+    ("pdl", "griddepcontrol", "prologue"),
+    ("clc", "clusterlaunchcontrol", "work-stealing"),
+    ("l2", "persisting", "flush", "cache"),
+    ("e0m3", "omma", "sm_120", "int4", "scale_vec"),
+    ("e3m4", "qmma", "sm_120", "int5", "int6", "fp8"),
+    ("redux", "reduce_max_sync", "warp", "absmax"),
+    ("f2ip", "f2i", "magic-bias"),
+    ("i2fp", "i2f", "int_pipe"),
+    ("swar", "lop3", "sub-byte", "unpack"),
+    ("mxfp4", "e8m0", "e2m1", "prmt", "octave"),
+    ("w4a8", "w2a4", "ldsm", "imma", "kscalek", "0x83b"),
+    ("flatk16b", "flat", "zero-swizzle", "gemv", "imma", "ldsm"),
+    ("fwht", "hadamard", "bar.sync", "butterfly"),
+    ("nvrtc", "pch", "precompiled", "autotune"),
+    ("raster", "group_m", "l2", "swizzle"),
+    ("streamk", "stream-k", "wave", "merge", "divisor"),
+    ("rcp", "mufu.rcp", "0x7ef311c2", "newton", "sfu"),
+    ("rsq", "rsqrt", "mufu.rsq", "0x5f375a86", "sfu"),
+    ("lg2", "log2", "mufu.lg2", "sfu"),
+    ("tanh", "mufu.tanh", "silu", "sigmoid", "sfu"),
+    ("vimnmx3", "fmnmx3", "clamp", "ffma2", "fadd2", "fmul2", "fp32x2"),
+    ("numa", "ccx", "interleave", "dimm", "thermal", "offload"),
+    ("skew", "router", "decaying", "belady", "route-sim", "lru", "heat", "moe"),
+    ("pruning", "budgeting", "moe-spec", "coprune", "cold", "moe"),
+    ("btrfs", "zstd", "nodatacow", "chattr", "o_direct", "nvme", "tmpfs"),
+    ("p2p", "posted-write", "iommu", "acs", "all-reduce", "pcie"),
+    ("mmproj", "vision", "vit", "lent-vram", "streaming"),
+    ("nvfp4", "e2m1", "ue4m3", "two-limb", "limb"),
+    ("v-skip", "sparsity", "softmax", "decode", "attention"),
+    ("qjl", "turboquant", "polarquant", "fwht", "kv-cache"),
+    ("batch-invariant", "determinism", "split_size", "split-kv", "ulp"),
+    ("rescaling", "softmax", "conditional", "flashattention", "exp2"),
+    ("piecewise", "cudagraph", "graph_pool", "execupdate", "buckets"),
+    ("page-first", "layer-first", "hicache", "offload", "dma", "coalescing"),
+    ("dbo", "tbo", "alltoall", "shared-expert", "overlap"),
+    ("syncthreads", "syncwarp", "bar.sync", "bar.warp.sync", "its", "activemask", "divergence", "uniformity"),
+    ("mbarrier", "try_wait", "parity", "expect_tx", "inval", "proxy"),
+    ("synccheck", "racecheck", "sanitize", "hazard", "cp.async"),
+    ("decoupled-lookback", "forward-progress", "coop", "grid.sync", "deadlock"),
+    ("gpuverify", "faial", "weft", "scord", "iguard"),
+)
+
+_DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {}
+for _sgrp in _SYNONYM_GROUPS:
+    for _st in _sgrp:
+        _prev = set(_DOMAIN_SYNONYMS.get(_st, ()))
+        _prev.update(x for x in _sgrp if x != _st)
+        _DOMAIN_SYNONYMS[_st] = tuple(sorted(_prev))
 
 _VALID_VERDICTS = frozenset({"WIN", "CONDITIONAL", "ANTI"})
 _VALID_SOURCES = frozenset({"core", "kb"})
 _VALID_BACKENDS = frozenset({"cuda", "metal", "any", "rocm", "sycl", "vulkan", "cpu"})
+_VALID_BOTTLENECKS = frozenset({
+    "acceptance-rate",
+    "accuracy-parity",
+    "coherence-and-sync",
+    "compile-support",
+    "compute-bound",
+    "deploy-footprint",
+    "dispatch-fallback",
+    "engine-contention",
+    "epilogue-fusion",
+    "host-sync",
+    "interconnect-latency",
+    "io-bandwidth",
+    "kernel-selection",
+    "launch-overhead",
+    "measurement",
+    "memory-bandwidth",
+    "memory-capacity",
+    "memory-latency",
+    "mio-throttle",
+    "occupancy",
+    "quant-quality",
+    "quantization",
+    "redundant-recompute",
+    "register-pressure",
+    "scheduling",
+    "smem-bank-conflict",
+    "smem-capacity",
+})
 
 _PORTABILITY_FORBIDDEN_RE = re.compile(
     r"(?:/home/|/Users/)[A-Za-z0-9_.-]+/"
-    r"|\b" + "ci" + r"nq\b"
-    r"|" + "ci" + r"nq[-_]"
+    r"|\b\x63inq\b"
+    r"|\x63inq[-_]"
     r"|\bcargo\s+xtask\b",
     re.I,
 )
@@ -141,7 +133,7 @@ _BANNED_LEAK_RE = re.compile(
     r"|sglang|vllm|pytorch|flashinfer|deepgemm|tensorrt-llm|trt-llm|inference-engine|runs/|task/|RESULT\.md)\b",
     re.I,
 )
-_RECIPE_LINK_RE = re.compile(r"\]\(((?:recipes/)?[a-z0-9][a-z0-9._-]*\.md)\)")
+_RECIPE_LINK_RE = re.compile(r"\]\(((?:\.\./)?(?:recipes(?:-metal)?/)?[a-z0-9][a-z0-9._-]*\.md)\)")
 _COUNT_DOC_RE = re.compile(
     r"(?:Total recipes:\s*\*\*(\d+)\*\*|\b(\d+)\s+(?:`?WIN`?/`?CONDITIONAL`?/`?ANTI`?\s+)?recipes\b)",
     re.I,
@@ -219,7 +211,9 @@ def search_recipes_bm25(
 
     docs: list[dict[str, Any]] = []
     df: Counter[str] = Counter()
-    total_len = 0
+    tot_meta = 0
+    tot_hook = 0
+    tot_body = 0
 
     for r in recipes:
         if not _backend_ok(r["backend"], backend):
@@ -240,44 +234,61 @@ def search_recipes_bm25(
             if p.is_file():
                 body = p.read_text(encoding="utf-8", errors="replace")
 
-        # Weighted term frequencies: meta (3x) + hook (2x) + full body (1x)
-        tf: Counter[str] = Counter()
+        # BM25F per-field counters and field lengths (Robertson & Zaragoza 2009)
         meta_toks = _tokenize(f"{r['id']} {r['op']} {r['bottleneck']}")
         hook_toks = _tokenize(r.get("hook", ""))
         body_toks = _tokenize(body)
-        for t in meta_toks:
-            tf[t] += 3
-        for t in hook_toks:
-            tf[t] += 2
-        for t in body_toks:
-            tf[t] += 1
+        tf_meta = Counter(meta_toks)
+        tf_hook = Counter(hook_toks)
+        tf_body = Counter(body_toks)
 
-        doc_len = max(1, len(meta_toks) + len(hook_toks) + len(body_toks))
-        total_len += doc_len
-        for term in tf:
+        l_meta = max(1, len(meta_toks))
+        l_hook = max(1, len(hook_toks))
+        l_body = max(1, len(body_toks))
+        tot_meta += l_meta
+        tot_hook += l_hook
+        tot_body += l_body
+        for term in set(tf_meta) | set(tf_hook) | set(tf_body):
             df[term] += 1
-        docs.append({"recipe": r, "tf": tf, "len": doc_len, "body": body})
+        docs.append({
+            "recipe": r,
+            "tf_meta": tf_meta,
+            "tf_hook": tf_hook,
+            "tf_body": tf_body,
+            "l_meta": l_meta,
+            "l_hook": l_hook,
+            "l_body": l_body,
+            "body": body,
+        })
 
     n_docs = len(docs)
     if n_docs == 0:
         return []
-    avgdl = max(1.0, total_len / n_docs)
+    avg_meta = max(1.0, tot_meta / n_docs)
+    avg_hook = max(1.0, tot_hook / n_docs)
+    avg_body = max(1.0, tot_body / n_docs)
+    b_meta, b_hook, b_body = 0.4, 0.5, b
+    w_meta, w_hook, w_body = 3.0, 2.0, 1.0
     orig_terms = {t for t, w in weighted_terms if w >= 0.9}
 
     scored: list[dict[str, Any]] = []
     for d in docs:
         score = 0.0
         matched: list[str] = []
-        dl = d["len"]
-        tf = d["tf"]
+        norm_meta = 1.0 - b_meta + b_meta * (d["l_meta"] / avg_meta)
+        norm_hook = 1.0 - b_hook + b_hook * (d["l_hook"] / avg_hook)
+        norm_body = 1.0 - b_body + b_body * (d["l_body"] / avg_body)
+        tfm, tfh, tfb = d["tf_meta"], d["tf_hook"], d["tf_body"]
         for term, boost in weighted_terms:
-            freq = tf.get(term, 0)
-            if freq <= 0:
+            fm = tfm.get(term, 0)
+            fh = tfh.get(term, 0)
+            fb = tfb.get(term, 0)
+            if fm == 0 and fh == 0 and fb == 0:
                 continue
+            tf_hat = (w_meta * fm / norm_meta) + (w_hook * fh / norm_hook) + (w_body * fb / norm_body)
             n_q = df.get(term, 0)
             idf = math.log(1.0 + (n_docs - n_q + 0.5) / (n_q + 0.5))
-            denom = freq + k1 * (1.0 - b + b * dl / avgdl)
-            score += boost * idf * (freq * (k1 + 1.0) / denom)
+            score += boost * idf * (tf_hat * (k1 + 1.0) / (tf_hat + k1))
             if term not in matched:
                 matched.append(term)
         if score <= 0.0:
@@ -307,13 +318,16 @@ def lint_kb(
 ) -> dict[str, Any]:
     """Fail-closed KB integrity gate across recipes-index.md, all recipe cards, cross-links, leaks, and doc counts."""
     ref_dir = skill_dir / "references"
+    index_json_path = ref_dir / "recipes-index.json"
     index_path = ref_dir / "recipes-index.md"
     recipes_dir = ref_dir / "recipes"
+    metal_dir = ref_dir / "recipes-metal"
 
     errors: list[str] = []
     warnings: list[str] = []
 
-    if not index_path.is_file():
+    active_index = index_json_path if index_json_path.is_file() else index_path
+    if not active_index.is_file():
         return {
             "kind": "kb_lint",
             "passed": False,
@@ -334,9 +348,41 @@ def lint_kb(
             "stats": {},
         }
 
-    indexed = load_recipe_index_fn(index_path)
+    indexed = load_recipe_index_fn(active_index)
     md_files = sorted(recipes_dir.glob("*.md"))
-    file_ids = {p.stem for p in md_files}
+    if metal_dir.is_dir():
+        md_files.extend(sorted(metal_dir.glob("*.md")))
+    file_ids: set[str] = set()
+    stem_paths: dict[str, list[Path]] = {}
+    for p in md_files:
+        file_ids.add(p.stem)
+        stem_paths.setdefault(p.stem, []).append(p)
+    for stem, paths in sorted(stem_paths.items()):
+        if len(paths) > 1:
+            errors.append(
+                f"DUPLICATE_RECIPE_FILE: `{stem}` exists in multiple recipe dirs ({', '.join(str(x) for x in paths)})."
+            )
+    if index_json_path.is_file() and index_path.is_file():
+        md_rows = load_recipe_index_fn(index_path)
+        md_seen: set[str] = set()
+        for mr in md_rows:
+            if mr["id"] in md_seen:
+                errors.append(f"DUPLICATE_INDEX_ID: `{mr['id']}` appears multiple times in recipes-index.md.")
+            md_seen.add(mr["id"])
+        md_by_id = {r["id"]: r for r in md_rows}
+        json_by_id = {r["id"]: r for r in indexed}
+        if set(md_by_id) != set(json_by_id):
+            errors.append(
+                f"INDEX_SYNC_MISMATCH: recipes-index.json ({len(json_by_id)}) != recipes-index.md ({len(md_by_id)})"
+            )
+        else:
+            for rid_s, jr in sorted(json_by_id.items()):
+                mr = md_by_id[rid_s]
+                for col_s in ("op", "bottleneck", "backend", "verdict", "source", "rel_path", "hook"):
+                    if str(jr.get(col_s) or "").strip() != str(mr.get(col_s) or "").strip():
+                        errors.append(
+                            f"INDEX_METADATA_DRIFT: `{rid_s}.{col_s}` differs between recipes-index.json ({jr.get(col_s)!r}) and recipes-index.md ({mr.get(col_s)!r})."
+                        )
     seen_ids: set[str] = set()
     dup_ids: list[str] = []
     indexed_ids: set[str] = set()
@@ -349,7 +395,7 @@ def lint_kb(
         indexed_ids.add(rid)
 
         if not r.get("path") or not Path(r["path"]).is_file():
-            errors.append(f"INDEX_MISSING_FILE: `{rid}` is listed in recipes-index.md but `{recipes_dir / (rid + '.md')}` does not exist.")
+            errors.append(f"INDEX_MISSING_FILE: `{rid}` is listed in index but target `.md` does not exist.")
         if r["verdict"] not in _VALID_VERDICTS:
             errors.append(f"INVALID_VERDICT: `{rid}` has verdict `{r['verdict']}` (expected {sorted(_VALID_VERDICTS)}).")
         if r["source"] not in _VALID_SOURCES:
@@ -360,17 +406,33 @@ def lint_kb(
             errors.append(f"INVALID_BACKEND: `{rid}` has invalid backend `{r['backend']}`.")
         if not r["op"].strip() or not r["bottleneck"].strip() or not r["hook"].strip():
             errors.append(f"EMPTY_METADATA: `{rid}` has empty op/bottleneck/hook column.")
+        elif r["bottleneck"].strip().lower() not in _VALID_BOTTLENECKS:
+            errors.append(f"INVALID_BOTTLENECK: `{rid}` has non-canonical bottleneck `{r['bottleneck']}`.")
+        rel_p = str(r.get("rel_path") or "")
+        is_metal_dir = rel_p.startswith("recipes-metal/")
+        is_metal_only = set(be_parts) == {"metal"}
+        if is_metal_dir and "metal" not in be_parts:
+            errors.append(f"METAL_DIR_MISMATCH: `{rid}` lives in `recipes-metal/` but backend is `{r['backend']}`.")
+        elif not is_metal_dir and is_metal_only:
+            errors.append(f"METAL_DIR_MISMATCH: `{rid}` is Metal-only (`backend=metal`) but lives outside `recipes-metal/`.")
+        for ti, trig in enumerate(r.get("triggers") or ()):
+            pat = str((trig or {}).get("pattern") or "")
+            if pat:
+                try:
+                    re.compile(pat)
+                except re.error as exc:
+                    errors.append(f"INVALID_TRIGGER_REGEX: `{rid}.triggers[{ti}]` pattern `{pat}` failed to compile: {exc}")
         for col in ("op", "bottleneck", "backend", "verdict", "hook"):
             m = _BANNED_LEAK_RE.search(r[col])
             if m:
                 errors.append(f"BANNED_LEAK_INDEX: `{rid}.{col}` matched forbidden token `{m.group(0)}`.")
 
     if dup_ids:
-        errors.append(f"DUPLICATE_IDS: duplicate recipe IDs in recipes-index.md: {sorted(set(dup_ids))}")
+        errors.append(f"DUPLICATE_IDS: duplicate recipe IDs in recipes index: {sorted(set(dup_ids))}")
 
     orphans = sorted(file_ids - indexed_ids)
     if orphans:
-        errors.append(f"ORPHAN_RECIPE_FILES: {len(orphans)} `.md` file(s) not listed in recipes-index.md: {orphans[:10]}")
+        errors.append(f"ORPHAN_RECIPE_FILES: {len(orphans)} `.md` file(s) not listed in recipes index: {orphans[:10]}")
 
     missing_files = sorted(indexed_ids - file_ids)
     if missing_files:
@@ -379,30 +441,40 @@ def lint_kb(
     broken_links = 0
     leak_hits = 0
     structure_errors = 0
+    portability_violations = 0
 
     for md in md_files:
         txt = md.read_text(encoding="utf-8", errors="replace")
+        rel_md = md.relative_to(skill_dir).as_posix()
         has_hdr = bool(re.search(r"^#\s+\S+", txt, re.M) or re.search(r"^---\s*\n(?:[^\n]*\n)*?id:\s*\S+", txt))
         if not has_hdr:
             structure_errors += 1
-            errors.append(f"MISSING_TITLE: `{md.name}` lacks `# Title` heading or YAML `id:` frontmatter.")
+            errors.append(f"MISSING_TITLE: `{rel_md}` lacks `# Title` heading or YAML `id:` frontmatter.")
         if not re.search(r"^##\s+.*(?:Mechanism|Rule|Actionable)", txt, re.M | re.I):
             structure_errors += 1
-            errors.append(f"MISSING_SECTIONS: `{md.name}` lacks required `## Mechanism` / `## Actionable Rule` heading.")
+            errors.append(f"MISSING_SECTIONS: `{rel_md}` lacks required `## Mechanism` / `## Actionable Rule` heading.")
 
-        # Check all recipe markdown links resolve to existing recipe files
+        # Check all recipe markdown links resolve relative to the linking card's directory
         for lm in _RECIPE_LINK_RE.finditer(txt):
-            target = Path(lm.group(1)).name
-            if not (recipes_dir / target).is_file():
+            link_rel = lm.group(1)
+            resolved_target = (md.parent / link_rel).resolve()
+            if not resolved_target.is_file():
                 broken_links += 1
-                errors.append(f"BROKEN_CROSS_LINK: `{md.name}` links to nonexistent `{lm.group(1)}`.")
+                errors.append(f"BROKEN_CROSS_LINK: `{rel_md}` links to nonexistent relative path `{link_rel}`.")
 
         # Check full file body prose (excluding the card's own ID header) for forbidden engine/repo/flag leaks
         prose = re.sub(rf"^(?:id:\s*|#\s*`?){re.escape(md.stem)}`?\s*$", "", txt, flags=re.M)
         bm = _BANNED_LEAK_RE.search(prose)
         if bm:
             leak_hits += 1
-            errors.append(f"BANNED_LEAK_BODY: `{md.name}` contains forbidden token `{bm.group(0)}`.")
+            errors.append(f"BANNED_LEAK_BODY: `{rel_md}` contains forbidden token `{bm.group(0)}`.")
+
+        if check_portability:
+            pm = _PORTABILITY_FORBIDDEN_RE.search(txt)
+            if pm:
+                line_no = txt.count("\n", 0, pm.start()) + 1
+                portability_violations += 1
+                errors.append(f"PORTABILITY_VIOLATION: `{rel_md}:{line_no}` matched forbidden token `{pm.group(0)}`.")
 
     # Verify documented recipe counts stay in sync across skill docs
     expected_n = len(md_files)
@@ -415,35 +487,34 @@ def lint_kb(
             dtxt = dp.read_text(encoding="utf-8", errors="replace")
             for cm in _COUNT_DOC_RE.finditer(dtxt):
                 found_n = int(cm.group(1) or cm.group(2))
-                if found_n >= 100 and found_n != expected_n:
+                if found_n >= 10 and found_n != expected_n:
                     doc_count_mismatches += 1
                     errors.append(
                         f"DOC_COUNT_MISMATCH: `{doc_rel}` claims `{cm.group(0)}` (expected {expected_n})."
                     )
 
-    portability_violations = 0
     if check_portability:
         for req_rel in _REQUIRED_BUNDLE_FILES:
             if not (skill_dir / req_rel).is_file():
                 portability_violations += 1
                 errors.append(f"MISSING_BUNDLE_FILE: required self-contained asset `{req_rel}` is missing.")
         scan_files: list[Path] = []
-        for top_f in ("SKILL.md",):
+        for top_f in ("SKILL.md", "README.md"):
             p = skill_dir / top_f
             if p.is_file():
                 scan_files.append(p)
         for sub_dir, exts in (
-            (ref_dir, {".md"}),
+            (ref_dir, {".md", ".json"}),
             (skill_dir / "scripts", {".py"}),
-            (skill_dir / "docker", {".faial", ".cuda-legacy", ".cuda-modern", ".h", ".cuh", ".sh", ""}),
+            (skill_dir / "docker", {".faial", ".cuda-legacy", ".cuda-modern", ".h", ".cuh", ".sh", ".patch", ""}),
         ):
             if not sub_dir.is_dir():
                 continue
             for fp in sorted(sub_dir.rglob("*")):
                 if not fp.is_file() or "__pycache__" in fp.parts:
                     continue
-                if fp.parent == recipes_dir:
-                    continue  # Recipe bodies already scanned below
+                if fp.parent in (recipes_dir, metal_dir):
+                    continue  # Recipe bodies already scanned in single pass above
                 if fp.suffix in exts or fp.name.startswith("Dockerfile"):
                     scan_files.append(fp)
         for fp in scan_files:
@@ -454,13 +525,6 @@ def lint_kb(
                 portability_violations += 1
                 errors.append(f"PORTABILITY_VIOLATION: `{rel_s}:{line_no}` matched forbidden token `{m.group(0)}`.")
                 break
-        for md in md_files:
-            ftxt = md.read_text(encoding="utf-8", errors="replace")
-            m = _PORTABILITY_FORBIDDEN_RE.search(ftxt)
-            if m:
-                line_no = ftxt.count("\n", 0, m.start()) + 1
-                portability_violations += 1
-                errors.append(f"PORTABILITY_VIOLATION: `references/recipes/{md.name}:{line_no}` matched forbidden token `{m.group(0)}`.")
 
     verdict_counts = Counter(r["verdict"] for r in indexed)
     source_counts = Counter(r["source"] for r in indexed)

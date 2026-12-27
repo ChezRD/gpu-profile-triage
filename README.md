@@ -31,7 +31,7 @@ AI agents guess when optimizing CUDA kernels. They misread partial profiler tabl
 ## How It Works
 
 <p align="center">
-  <img src="assets/workflow.svg" alt="Evidence-gated 5-stage workflow (Baseline, Capture, Triage + 383 KB, 100% Coverage Gate, Edit &amp; Prove) with Host-to-Docker fallback chain and optional Antigravity lifecycle guard" width="100%">
+  <img src="assets/workflow.svg" alt="Evidence-gated 5-stage workflow (Baseline, Capture, Triage + KB, 100% Coverage Gate, Edit &amp; Prove) with Host-to-Docker fallback chain and optional Antigravity lifecycle guard" width="100%">
 </p>
 
 Example compact output on a live kernel:

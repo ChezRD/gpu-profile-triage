@@ -1,7 +1,7 @@
 # `flashattention4-conditional-softmax-rescaling-and-fma-exp2-offload`
 
 - **Op:** `attention.prefill`
-- **Bottleneck:** `sfu-bound`
+- **Bottleneck:** `compute-bound`
 - **Backend:** `cuda`
 - **Verdict:** `WIN`
 - **Source:** `kb`

@@ -1,17 +1,51 @@
-"""Deterministic diagnosis-to-KB recipe routing and canonical bottleneck matching."""
+"""Deterministic diagnosis-to-KB recipe routing powered by declarative recipe triggers & checklists."""
 from __future__ import annotations
 
+import functools
 import json
 import re
 from typing import Any
 
-from .kb_affinity_rules import (
-    BOTTLENECK_ALIASES,
-    OP_ARCHITECTURAL_RECIPES,
-    PYTORCH_ONLY_RE,
-    _AFFINITY_RULES,
-)
+from .parsing import normalize_kernel_sig
 from .recipes_io import _backend_matches
+
+# Symmetric bottleneck synonym groups (auto-expanded bidirectionally).
+_BOTTLENECK_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("launch-overhead", "launch-bound"),
+    ("register-pressure", "register-spill"),
+    ("occupancy", "low-occupancy", "small-grid-underutilization", "small-m-underutilization", "tile-quantization"),
+    ("accuracy-parity", "numerics-acceptance"),
+    ("measurement", "attribution-gap", "measurement-validity"),
+    ("coherence-and-sync", "barrier-bound"),
+    ("memory-bandwidth", "repeated-memory-read"),
+    ("smem-capacity", "shared-mem-limit"),
+    ("memory-capacity", "vram-spill"),
+    ("kernel-selection", "dispatch-fallback"),
+)
+
+BOTTLENECK_ALIASES: dict[str, set[str]] = {}
+for _grp in _BOTTLENECK_GROUPS:
+    _s = set(_grp)
+    for _tok in _grp:
+        BOTTLENECK_ALIASES.setdefault(_tok, set()).update(_s)
+BOTTLENECK_ALIASES.setdefault("capture-incompatibility", set()).update({"host-sync", "launch-overhead", "capture-incompatibility"})
+BOTTLENECK_ALIASES["tile-quantization"].add("compute-bound")
+BOTTLENECK_ALIASES["small-grid-underutilization"].add("scheduling")
+BOTTLENECK_ALIASES["small-m-underutilization"].add("scheduling")
+BOTTLENECK_ALIASES["smem-capacity"].add("occupancy")
+BOTTLENECK_ALIASES["shared-mem-limit"].add("occupancy")
+
+PYTORCH_ONLY_RE = re.compile(
+    r"\b(?:torch\.inference_mode|inductor|autocast|torch\.equal|torch\.ops|tvm_ffi|triton|named_parameters|nn\.linear|__dict__|py-spy|asyncio_q|gil-bound)\b",
+    re.I,
+)
+_KW_TOK_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
+
+
+@functools.lru_cache(maxsize=512)
+def _compile_trigger_re(pattern: str) -> re.Pattern[str]:
+    return re.compile(pattern)
+
 
 def expand_bottlenecks(bns: set[str]) -> set[str]:
     expanded: set[str] = set()
@@ -24,6 +58,17 @@ def expand_bottlenecks(bns: set[str]) -> set[str]:
     return expanded
 
 
+def _blob_tokens(text: str) -> set[str]:
+    toks: set[str] = set()
+    for raw in _KW_TOK_RE.findall(text.lower()):
+        toks.add(raw)
+        if "-" in raw or "_" in raw or "." in raw:
+            for part in re.split(r"[-_.]", raw):
+                if len(part) >= 2:
+                    toks.add(part)
+    return toks
+
+
 def infer_finding_targets(finding: dict[str, Any]) -> tuple[set[str], set[str], set[str]]:
     cat = str(finding.get("category") or "").upper()
     title = str(finding.get("title") or "")
@@ -34,7 +79,6 @@ def infer_finding_targets(finding: dict[str, Any]) -> tuple[set[str], set[str], 
     bns: set[str] = set()
     kws: set[str] = set()
 
-    # Category-driven bottlenecks & ops (canonical taxonomy + high-precision routing)
     if cat == "NSYS_GPU_AUTONOMY":
         ops.add("e2e.pipeline")
         bns.update({"host-sync", "launch-overhead"})
@@ -64,7 +108,7 @@ def infer_finding_targets(finding: dict[str, Any]) -> tuple[set[str], set[str], 
     elif cat.startswith("NSYS_GRAPH_KERNELS_HIDDEN"):
         ops.add("e2e.pipeline")
         bns.update({"measurement", "host-sync"})
-    elif cat in ("NSYS_BIMODAL_REGIME_DETECTED", "NSYS_CV_GATE_FAILED"):
+    elif cat in ("NSYS_BIMODAL_REGIME_DETECTED", "NSYS_CV_GATE_FAILED", "NSYS_BIMODAL_CAPTURE"):
         ops.add("e2e.pipeline")
         bns.add("measurement")
         kws.update({"bimodal", "latching", "telemetry", "clock", "variance", "spread"})
@@ -119,7 +163,6 @@ def infer_finding_targets(finding: dict[str, Any]) -> tuple[set[str], set[str], 
         bns.update({"measurement", "dispatch-fallback"})
         kws.update({"dead", "revert"})
 
-    # Offload / lookup / paged PCIe domain boosts inside system categories (never match SFU/MUFU offload!)
     if cat != "AUDIT_SFU_MUFU_OFFLOAD" and re.search(
         r"(?:moe|expert|cpu|pcie|weight|kv).{0,20}offload|prefetch|deadline|nvme|\blru\b|engram|ngram|lookup",
         blob,
@@ -128,12 +171,12 @@ def infer_finding_targets(finding: dict[str, Any]) -> tuple[set[str], set[str], 
         bns.update({"memory-capacity", "memory-latency", "scheduling"})
         kws.update({"offload", "prefetch", "deadline", "nvme", "expert", "lookup", "window", "pcie"})
 
-    # Measurement / telemetry / silent host spill / mixed-quant fallback triggers
     if re.search(r"bimodal|in_process|telemetry|throttle_status|clocks_event_reasons|power_cap|\bocp\b|l2_flush|cold.?l2|warm.?l2|cache.?control|memory.?sol|sm.?busy|warmup.*bucket|truncat.*log", blob):
         ops.update({"campaign.method", "profiling.methodology"})
         bns.add("measurement")
         kws.update({"bimodal", "telemetry", "ncu", "sol", "l2", "flush", "warmup"})
-    if re.search(r"\bgtt\b|shared_memory.*spill|ram.*spill|vram.*spill|\bubatch\b|igpu|device_index|root_port|userptr", blob):
+    # Strict word boundaries prevent `trampoline_spill` from matching `ram.*spill`!
+    if re.search(r"\bgtt\b|\bshared_memory\b.{0,20}\bspill\b|\bram\b.{0,20}\bspill\b|\bvram\b.{0,20}\bspill\b|\bubatch\b|\bigpu\b|device_index|root_port|userptr", blob):
         ops.update({"e2e.pipeline", "moe.activation"})
         bns.update({"memory-capacity", "scheduling"})
         kws.update({"gtt", "vram", "ubatch", "pcie", "spill"})
@@ -145,7 +188,6 @@ def infer_finding_targets(finding: dict[str, Any]) -> tuple[set[str], set[str], 
         bns.add("coherence-and-sync")
         kws.update({"stream", "sync", "sanitize", "racecheck", "initcheck", "multimem"})
 
-    # NCU / NSYS / Faial kernel-level pattern signals
     if "tile_quantization_suspect" in blob:
         ops.update({"gemm.projection", "attention.sdpa"})
         bns.update({"occupancy", "tile-quantization"})
@@ -210,13 +252,12 @@ def infer_finding_targets(finding: dict[str, Any]) -> tuple[set[str], set[str], 
         bns.update({"launch-overhead", "host-sync"})
         kws.update({"graph", "capture", "launch"})
 
-    # Kernel / operator name inference
     if re.search(r"attn|attention|sdpa|flash|kv_cache|kv_store|kv_decode|split_?kv", blob):
         ops.update({"attention.decode", "attention.prefill", "attention.sdpa", "kv-cache", "kv_cache.write"})
         kws.update({"kv", "attention", "sdpa", "split-kv", "softmax"})
-    if re.search(r"gemm|gemv|proj|linear|matmul|lm_head|head_|ffn|mlp|swiglu|geglu|gate_up|down|imma|u4s4|s4s4|ternary|trellis|dp4a|bmma|mxfp4|nvfp4", blob):
+    if re.search(r"gemm|gemv|proj|linear|matmul|lm_head|(?<![a-z0-9])head_|ffn|mlp|swiglu|geglu|gate_up|down_proj|w_down|ffn_down|mlp_down|imma|u4s4|s4s4|ternary|trellis|dp4a|bmma|mxfp4|nvfp4", blob):
         ops.update({"gemm.projection", "elementwise.epilogue", "mlp.activation", "cuda.kernel"})
-        kws.update({"gemm", "gemv", "epilogue", "head", "argmax"})
+        kws.update({"gemm", "gemv", "epilogue", "lm_head", "argmax"})
     if re.search(r"\bgdn\b|gdn_|ssm|mamba|conv1d|kda|recur|delta_?net|linear_?attn|\bwy\b|kkt_solve|ozaki", blob):
         ops.update({"gdn.recurrent", "gdn.prefill", "linear_attention.recurrent_state", "linear_attention.prefill", "linear_attention.recurrent"})
         kws.update({"gdn", "state", "rollback", "ozaki", "wy"})
@@ -229,13 +270,13 @@ def infer_finding_targets(finding: dict[str, Any]) -> tuple[set[str], set[str], 
     if re.search(r"engram|ngram|lookup_table|conditional_memory", blob):
         ops.update({"embedding.lookup", "e2e.pipeline"})
         kws.update({"lookup", "ngram", "prefetch", "deadline"})
-    if re.search(r"rms|layernorm|layer_norm|welford|norm|fwht|hadamard|resadd|residual", blob):
+    if re.search(r"rms_?norm|layer_?norm|qk_?norm|group_?norm|welford|fwht|hadamard|resadd|residual", blob):
         ops.update({"rmsnorm", "rmsnorm+rope", "rmsnorm.residual_fused"})
         kws.update({"norm", "residual", "fwht", "hadamard", "welford", "variance"})
     if re.search(r"\brope\b|rotary", blob):
         ops.update({"rope", "rmsnorm+rope"})
         kws.update({"rope", "rotary"})
-    if re.search(r"speculat|draft|verify|tree_|mtp|suffix|pld|\btau\b|temp=0|looped", blob):
+    if re.search(r"speculat|draft|(?:spec|tree|draft)[\s_-]+verify|verify_?(?:tokens|tree|draft)|tree_|mtp|suffix|pld|\btau\b|temp=0|looped", blob):
         ops.update({
             "decode.speculative-verification", "decode.speculative-draft",
             "decode.speculative-schedule", "speculative.verify", "speculative.draft",
@@ -247,7 +288,6 @@ def infer_finding_targets(finding: dict[str, Any]) -> tuple[set[str], set[str], 
     if not bns and cat == "NSYS_KERNEL":
         bns.update({"memory-bandwidth", "compute-bound", "launch-overhead"})
     return ops, bns, kws
-
 
 
 def classify_kernel_op(kernel_name: str) -> str | None:
@@ -270,16 +310,41 @@ def classify_kernel_op(kernel_name: str) -> str | None:
     return None
 
 
+def _collect_op_checklists(recipes: list[dict[str, Any]], *, backend: str, framework: str) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    """Build `{op: {'win': [...], 'anti': [...]}}` declaratively from recipe `checklists` metadata."""
+    fw = framework.strip().lower()
+    raw_ops: dict[str, dict[str, list[tuple[int, dict[str, Any]]]]] = {}
+    for r in recipes:
+        if not _backend_matches(r["backend"], backend):
+            continue
+        if fw == "native" and r["source"] != "core":
+            if PYTORCH_ONLY_RE.search(f"{r['id']} {r['hook']}".lower()):
+                continue
+        for chk in (r.get("checklists") or ()):
+            op = str(chk.get("op") or "").strip()
+            role = str(chk.get("role") or "").strip().lower()
+            order = int(chk.get("order") or 0)
+            if op and role in ("win", "anti"):
+                raw_ops.setdefault(op, {"win": [], "anti": []})[role].append((order, r))
+    out: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for op, roles in raw_ops.items():
+        out[op] = {
+            "win": [r for _, r in sorted(roles["win"], key=lambda x: (x[0], x[1]["id"]))],
+            "anti": [r for _, r in sorted(roles["anti"], key=lambda x: (x[0], x[1]["id"]))],
+        }
+    return out
+
+
 def build_hot_op_checklists(
     findings: list[dict[str, Any]],
-    recipes: list[dict[str, str]],
+    recipes: list[dict[str, Any]],
     *,
     backend: str = "cuda",
     framework: str = "native",
     top_k: int = 8,
 ) -> list[dict[str, Any]]:
     """Classify top-K hot kernel findings by op and guarantee >=1 WIN + >=1 ANTI KB recipe per hot op."""
-    by_id = {r["id"]: r for r in recipes if _backend_matches(r["backend"], backend)}
+    op_map = _collect_op_checklists(recipes, backend=backend, framework=framework)
     kernel_findings = [
         f for f in findings
         if str(f.get("category") or "").startswith(("NSYS_KERNEL", "NCU_"))
@@ -291,29 +356,26 @@ def build_hot_op_checklists(
         ev = f.get("evidence") if isinstance(f.get("evidence"), dict) else {}
         kname = str(ev.get("short_name") or ev.get("kernel") or f.get("title") or "")
         op = classify_kernel_op(kname) or str(f.get("op_class") or "")
-        if not op or op not in OP_ARCHITECTURAL_RECIPES:
+        if not op or op not in op_map:
             continue
-        grp = op_groups.setdefault(op, {"op": op, "total_impact_ms": 0.0, "kernels": [], "findings": []})
-        grp["total_impact_ms"] = round(grp["total_impact_ms"] + float(f.get("impact_ms") or 0.0), 3)
-        if kname and kname not in grp["kernels"]:
-            grp["kernels"].append(kname[:72])
+        grp = op_groups.setdefault(op, {"op": op, "total_impact_ms": 0.0, "kernels": [], "findings": [], "_by_kernel": {}})
+        k_dedup = normalize_kernel_sig(kname) or kname.strip() or str(f.get("id") or "")
+        imp_f = float(f.get("impact_ms") or 0.0)
+        if imp_f > grp["_by_kernel"].get(k_dedup, 0.0):
+            grp["_by_kernel"][k_dedup] = imp_f
+        grp["total_impact_ms"] = round(sum(grp["_by_kernel"].values()), 3)
+        k_disp = kname[:72]
+        if k_disp and k_disp not in grp["kernels"]:
+            grp["kernels"].append(k_disp)
         fid = str(f.get("id") or "")
         if fid and fid not in grp["findings"]:
             grp["findings"].append(fid)
 
     checklists: list[dict[str, Any]] = []
     for op, grp in sorted(op_groups.items(), key=lambda kv: (-kv[1]["total_impact_ms"], kv[0])):
-        spec = OP_ARCHITECTURAL_RECIPES[op]
-        win_recs = []
-        for rid in spec["win"]:
-            r = by_id.get(rid)
-            if r is not None:
-                win_recs.append({"id": r["id"], "verdict": r["verdict"], "hook": r["hook"][:200]})
-        anti_recs = []
-        for rid in spec["anti"]:
-            r = by_id.get(rid)
-            if r is not None:
-                anti_recs.append({"id": r["id"], "verdict": r["verdict"], "hook": r["hook"][:200]})
+        spec = op_map[op]
+        win_recs = [{"id": r["id"], "verdict": r["verdict"], "hook": r["hook"][:200]} for r in spec["win"]]
+        anti_recs = [{"id": r["id"], "verdict": r["verdict"], "hook": r["hook"][:200]} for r in spec["anti"]]
         if not win_recs or not anti_recs:
             continue
         checklists.append({
@@ -327,19 +389,16 @@ def build_hot_op_checklists(
     return checklists
 
 
-def _affinity_bonuses(finding: dict[str, Any]) -> dict[str, int]:
-    cat = str(finding.get("category") or "").upper()
-    title = str(finding.get("title") or "")
-    ev_blob = json.dumps(finding.get("evidence") or {}, ensure_ascii=False)
-    blob = f"{cat} {title} {ev_blob}".lower()
-    bonuses: dict[str, int] = {}
-    for rx, req_cats, mapping in _AFFINITY_RULES:
-        if req_cats and not any(cat.startswith(c) for c in req_cats):
+def _declarative_trigger_bonus(recipe: dict[str, Any], cat_u: str, blob: str) -> int:
+    best = 0
+    for trig in (recipe.get("triggers") or ()):
+        req_cats = trig.get("cats") or ()
+        if req_cats and not any(cat_u.startswith(c) for c in req_cats):
             continue
-        if rx.search(blob):
-            for rid, pts in mapping.items():
-                bonuses[rid] = max(bonuses.get(rid, 0), pts)
-    return bonuses
+        pat = str(trig.get("pattern") or "")
+        if pat and _compile_trigger_re(pat).search(blob):
+            best = max(best, int(trig.get("weight") or 0))
+    return best
 
 
 _SPECULATIVE_FINDING_RE = re.compile(r"(?:^|[\W_])(?:speculat|draft)", re.I)
@@ -351,7 +410,7 @@ _MOE_OFFLOAD_FINDING_RE = re.compile(
 
 def recommend_for_finding(
     finding: dict[str, Any],
-    recipes: list[dict[str, str]],
+    recipes: list[dict[str, Any]],
     *,
     backend: str = "cuda",
     framework: str = "all",
@@ -360,19 +419,21 @@ def recommend_for_finding(
 ) -> dict[str, Any]:
     ops, bns, kws = infer_finding_targets(finding)
     expanded_bns = expand_bottlenecks(bns)
-    affinity = _affinity_bonuses(finding)
 
     cat_u = str(finding.get("category") or "").upper()
+    title = str(finding.get("title") or "")
     ev_f = finding.get("evidence") if isinstance(finding.get("evidence"), dict) else {}
-    kname_f = str(ev_f.get("short_name") or ev_f.get("kernel") or finding.get("title") or "")
+    ev_blob = json.dumps(finding.get("evidence") or {}, ensure_ascii=False)
+    blob = f"{cat_u} {title} {ev_blob}".lower()
+    kname_f = str(ev_f.get("short_name") or ev_f.get("kernel") or title)
     op_cls = (classify_kernel_op(kname_f) or "") or str(finding.get("op_class") or "")
-    find_blob_l = f"{finding.get('title') or ''} {kname_f}".lower()
+    find_blob_l = f"{title} {kname_f}".lower()
     is_kernel_microarch = cat_u.startswith(("NCU_", "FAIAL_", "HYGIENE_", "PTXAS_")) or bool(op_cls)
     mentions_spec = bool(_SPECULATIVE_FINDING_RE.search(find_blob_l))
     mentions_moe_offload = bool(_MOE_OFFLOAD_FINDING_RE.search(find_blob_l))
 
-    scored_try: list[tuple[int, int, dict[str, str]]] = []
-    scored_anti: list[tuple[int, int, dict[str, str]]] = []
+    scored_try: list[tuple[int, int, dict[str, Any]]] = []
+    scored_anti: list[tuple[int, int, dict[str, Any]]] = []
     fw = framework.strip().lower()
 
     for r in recipes:
@@ -382,8 +443,6 @@ def recommend_for_finding(
         if fw == "native" and r["source"] != "core" and PYTORCH_ONLY_RE.search(r_blob):
             continue
         r_op = r["op"].lower()
-        # Prevent cross-domain pollution via KB schema `op`: never suggest system-level speculative-decoding
-        # or MoE PCIe/CPU offload recipes for unrelated kernel-level microarch findings.
         if is_kernel_microarch and not mentions_spec and ("speculative" in r_op):
             continue
         if is_kernel_microarch and not mentions_moe_offload and r_op == "moe.offload":
@@ -398,11 +457,15 @@ def recommend_for_finding(
             score += 4
         elif any(o.split(".")[0] == r_op.split(".")[0] for o in ops):
             score += 2
-        aff_pts = affinity.get(r["id"], 0)
+        aff_pts = _declarative_trigger_bonus(r, cat_u, blob)
         if score == 0 and aff_pts == 0:
             continue
         score += aff_pts
-        kw_hits = sum(1 for kw in kws if kw in r_blob)
+        r_toks = _blob_tokens(r_blob)
+        kw_hits = sum(
+            1 for kw in kws
+            if (kw in r_toks) or (len(kw) >= 6 and kw in r_blob)
+        )
         score += min(6, kw_hits * 2)
         if r["source"] == "core" and backend.lower() in ("cuda", "all"):
             score += 1
@@ -426,37 +489,56 @@ def recommend_for_finding(
 
     scored_try.sort(key=lambda x: (-x[0], x[1], x[2]["id"]))
     scored_anti.sort(key=lambda x: (-x[0], x[1], x[2]["id"]))
-    try_out = [x[2] for x in scored_try[:max_try]]
+    if max_try >= 3 and len(bns) >= 2 and len(scored_try) > max_try:
+        try_out: list[dict[str, Any]] = []
+        bn_counts: dict[str, int] = {}
+        overflow: list[tuple[int, dict[str, Any]]] = []
+        top_score = scored_try[0][0]
+        for sc, _pr, item in scored_try:
+            bn_k = str(item.get("bottleneck") or "").lower()
+            # Keep diversity across bottlenecks without demoting strong trigger matches (>2 pts ahead)
+            if bn_counts.get(bn_k, 0) < 2 or sc >= top_score - 1:
+                try_out.append(item)
+                bn_counts[bn_k] = bn_counts.get(bn_k, 0) + 1
+                if len(try_out) >= max_try:
+                    break
+            else:
+                overflow.append((sc, item))
+        if len(try_out) < max_try:
+            try_out.extend(it for _, it in overflow[: max_try - len(try_out)])
+    else:
+        try_out = [x[2] for x in scored_try[:max_try]]
     anti_out = [x[2] for x in scored_anti[:max_anti]]
 
-    # Guarantee op-level architectural WIN + ANTI recipes surface when the finding belongs to a known hot op
-    if op_cls in OP_ARCHITECTURAL_RECIPES:
-        by_id = {r["id"]: r for r in recipes if _backend_matches(r["backend"], backend)}
-        spec = OP_ARCHITECTURAL_RECIPES[op_cls]
+    op_map = _collect_op_checklists(recipes, backend=backend, framework=fw)
+    if op_cls in op_map:
+        spec = op_map[op_cls]
         have_try = {r["id"] for r in try_out}
-        for rid in spec["win"][:2]:
-            if rid not in have_try and rid in by_id:
-                r = by_id[rid]
+        for r in spec["win"][:2]:
+            if len(try_out) >= max_try:
+                break
+            if r["id"] not in have_try:
                 try_out.append({
                     "id": r["id"], "verdict": r["verdict"], "op": r["op"],
                     "bottleneck": r["bottleneck"], "source": r["source"],
                     "path": r.get("path", ""), "score": 10, "hook": r["hook"][:220],
                 })
-                have_try.add(rid)
+                have_try.add(r["id"])
         have_anti = {r["id"] for r in anti_out}
-        for rid in spec["anti"][:1]:
-            if rid not in have_anti and rid in by_id:
-                r = by_id[rid]
+        for r in spec["anti"][:1]:
+            if len(anti_out) >= max_anti:
+                break
+            if r["id"] not in have_anti:
                 anti_out.append({
                     "id": r["id"], "verdict": r["verdict"], "op": r["op"],
                     "bottleneck": r["bottleneck"], "source": r["source"],
                     "path": r.get("path", ""), "score": 10, "hook": r["hook"][:220],
                 })
-                have_anti.add(rid)
+                have_anti.add(r["id"])
 
     return {
         "inferred_ops": sorted(ops),
         "inferred_bottlenecks": sorted(bns),
-        "try_recipes": try_out[: max(max_try, 3)],
-        "anti_warnings": anti_out[: max(max_anti, 2)],
+        "try_recipes": try_out[:max(0, max_try)],
+        "anti_warnings": anti_out[:max(0, max_anti)],
     }

@@ -23,7 +23,7 @@ Modern hybrid speculative trees (combining native MTP + parallel block diffusion
 3. Measure across BOTH short-prompt (`< 4K`) and long-context (`16K–64K`, beyond `SW=8192`) workloads, verifying that adding the suffix branch never pushes verify `M` across a quantized GEMM / MoE tile cliff.
 
 ## Verification & Falsifier
-- **Evidence:** SuffixDecoding / N-gram Trie hybrid trees consistently boost acceptance length on repetitive code, editing, tool-use, and long-document continuation workloads without adding neural draft latency, while keeping neural coverage intact on novel prose (unlike standalone prompt lookup, which hits a `1.08-1.28` $\tau$ floor on non-repetitive text — see [prompt-lookup-speculation-acceptance-floor](prompt-lookup-speculation-acceptance-floor.md)).
+- **Evidence:** SuffixDecoding / N-gram Trie hybrid trees consistently boost acceptance length on repetitive code, editing, tool-use, and long-document continuation workloads without adding neural draft latency, while keeping neural coverage intact on novel prose (unlike standalone prompt lookup, which hits a `1.08-1.28` $\tau$ floor on non-repetitive text — see [prompt-lookup-speculation-acceptance-floor](../recipes-metal/prompt-lookup-speculation-acceptance-floor.md)).
 - **Falsifier:** If splicing a suffix branch steals slots from high-survival neural spine nodes (reducing $\tau$ on non-repetitive reasoning traces) or forces a larger verify tile (`M=16 -> M=24` when `M=24` crosses a verify cliff), gate branch insertion by suffix match length (`len >= 4`) and keep total `M` inside the winning verify tile bucket.
 
 ## Pitfalls

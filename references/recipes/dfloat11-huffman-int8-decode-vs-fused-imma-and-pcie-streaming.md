@@ -1,7 +1,7 @@
 # `dfloat11-huffman-int8-decode-vs-fused-imma-and-pcie-streaming`
 
 - **Op:** `gemv.quant`
-- **Bottleneck:** `dram-bw`
+- **Bottleneck:** `memory-bandwidth`
 - **Backend:** `cuda`
 - **Verdict:** `CONDITIONAL`
 - **Source:** `kb`

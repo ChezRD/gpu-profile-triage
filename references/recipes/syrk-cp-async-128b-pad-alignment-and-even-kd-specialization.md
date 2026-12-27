@@ -1,7 +1,7 @@
 # `syrk-cp-async-128b-pad-alignment-and-even-kd-specialization`
 
 - **Op:** `gemm.syrk`
-- **Bottleneck:** `smem-bank-conflicts`
+- **Bottleneck:** `smem-bank-conflict`
 - **Backend:** `cuda`
 - **Verdict:** `WIN`
 - **Source:** `kb`

@@ -1,7 +1,7 @@
 # `vq-2d-4d-smem-lut-occupancy-vs-interleave-and-signvq-u7-avx2`
 
 - **Op:** `gemv.quant`
-- **Bottleneck:** `smem-bank-conflicts`
+- **Bottleneck:** `smem-bank-conflict`
 - **Backend:** `cuda`
 - **Verdict:** `WIN`
 - **Source:** `kb`

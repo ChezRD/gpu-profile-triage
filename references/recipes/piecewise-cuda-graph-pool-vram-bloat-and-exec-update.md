@@ -1,7 +1,7 @@
 # `piecewise-cuda-graph-pool-vram-bloat-and-exec-update`
 
 - **Op:** `e2e.pipeline`
-- **Bottleneck:** `vram-capacity`
+- **Bottleneck:** `memory-capacity`
 - **Backend:** `cuda`
 - **Verdict:** `CONDITIONAL`
 - **Source:** `kb`

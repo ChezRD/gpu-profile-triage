@@ -1,7 +1,7 @@
 # `batch-invariant-fixed-split-kv-and-deterministic-reduction-order`
 
 - **Op:** `attention.decode`
-- **Bottleneck:** `numerical-drift`
+- **Bottleneck:** `accuracy-parity`
 - **Backend:** `cuda`
 - **Verdict:** `CONDITIONAL`
 - **Source:** `kb`

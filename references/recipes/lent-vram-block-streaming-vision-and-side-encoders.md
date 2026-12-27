@@ -1,7 +1,7 @@
 # `lent-vram-block-streaming-vision-and-side-encoders`
 
 - **Op:** `multimodal.vision-offload`
-- **Bottleneck:** `vram-capacity`
+- **Bottleneck:** `memory-capacity`
 - **Backend:** `cuda`
 - **Verdict:** `WIN`
 - **Source:** `kb`

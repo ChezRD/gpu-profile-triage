@@ -1,7 +1,7 @@
 # `resident-moe-identity-slot-order-and-cross-gpu-boundary-fusion-parity`
 
 - **Op:** `correctness.parity`
-- **Bottleneck:** `numerical-drift`
+- **Bottleneck:** `accuracy-parity`
 - **Backend:** `cuda`
 - **Verdict:** `ANTI`
 - **Source:** `kb`
