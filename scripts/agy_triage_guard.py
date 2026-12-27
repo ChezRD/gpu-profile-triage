@@ -30,11 +30,28 @@ MAX_BLIND_EDITS = int(os.environ.get("GPU_TRIAGE_MAX_BLIND_EDITS", "2"))
 MAX_STOP_BLOCKS = int(os.environ.get("GPU_TRIAGE_MAX_STOP_BLOCKS", "3"))
 PURE_INT_GUARD = os.environ.get("GPU_TRIAGE_PURE_INT_GUARD", "0") == "1"
 
+_CMD_PREFIX_RE = (
+    r"(?:^|[;&|]\s*|(?:[A-Za-z_]\w*=\S+\s+)+|"
+    r"\b(?:sudo\s+(?:-n\s+)?|python3?\s+(?:-[A-Za-z]\s+)*|env\s+\S+\s+|timeout\s+\S+\s+))[\"']?"
+)
+_GPU_DIAG_INSPECT_SUBCMDS = frozenset({
+    "audit", "ptxas-matrix", "faial", "sync-check", "hygiene",
+    "ncu", "ncu-capture", "nsys", "nsys-capture",
+    "sass-inspect", "sass-verify", "sass-stalls", "sass-conflicts",
+    "sanitize", "diff", "ablate", "triage", "proof-packet",
+})
+_NATIVE_VERIFY_CMD_RE = re.compile(
+    _CMD_PREFIX_RE + r"(?:\S*/)?(?:cuobjdump|nvdisasm|ncu|nsys|compute-sanitizer|faial-drf|faial-cost|nvcc|pytest|unittest|ctest)\b"
+)
+_NATIVE_INSPECT_CMD_RE = re.compile(
+    _CMD_PREFIX_RE + r"(?:\S*/)?(?:cuobjdump|nvdisasm|ncu|nsys|compute-sanitizer|faial-drf|faial-cost)\b"
+)
+_PY_INLINE_CODE_RE = re.compile(r"\bpython3?\s+(?:-[A-Za-z]+\s+)*-c\b")
 VERIFY_CMD_RE = re.compile(
-    r"\b(?:gpu_diag\.py|cuobjdump|nvdisasm|ncu|nsys|compute-sanitizer|faial-drf|faial-cost|nvcc|pytest|unittest|ctest)\b"
+    _CMD_PREFIX_RE + r"(?:\S*/)?(?:gpu_diag\.py|cuobjdump|nvdisasm|ncu|nsys|compute-sanitizer|faial-drf|faial-cost|nvcc|pytest|unittest|ctest)\b"
 )
 INSPECT_CMD_RE = re.compile(
-    r"\b(?:gpu_diag\.py|cuobjdump|nvdisasm|ncu|nsys|compute-sanitizer|faial-drf|faial-cost)\b"
+    _CMD_PREFIX_RE + r"(?:\S*/)?(?:gpu_diag\.py|cuobjdump|nvdisasm|ncu|nsys|compute-sanitizer|faial-drf|faial-cost)\b"
 )
 SHARED_MEM_RE = re.compile(r"\b__shared__\b")
 SYNC_BAR_RE = re.compile(
@@ -54,7 +71,16 @@ FAIAL_SANITIZER_EXEMPT_RE = re.compile(
     re.I,
 )
 FAIAL_WARN_RE = re.compile(
-    r"(?:^|\n)\s*(?:\[FAIL\]\s*FAIAL_[A-Z_]+[^\n]*|\[WARN\]\s*FAIAL_COST_[A-Z_]+[^\n]*|EXIT\s+2\s+\[FAIAL_COST_WARNINGS\][^\n]*|WARNING:[^\n]+)"
+    r"(?:^|\n)\s*(?:\[FAIL\]\s*FAIAL_[A-Z_]+[^\n]*|\[WARN\]\s*FAIAL_COST_[A-Z_]+[^\n]*|EXIT\s+2\s+\[FAIAL_COST_WARNINGS\][^\n]*)"
+)
+_SHELL_BYPASS_RE = re.compile(
+    r"\|\|\s*(?:true|:)(?:$|\s|[;&|])|;\s*(?:true|:|echo\b)|\|\s*(?:true|:|cat|head|tail|grep|tee)\b"
+    r"|(?:^|[^0-9])(?:1|&)?\s*>\s*/dev/null\b|(?:^|[;&|]\s*)!\s+"
+)
+_REAL_INSPECT_REPORT_RE = re.compile(
+    r"(?:^|\n)\s*(?:AUDIT:|EXIT\s+2\s+\[AUDIT_WARNINGS\]|Faial\s*\(|PTXAS\b|CUDA\s+Hygiene\b|Compute-Sanitizer\b|"
+    r"NCU\s+Summary:|NCU\s*\(|NSYS\s*\(|GPU:|SASS\s+(?:Stall|Bank|Inspect|Verify)|Sync-Check\b)|"
+    r"\"kind\"\s*:\s*\"(?:audit|faial|ptxas_matrix|hygiene|sanitize|ncu|nsys|sass_inspect|sass_verify|sync_check)\""
 )
 AUDIT_WARN_RE = re.compile(r"EXIT\s+2\s+\[AUDIT_WARNINGS\][^\n]*")
 PURE_INT_BAN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -87,6 +113,7 @@ def _load_ledger(art_dir: Path) -> dict[str, Any]:
         "triage_active": False,
         "skill_read_epoch": -2,
         "skill_read_sha": "",
+        "skill_read_partial": False,
         "pending_manifest": "",
         "dirty_after_edit": False,
         "dirty_files": [],
@@ -286,20 +313,78 @@ def _sync_faial_warnings_flat(ledger: dict[str, Any]) -> None:
     ledger["faial_warnings"] = (races + others)[:10]
 
 
-def _extract_faial_target_from_cmd(cmd: str) -> str:
-    try:
-        tokens = shlex.split(cmd)
-    except ValueError:
-        tokens = cmd.split()
-    for i, tok in enumerate(tokens):
-        if Path(tok).name == "gpu_diag.py" and i + 2 < len(tokens) and tokens[i + 1] == "faial":
-            cand = tokens[i + 2]
-            if not cand.startswith("-"):
-                try:
-                    return str(Path(cand).resolve())
-                except OSError:
-                    return cand
+def _extract_faial_target_from_tokens(sub_toks: list[str], inv_dir: Path | None = None) -> str:
+    skip_next = False
+    value_flags = {
+        "--mode", "-b", "--block-dim", "-g", "--grid-dim", "--arch", "--kernel",
+        "-I", "--include-dir", "-D", "--define", "-p", "--param", "--instantiate",
+        "--rules", "--shims", "--timeout", "--z3-timeout-ms", "--logic", "--array",
+        "--ua-overfetch-ratio", "--image", "--docker-reuse", "--out", "--json-out",
+    }
+    for tok in sub_toks:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in value_flags:
+            skip_next = True
+            continue
+        if tok.startswith("-"):
+            continue
+        p = Path(tok).expanduser()
+        if not p.is_absolute() and inv_dir is not None:
+            p = inv_dir / p
+        try:
+            return str(p.resolve())
+        except OSError:
+            return str(p)
     return ""
+
+
+def _has_shell_bypass(cmd: str, trailing_op: str = "", sub_toks: list[str] | None = None) -> bool:
+    if _SHELL_BYPASS_RE.search(cmd):
+        return True
+    if trailing_op in ("||", "|", ";", "&"):
+        return True
+    if sub_toks:
+        for idx, tok in enumerate(sub_toks):
+            if tok in (">", "&>", "1>") and idx + 1 < len(sub_toks) and sub_toks[idx + 1] == "/dev/null":
+                prev = sub_toks[idx - 1] if idx > 0 else ""
+                if tok != ">" or prev != "2":
+                    return True
+    return False
+
+
+def _resolve_base_dir(inv_dir: Path | None, payload: dict[str, Any]) -> Path:
+    if inv_dir is not None:
+        return inv_dir
+    raw_cwd = str(payload.get("cwd") or "").strip()
+    if raw_cwd:
+        return Path(raw_cwd).expanduser()
+    return Path.cwd()
+
+
+def _manifest_covers_audit(mf_path_str: str) -> bool:
+    """Return True if the checked manifest includes audit evidence (prevents NSYS-only coverage from clearing audit_warnings)."""
+    if not mf_path_str:
+        return False
+    p = Path(mf_path_str)
+    if not p.is_file():
+        return False
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if any(
+        isinstance(f, dict) and str(f.get("category") or "").upper().startswith("AUDIT_")
+        for f in (data.get("findings") or [])
+    ):
+        return True
+    srcs = data.get("sources")
+    if isinstance(srcs, dict):
+        return bool(srcs.get("audit") or srcs.get("audit_binary") or srcs.get("audit_src_dir") or srcs.get("audit_src_paths"))
+    return False
 
 
 def _apply_sanitize_exemptions(ledger: dict[str, Any]) -> None:
@@ -386,31 +471,52 @@ def _prune_deleted(ledger: dict[str, Any]) -> None:
         ledger["pending_manifest"] = ""
 
 
-def _parse_gpu_diag_invocations(cmd: str) -> list[tuple[str, str | None]]:
-    """Extract (subcommand, out_path_or_dir) pairs for `gpu_diag.py` calls in a shell command."""
-    results: list[tuple[str, str | None]] = []
+def _parse_gpu_diag_invocations(cmd: str) -> list[tuple[str, str | None, str | None, list[str], Path | None, str]]:
+    """Extract (subcmd, out_file, out_dir, sub_tokens, inv_dir, trailing_op) for `gpu_diag.py` calls."""
+    results: list[tuple[str, str | None, str | None, list[str], Path | None, str]] = []
     try:
-        tokens = shlex.split(cmd)
+        lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|>")
+        lex.whitespace_split = True
+        tokens = list(lex)
     except ValueError:
         tokens = cmd.split()
+    cur_dir: Path | None = None
+    _ctrl_ops = ("&&", "||", ";", "|", "&")
     for i, tok in enumerate(tokens):
+        if tok == "cd" and i + 1 < len(tokens) and tokens[i + 1] not in _ctrl_ops:
+            try:
+                cur_dir = Path(tokens[i + 1]).expanduser()
+            except OSError:
+                cur_dir = None
+            continue
         if Path(tok).name != "gpu_diag.py":
             continue
         if i + 1 >= len(tokens):
             continue
         subcmd = tokens[i + 1]
-        out_path: str | None = None
+        out_file: str | None = None
+        out_dir: str | None = None
+        sub_toks: list[str] = []
+        trailing_op = ""
         for j in range(i + 2, len(tokens)):
             t = tokens[j]
-            if t in ("&&", "||", ";", "|"):
+            if t in _ctrl_ops:
+                trailing_op = t
                 break
-            if t in ("--out", "--out-dir") and j + 1 < len(tokens):
-                out_path = tokens[j + 1]
-            elif t.startswith("--out="):
-                out_path = t.split("=", 1)[1]
+            sub_toks.append(t)
+            if t in ("--out", "--json-out") and j + 1 < len(tokens):
+                out_file = tokens[j + 1]
+            elif t.startswith(("--out=", "--json-out=")):
+                out_file = t.split("=", 1)[1]
+            elif t == "--out-dir" and j + 1 < len(tokens):
+                out_dir = tokens[j + 1]
             elif t.startswith("--out-dir="):
-                out_path = t.split("=", 1)[1]
-        results.append((subcmd, out_path))
+                out_dir = t.split("=", 1)[1]
+        if out_file and cur_dir is not None and not Path(out_file).is_absolute():
+            out_file = str(cur_dir / out_file)
+        if out_dir and cur_dir is not None and not Path(out_dir).is_absolute():
+            out_dir = str(cur_dir / out_dir)
+        results.append((subcmd, out_file, out_dir, sub_toks, cur_dir, trailing_op))
     return results
 
 
@@ -456,16 +562,16 @@ def _handle_pre_tool_use(payload: dict[str, Any], ledger: dict[str, Any]) -> dic
     if not _is_cuda_path(path_str):
         return {"decision": "allow"}
 
-    # 1. Post-compaction SKILL.md re-read gate (only once triage is active in this session)
+    # 1. SKILL.md full-read gate (post-compaction OR after a sliced partial read)
     cp_step = _latest_compaction_step(str(payload.get("transcriptPath") or ""))
-    if ledger.get("triage_active") and cp_step >= 0 and SKILL_MD.is_file():
+    if ledger.get("triage_active") and SKILL_MD.is_file() and (cp_step >= 0 or ledger.get("skill_read_partial")):
         cur_sha = _file_sha16(SKILL_MD)
-        if int(ledger.get("skill_read_epoch", -2)) != cp_step or ledger.get("skill_read_sha") != cur_sha:
+        if int(ledger.get("skill_read_epoch", -2)) != cp_step or ledger.get("skill_read_sha") != cur_sha or ledger.get("skill_read_partial"):
             return {
                 "decision": "deny",
                 "reason": (
-                    "GPU Profile Triage Gate (post-compaction): context compacted since your last read. "
-                    f"Call `read_file` on `{SKILL_MD}` IN FULL before editing `{path_str}`."
+                    "GPU Profile Triage Gate (post-compaction / full SKILL.md read): "
+                    f"Call `read_file` on `{SKILL_MD}` IN FULL (no StartLine/EndLine slice) before editing `{path_str}`."
                 ),
             }
 
@@ -525,18 +631,43 @@ def _handle_post_tool_use(payload: dict[str, Any], art_dir: Path, ledger: dict[s
     cp_step = _latest_compaction_step(str(payload.get("transcriptPath") or ""))
 
     if tname == "read_file":
+        if err_str:
+            return {}
         p_raw = str(args.get("Path") or "")
-        if p_raw and Path(p_raw).resolve() == SKILL_MD.resolve():
-            ledger["skill_read_epoch"] = cp_step
-            ledger["skill_read_sha"] = _file_sha16(SKILL_MD)
-            ledger["triage_active"] = True
-            _save_ledger(art_dir, ledger)
+        is_sliced = (
+            (args.get("StartLine") is not None)
+            or (args.get("EndLine") is not None)
+            or (args.get("ByteOffset") not in (None, 0))
+        )
+        if p_raw:
+            p_cand = Path(p_raw).expanduser()
+            if not p_cand.is_absolute():
+                p_cand = _resolve_base_dir(None, payload) / p_cand
+            if p_cand.resolve() == SKILL_MD.resolve():
+                ledger["triage_active"] = True
+                cur_sha = _file_sha16(SKILL_MD)
+                already_full = (
+                    int(ledger.get("skill_read_epoch", -2)) == cp_step
+                    and str(ledger.get("skill_read_sha") or "") == cur_sha
+                    and not ledger.get("skill_read_partial")
+                )
+                if is_sliced:
+                    if not already_full:
+                        ledger["skill_read_partial"] = True
+                else:
+                    ledger["skill_read_epoch"] = cp_step
+                    ledger["skill_read_sha"] = cur_sha
+                    ledger["skill_read_partial"] = False
+                _save_ledger(art_dir, ledger)
         return {}
 
     if tname in ("edit_file", "write_file") and not err_str:
         path_str = str(args.get("Path") or "")
         if _is_cuda_path(path_str):
-            norm = str(Path(path_str).resolve())
+            p_ed = Path(path_str).expanduser()
+            if not p_ed.is_absolute():
+                p_ed = _resolve_base_dir(None, payload) / p_ed
+            norm = str(p_ed.resolve())
             ledger["dirty_after_edit"] = True
             ledger["last_edit_path"] = norm
             d_files = list(ledger.get("dirty_files") or [])
@@ -565,32 +696,82 @@ def _handle_post_tool_use(payload: dict[str, Any], art_dir: Path, ledger: dict[s
         out_text = _read_recent_cmd_output(str(payload.get("transcriptPath") or ""), step_idx)
         failed = bool(err_str)
 
-        if INSPECT_CMD_RE.search(cmd):
-            ledger["cuda_edit_streak"] = {}
-        if VERIFY_CMD_RE.search(cmd) and not failed:
-            ledger["dirty_after_edit"] = False
-            ledger["dirty_files"] = []
-
         invocations = _parse_gpu_diag_invocations(cmd)
         if invocations:
             ledger["triage_active"] = True
 
-        for subcmd, out_path in invocations:
-            if subcmd == "triage" and out_path and not failed:
-                mf = Path(out_path) / "diag_manifest.json"
+        has_real_diag_inspect = any(sc in _GPU_DIAG_INSPECT_SUBCMDS for sc, *_ in invocations)
+        is_py_inline = bool(_PY_INLINE_CODE_RE.search(cmd))
+        inspect_ran_real = (not failed) or bool(_REAL_INSPECT_REPORT_RE.search(out_text))
+        if inspect_ran_real and (has_real_diag_inspect or (not is_py_inline and _NATIVE_INSPECT_CMD_RE.search(cmd))):
+            ledger["cuda_edit_streak"] = {}
+        if not failed and (has_real_diag_inspect or (not is_py_inline and _NATIVE_VERIFY_CMD_RE.search(cmd))):
+            ledger["dirty_after_edit"] = False
+            ledger["dirty_files"] = []
+
+        for subcmd, out_file, out_dir, sub_toks, inv_dir, trailing_op in invocations:
+            base_d = _resolve_base_dir(inv_dir, payload)
+            if subcmd == "triage" and (out_dir or out_file) and not failed:
+                triage_dir = Path(str(out_dir or out_file)).expanduser()
+                if not triage_dir.is_absolute():
+                    triage_dir = base_d / triage_dir
+                mf = triage_dir / "diag_manifest.json"
                 if _is_valid_manifest(str(mf)):
-                    ledger["pending_manifest"] = str(mf)
-            elif subcmd == "manifest" and out_path and not failed:
-                if _is_valid_manifest(out_path):
-                    ledger["pending_manifest"] = out_path
+                    ledger["pending_manifest"] = str(mf.resolve())
+            elif subcmd == "manifest" and out_file and not failed:
+                mf_p = Path(out_file).expanduser()
+                if not mf_p.is_absolute():
+                    mf_p = base_d / mf_p
+                if _is_valid_manifest(str(mf_p)):
+                    ledger["pending_manifest"] = str(mf_p.resolve())
             elif subcmd == "check-coverage" and not failed:
-                ledger["pending_manifest"] = ""
-                ledger["audit_warnings"] = []
+                # Reject shell-chaining / pipe / /dev/null bypasses, explicit `"passed": false`, and mismatched manifest paths.
+                cov_failed_out = bool(re.search(r'"passed"\s*:\s*false', out_text, re.I))
+                cov_has_pass = (not out_text.strip()) or bool(re.search(r'"passed"\s*:\s*true|\bPASS\b', out_text, re.I))
+                if not _has_shell_bypass(cmd, trailing_op, sub_toks) and not cov_failed_out and cov_has_pass:
+                    pend = str(ledger.get("pending_manifest") or "")
+                    mf_ok = True
+                    checked_mf_resolved = ""
+                    pos_args: list[str] = []
+                    skip_next = False
+                    for st in sub_toks:
+                        if skip_next:
+                            skip_next = False
+                            continue
+                        if st in ("--headroom", "--prev-manifest", "--out", "--json-out"):
+                            skip_next = True
+                            continue
+                        if st.startswith("-") or st in (">", "&>", "1>", "2>"):
+                            continue
+                        pos_args.append(st)
+                    if pos_args:
+                        try:
+                            mf_arg = Path(pos_args[0]).expanduser()
+                            if not mf_arg.is_absolute():
+                                mf_arg = base_d / mf_arg
+                            checked_mf_resolved = str(mf_arg.resolve())
+                        except OSError:
+                            checked_mf_resolved = ""
+                    if pend:
+                        if checked_mf_resolved:
+                            try:
+                                pend_p = Path(pend).expanduser()
+                                if not pend_p.is_absolute():
+                                    pend_p = base_d / pend_p
+                                mf_ok = (Path(checked_mf_resolved) == pend_p.resolve())
+                            except OSError:
+                                mf_ok = False
+                        else:
+                            mf_ok = False
+                    if mf_ok:
+                        ledger["pending_manifest"] = ""
+                        if checked_mf_resolved and _manifest_covers_audit(checked_mf_resolved):
+                            ledger["audit_warnings"] = []
             elif subcmd == "audit":
                 if AUDIT_WARN_RE.search(out_text) or "exit status 2" in err_str.lower():
                     m_aw = AUDIT_WARN_RE.search(out_text)
                     ledger["audit_warnings"] = [m_aw.group(0).strip() if m_aw else "EXIT 2 [AUDIT_WARNINGS]"]
-                elif not failed and "--allow-warnings" not in cmd:
+                elif not failed and not _has_shell_bypass(cmd, trailing_op, sub_toks) and "--allow-warnings" not in sub_toks:
                     ledger["audit_warnings"] = []
             elif subcmd == "faial":
                 warns = [m.group(0).strip() for m in FAIAL_WARN_RE.finditer(out_text)]
@@ -600,40 +781,70 @@ def _handle_post_tool_use(payload: dict[str, Any], art_dir: Path, ledger: dict[s
                 )
                 if has_specific_cost:
                     warns = [w for w in warns if not re.match(r"EXIT\s+2\s+\[FAIAL_COST_WARNINGS\]", w)]
-                if "--allow-cost-warnings" in cmd and not failed:
+                if "--allow-cost-warnings" in sub_toks and not failed:
                     warns = [w for w in warns if not re.search(r"FAIAL_COST_(?:BC_NONZERO|UA_UNCOALESCED)|FAIAL_COST_WARNINGS", w)]
-                faial_bad = failed or bool(FAIAL_FAIL_RE.search(out_text)) or bool(warns)
-                tgt_file = _extract_faial_target_from_cmd(cmd)
+                faial_bad = failed or _has_shell_bypass(cmd, trailing_op, sub_toks) or bool(FAIAL_FAIL_RE.search(out_text)) or bool(warns)
+                tgt_file = _extract_faial_target_from_tokens(sub_toks, base_d)
                 by_key = dict(ledger.get("faial_warnings_by_key") or {})
                 wkey = tgt_file or "default"
                 if faial_bad:
                     ledger["faial_parse_failed"] = True
-                    if warns:
-                        by_key[wkey] = {"file": tgt_file, "warnings": warns[:5]}
-                        ledger["faial_warnings_by_key"] = by_key
-                        _sync_faial_warnings_flat(ledger)
+                    by_key[wkey] = {"file": tgt_file, "warnings": warns[:5] if warns else ["FAIAL_COMMAND_FAILED"]}
+                    ledger["faial_warnings_by_key"] = by_key
+                    _sync_faial_warnings_flat(ledger)
                     _apply_sanitize_exemptions(ledger)
                 else:
                     unv = list(ledger.get("unverified_faial_cuda") or [])
-                    remaining = [p for p in unv if Path(p).name not in cmd and p not in cmd]
+                    if tgt_file:
+                        tgt_p = Path(tgt_file)
+                        remaining: list[str] = []
+                        for p in unv:
+                            try:
+                                if Path(p).resolve() == tgt_p.resolve():
+                                    continue
+                            except OSError:
+                                if p == tgt_file:
+                                    continue
+                            remaining.append(p)
+                    else:
+                        remaining = [p for p in unv if p not in sub_toks]
                     ledger["unverified_faial_cuda"] = remaining
                     if wkey in by_key:
                         del by_key[wkey]
                     elif tgt_file:
-                        bn = Path(tgt_file).name
-                        for k in [k for k in by_key if Path(str((by_key[k] or {}).get("file") or k)).name == bn]:
-                            del by_key[k]
+                        tgt_res = str(Path(tgt_file).resolve()) if Path(tgt_file).is_absolute() else tgt_file
+                        for k in list(by_key.keys()):
+                            kf = str((by_key[k] or {}).get("file") or k)
+                            if kf == tgt_res:
+                                del by_key[k]
                     else:
-                        by_key.clear()
+                        # Never wipe unrelated files' real FAIAL_DRF_RACE when target file wasn't parsed
+                        for k in list(by_key.keys()):
+                            ws_k = (by_key[k] or {}).get("warnings") or []
+                            if not any(FAIAL_REAL_RACE_RE.search(str(w)) for w in ws_k):
+                                del by_key[k]
                     ledger["faial_warnings_by_key"] = by_key
                     _sync_faial_warnings_flat(ledger)
                     if not remaining and not ledger.get("faial_warnings"):
                         ledger["faial_parse_failed"] = False
             elif subcmd == "sanitize" and not failed:
-                # 4/4 compute-sanitizer pass serves as runtime DRF fallback for faial parser/pointer limitations
-                # (works regardless of whether sanitize ran before or after faial, and NEVER waives real FAIAL_DRF_RACE).
-                ledger["sanitize_ok"] = True
-                _apply_sanitize_exemptions(ledger)
+                # Require all-4 tools (no `--tools memcheck` subset) before granting runtime DRF exemption.
+                is_partial_tools = False
+                for ti, t in enumerate(sub_toks):
+                    tval = ""
+                    if t == "--tools" and ti + 1 < len(sub_toks):
+                        tval = sub_toks[ti + 1]
+                    elif t.startswith("--tools="):
+                        tval = t.split("=", 1)[1]
+                    if tval:
+                        tset = {x.strip().lower() for x in tval.split(",") if x.strip()}
+                        if not {"memcheck", "initcheck", "racecheck", "synccheck"}.issubset(tset):
+                            is_partial_tools = True
+                san_failed_out = bool(re.search(r'"passed"\s*:\s*false|\bFAIL\b', out_text))
+                san_has_pass = (not out_text.strip()) or bool(re.search(r'"passed"\s*:\s*true|\bPASS\b', out_text))
+                if not is_partial_tools and not _has_shell_bypass(cmd, trailing_op, sub_toks) and not san_failed_out and san_has_pass:
+                    ledger["sanitize_ok"] = True
+                    _apply_sanitize_exemptions(ledger)
 
         _save_ledger(art_dir, ledger)
     return {}
@@ -711,6 +922,11 @@ def _handle_stop(payload: dict[str, Any], art_dir: Path, ledger: dict[str, Any])
             + param_hint
             + " (or verify with 4/4 `sanitize` + `sass-conflicts`): "
             + " | ".join(faial_warns[:3])
+        )
+    elif ledger.get("faial_parse_failed") and not ledger.get("sanitize_ok") and not (ledger.get("faial_warnings_by_key") or {}):
+        reasons.append(
+            "Unresolved `faial` failure — last `faial` command failed without passing; fix and re-run `faial` "
+            "(or verify with all-4 `sanitize` if Faial hit a parser limitation)."
         )
 
     audit_warns = ledger.get("audit_warnings") or []

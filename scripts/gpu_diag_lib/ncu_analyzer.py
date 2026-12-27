@@ -67,13 +67,6 @@ def _run_ncu_import_csv(ncu_bin: str, rep_path: Path, page: str) -> str:
     return res.stdout
 
 
-def _import_ncu_rep_to_csv(rep_path: Path) -> str:
-    ncu_bin = find_nvidia_bin_optional("ncu")
-    if not ncu_bin:
-        raise RuntimeError("`ncu` not found on CUDA_HOME/PATH; pass a `.csv` export or install Nsight Compute.")
-    return _run_ncu_import_csv(ncu_bin, rep_path, "details")
-
-
 def _import_ncu_rep_csvs(rep_path: Path) -> tuple[str, str]:
     ncu_bin = find_nvidia_bin_optional("ncu")
     if not ncu_bin:
@@ -200,6 +193,10 @@ def _classify_ncu_kernel(k: dict[str, Any], *, theoretical_kv_bytes: float | Non
     local_st = _pick_metric(m, "smsp__sass_inst_executed_op_local_st.sum") or 0.0
     bc_ld = _pick_metric(m, "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum") or 0.0
     bc_st = _pick_metric(m, "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum") or 0.0
+    bc_atom = _pick_metric(m, "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_atom.sum") or 0.0
+    bc_ldgsts = _pick_metric(m, "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ldgsts.sum") or 0.0
+    bc_all = _pick_metric(m, "l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum") or 0.0
+    bc_total = max(bc_ld + bc_st + bc_atom + bc_ldgsts, bc_all)
     ld_sec = _pick_metric(m, "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum")
     ld_req = _pick_metric(m, "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum")
     ld_bps = _pick_metric(m, "smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.ratio")
@@ -250,6 +247,7 @@ def _classify_ncu_kernel(k: dict[str, Any], *, theoretical_kv_bytes: float | Non
     )
     xu_pct = _pick_metric(
         m,
+        "sm__inst_executed_pipe_xu.avg.pct_of_peak_sustained_active",
         "smsp__inst_executed_pipe_xu.avg.pct_of_peak_sustained_active",
         "sm__pipe_xu_cycles_active.avg.pct_of_peak_sustained_active",
         "pmsampling:sm__inst_executed_pipe_xu_realtime.avg.pct_of_peak_sustained_elapsed",
@@ -258,23 +256,25 @@ def _classify_ncu_kernel(k: dict[str, Any], *, theoretical_kv_bytes: float | Non
 
     if local_ld > 0 or local_st > 0:
         diags.append({"pattern": "SPILL_BOUND", "severity": "HIGH", "evidence": f"local_ld={int(local_ld)}, local_st={int(local_st)}", "fix": "Eliminate runtime-indexed local arrays, use __launch_bounds__ / proper RegCapPolicy (only cap regs when active limiter), check nvdisasm --print-life-ranges. See KB recipe `zero-stack-local-spill-ban` and `pragma-unroll-sra-mlp-icache-rf-and-smem-rules`."})
-    if (waves is not None and waves < 0.85) or (sm_cnt and k["grid_blocks"] and k["grid_blocks"] < sm_cnt):
+    if ((waves is not None and waves < 0.85) or (sm_cnt and k["grid_blocks"] and k["grid_blocks"] < sm_cnt)) and not (dram_pct is not None and dram_pct >= 80.0):
         diags.append({"pattern": "SM_STARVED", "severity": "HIGH", "evidence": f"grid={k['grid_blocks']}, waves/SM={waves}", "fix": "Batch independent rows, widen N by concatenating sibling weights (bit-exact K-order), or add Split-K / Split-KV strictly when grid < sm_count. See KB recipe `adaptive-split-k-kv-only-when-sm-starved`."})
+    occ_ceiling_for_tq = 35.0 if (regs_per_thr is not None and regs_per_thr >= 128) else 25.0
     if (
         dram_pct is not None and dram_pct < 15.0
         and (sm_pct is None or sm_pct < 35.0)
-        and ach_occ is not None and ach_occ <= 25.0
+        and ach_occ is not None and ach_occ <= occ_ceiling_for_tq
         and ((regs_per_thr is not None and regs_per_thr >= 128) or (waves is not None and waves < 1.0))
     ):
         diags.append({"pattern": "TILE_QUANTIZATION_SUSPECT", "severity": "HIGH", "evidence": f"dram={dram_pct}%, sm={sm_pct}%, occ={ach_occ}%, regs={regs_per_thr}, waves={waves}", "fix": "Likely tile quantization + reg-limited occupancy (NOT recoverable DRAM BW). Sweep seq/M (8->64): flat time proves oversized tile; pick BM32/BM64 by expected M (never blindly downshape small-M CTAs). See KB recipe `attention-tile-quantization-not-bandwidth`."})
-    if bc_ld + bc_st > 10_000:
-        diags.append({"pattern": "SMEM_BANK_CONFLICTS", "severity": "HIGH", "evidence": f"shared_ld_bc={int(bc_ld)}, shared_st_bc={int(bc_st)}", "fix": "Apply XOR swizzle or +4B row padding; prove 0-BC with z3-layout + faial-bc / faial-cost --metric bc. See KB recipe `cute-swizzle-bms-xor-and-ldmatrix-stmatrix-cookbook`."})
+    if bc_total > 10_000:
+        bc_extra = f", atom={int(bc_atom)}, ldgsts={int(bc_ldgsts)}" if (bc_atom > 0 or bc_ldgsts > 0) else ""
+        diags.append({"pattern": "SMEM_BANK_CONFLICTS", "severity": "HIGH", "evidence": f"shared_ld_bc={int(bc_ld)}, shared_st_bc={int(bc_st)}{bc_extra}", "fix": "Apply XOR swizzle or +4B row padding; prove 0-BC with z3-layout + faial-bc / faial-cost --metric bc. See KB recipe `cute-swizzle-bms-xor-and-ldmatrix-stmatrix-cookbook`."})
     if (mio_pct is not None and mio_pct > 8.0) or (mio_pct is None and mio_rat is not None and mio_rat > 1.5):
         diags.append({"pattern": "MIO_THROTTLED", "severity": "HIGH", "evidence": f"mio_pct={mio_pct}, mio_ratio={mio_rat}", "fix": "Split cp.async bursts across sub-tiles, hoist preload, prefer LDSM.x4 over .x2, move LUTs out of __constant__ into regs/SMEM. See KB recipe `mio-throttle-split-cp-async-and-ldsm-x4`."})
     if (lsb_pct is not None and lsb_pct > 30.0) or (lsb_pct is None and lsb_rat is not None and lsb_rat > 3.0):
         if dram_pct is not None and dram_pct < 30.0:
             diags.append({"pattern": "MEMORY_LATENCY_BOUND", "severity": "HIGH", "evidence": f"long_scoreboard_pct={lsb_pct}, long_sb_ratio={lsb_rat}, dram_pct={dram_pct}%", "fix": "Use 8-warp row stride + next-block prefetch, multi-stage cp.async, cooperative uint4 SMEM unpack, and verify coalescing via faial-cost --metric ua (note: judge small <32MiB launches against single-launch memcpy floor, not datasheet peak). See KB recipe `8warp-prefetch-and-cooperative-uint4-unpack`."})
-        else:
+        elif dram_pct is not None:
             diags.append({"pattern": "MEMORY_BW_BOUND", "severity": "MEDIUM", "evidence": f"dram_pct={dram_pct}%, long_scoreboard_pct={lsb_pct}", "fix": "Near DRAM ceiling: reduce bytes moved via quantization, SMEM epilogue fusion, shared-CTA multi-row KV/tile-major MoE reuse, or certified Q8 screen for lm_head. See KB recipe `single-launch-bytes-set-the-bandwidth-roofline`."})
     if dram_pct is not None and dram_pct >= 75.0 and not any(d["pattern"] == "MEMORY_BW_BOUND" for d in diags):
         diags.append({"pattern": "MEMORY_BW_BOUND", "severity": "INFO", "evidence": f"dram_pct={dram_pct}%, l2_hit={l2_hit}%", "fix": "Near DRAM ceiling; pivot to work reduction (quantization, fusion, speculation, coarse BMMA KV pre-filter, certified Q8 argmax screen). See KB recipe `single-launch-bytes-set-the-bandwidth-roofline`."})
@@ -282,7 +282,9 @@ def _classify_ncu_kernel(k: dict[str, Any], *, theoretical_kv_bytes: float | Non
         diags.append({"pattern": "L2_REUSE_DOMINANT", "severity": "INFO", "evidence": f"dram_pct={dram_pct}%, mem_pct={mem_pct}%, l2_hit={l2_hit}%", "fix": "L2/cache reuse dominant (do not cap >100% BW as hardware error); preserve L2 residency (forbid LDG.E.EF on reused tiles). See KB recipe `ldg-ef-streaming-only-forbid-batched-imma`."})
     if ld_sec and ld_req and (ld_sec / ld_req) > 18.0:
         diags.append({"pattern": "UNCOALESCED_GLOBAL_LD", "severity": "HIGH", "evidence": f"sectors/req={ld_sec/ld_req:.1f} (ideal 4/8/16)", "fix": "Flip thread-to-data mapping for contiguous lane access (SoA / SMEM transpose / explicit aligned LDG.128 or LDG.256 union loads); verify statically with faial-cost --metric ua. See KB recipe `planar-transposed-q8-act-and-sm61-cg-bypass`."})
-    elif (ld_bps is not None and ld_bps < 26.0) or (excessive_gl_sec_pct is not None and excessive_gl_sec_pct >= 8.0):
+    elif (excessive_gl_sec_pct is not None and excessive_gl_sec_pct >= 8.0) or (
+        ld_bps is not None and ld_bps < 26.0 and excessive_gl_sec_pct is None
+    ):
         ev_parts = []
         if ld_bps is not None:
             ev_parts.append(f"bytes/sector={ld_bps:.1f}/32")
@@ -339,7 +341,7 @@ def _classify_ncu_kernel(k: dict[str, Any], *, theoretical_kv_bytes: float | Non
         dram_bytes_read = _pick_metric(m, "dram__bytes_read.sum")
     eff_kv_bytes = theoretical_kv_bytes if (theoretical_kv_bytes is not None and theoretical_kv_bytes > 0) else k.get("theoretical_kv_bytes")
     is_attn_stage1 = bool(
-        re.search(r"attn|attention|split_?kv|sdpa|flash_?attn|kv_?[a-z0-9_]*(?:decode|sparse|paged)|k[45]v[45][a-z0-9_]*(?:decode|sparse)", kname_l)
+        re.search(r"attn|attention|split_?kv|sdpa|flash_?attn|kv_?[a-z0-9_]*(?:decode|sparse|paged)", kname_l)
         and not re.search(r"reduce|merge|store|pack|prep|quant|score|select|topk|unpack|scatter", kname_l)
     )
     if is_attn_stage1 and gx > 1 and (dram_bytes_read is not None or l1_ld_bytes is not None):
@@ -373,7 +375,7 @@ def _classify_ncu_kernel(k: dict[str, Any], *, theoretical_kv_bytes: float | Non
             "pattern": "STAGE2_SPLITKV_MERGE_UNDERFILLED",
             "severity": "MEDIUM",
             "evidence": f"grid={k.get('grid_blocks')}, sm_count={int(sm_cnt) if sm_cnt else 'n/a'}, waves/SM={waves}",
-            "fix": "Use warp-parallel Stage-2 merge (grid >= sm_count, SoA part_ml[split][head], 1 warp per (head, d_slice)) and size n_splits via makespan heuristic from runtime *d_pos_ptr. See KB recipe `split-kv-makespan-heuristic-and-warp-parallel-merge`.",
+            "fix": "Use warp-parallel Stage-2 merge (grid >= sm_count, SoA partial [split][head] buffers, 1 warp per (head, d_slice)) and size n_splits via makespan heuristic from runtime sequence position. See KB recipe `split-kv-makespan-heuristic-and-warp-parallel-merge`.",
         })
     dur_us_k = float(k.get("duration_us") or 0.0)
     if (
@@ -420,6 +422,9 @@ def _classify_ncu_kernel(k: dict[str, Any], *, theoretical_kv_bytes: float | Non
         "stall_top": stall_top,
         "shared_bc_ld": int(bc_ld) if bc_ld else 0,
         "shared_bc_st": int(bc_st) if bc_st else 0,
+        "shared_bc_atom": int(bc_atom) if bc_atom else 0,
+        "shared_bc_ldgsts": int(bc_ldgsts) if bc_ldgsts else 0,
+        "shared_bc_total": int(bc_total) if bc_total else 0,
         "local_spill_insts": int(local_ld + local_st),
         "waves_per_sm": waves,
         "achieved_occ_pct": ach_occ,
@@ -436,6 +441,18 @@ _NCU_WIDE_META_COLS = frozenset({
     "Metric Value", "Rule Name", "Rule Type", "Rule Description",
     "Estimated Speedup Type", "Estimated Speedup",
 })
+
+
+def _scale_ncu_sector_metric(val: float, unit: str) -> float:
+    """Undo NCU SI unit prefixes (`Ksector`/`Msector`/`Gsector` or `Mbyte` on derived sector counters)."""
+    u = unit.strip().lower()
+    if u.startswith(("msector", "mbyte", "megasec")):
+        return val * 1e6
+    if u.startswith(("ksector", "kbyte", "kilosec")):
+        return val * 1e3
+    if u.startswith(("gsector", "gbyte", "gigasec")):
+        return val * 1e9
+    return val
 
 
 def _duration_to_us(val: float, unit: str) -> float:
@@ -505,11 +522,18 @@ def _ingest_ncu_rows(
                 val = parse_locale_float(raw_val)
                 if val is None:
                     continue
+                unit_s = str(units_row.get(col, "") or "")
+                if col in (
+                    "memory_l2_theoretical_sectors_global",
+                    "memory_l2_theoretical_sectors_global_ideal",
+                    "derived__memory_l2_theoretical_sectors_global_excessive",
+                ):
+                    val = _scale_ncu_sector_metric(val, unit_s)
                 ent["metrics"][col] = val
                 if col == "gpu__time_duration.sum":
-                    ent["duration_us"] = _duration_to_us(val, str(units_row.get(col, "") or ""))
+                    ent["duration_us"] = _duration_to_us(val, unit_s)
                 elif col == "dram__bytes_read.sum":
-                    ent["dram_bytes_read"] = _bytes_to_raw(val, str(units_row.get(col, "") or ""))
+                    ent["dram_bytes_read"] = _bytes_to_raw(val, unit_s)
         return
 
     # Long format (--page details --csv): metric rows + built-in NCU expert rules
@@ -526,9 +550,18 @@ def _ingest_ncu_rows(
         munit = str(r.get("Metric Unit", "") or "").strip()
         val = parse_locale_float(r.get("Metric Value", ""))
         if mname and val is not None:
+            norm_val = (
+                _scale_ncu_sector_metric(val, munit)
+                if mname in (
+                    "memory_l2_theoretical_sectors_global",
+                    "memory_l2_theoretical_sectors_global_ideal",
+                    "derived__memory_l2_theoretical_sectors_global_excessive",
+                )
+                else val
+            )
             # Do not overwrite already-ingested raw counters, and avoid unit ambiguity on "Memory Throughput" (Gbyte/s vs %)
             if mname not in ent["metrics"] and not (mname == "Memory Throughput" and munit != "%"):
-                ent["metrics"][mname] = val
+                ent["metrics"][mname] = norm_val
             if mname in ("gpu__time_duration.sum", "Duration") and ent["duration_us"] is None:
                 ent["duration_us"] = _duration_to_us(val, munit)
             if mname == "dram__bytes_read.sum" and ent["dram_bytes_read"] is None:
@@ -649,7 +682,7 @@ def _build_ncu_kernel_regex(spec: str, raw_regex: bool = False) -> str:
         if e == "0":
             return cast_pat + r"(?:0|false)"
         if re.fullmatch(r"-?\d+[uUlL]*", e):
-            return cast_pat + re.escape(e.rstrip("uUlL")) + r"[uUlL]?"
+            return cast_pat + re.escape(e.rstrip("uUlL")) + r"[uUlL]*"
         lt = e.find("<")
         gt = e.rfind(">")
         if lt != -1 and gt > lt:
@@ -832,7 +865,11 @@ def analyze_sass_stalls(
             rows = list(csv.DictReader(io.StringIO("\n".join(blines))))
             if not rows:
                 return
-            stall_cols = [c for c in rows[0].keys() if c and c.startswith("stall_") and "(Not Issued)" not in c]
+            stall_cols = [
+                c for c in rows[0].keys()
+                if c and c.startswith("stall_") and "(Not Issued)" not in c and c not in ("stall_selected", "stall_not_selected")
+            ]
+            has_div_branch_col = "Divergent Branches" in rows[0]
             hot: list[dict[str, Any]] = []
             tot_samples = 0.0
             tot_sh_exc = 0
@@ -866,12 +903,18 @@ def analyze_sass_stalls(
                 if sort_by == "conflicts":
                     if not sh_has_real_conflict and gl_exc <= 0:
                         continue
-                    if min_nway > 0 and (not sh_has_real_conflict or sh_nway_num < min_nway) and gl_exc <= 0:
+                    if min_nway > 0 and (not sh_has_real_conflict or sh_conflict_factor < float(min_nway)) and gl_exc <= 0:
                         continue
                 elif sort_by == "global":
                     if gl_exc <= 0:
                         continue
                 elif sort_by == "divergence":
+                    div_br = parse_locale_float(r.get("Divergent Branches", "")) if has_div_branch_col else None
+                    sass_txt = " ".join((r.get("Source") or "").split())
+                    if has_div_branch_col and (div_br is None or div_br <= 0.0):
+                        # Predicated epilogue EXIT/RET/BRA with 0 divergent branches is normal tail guard, not divergence.
+                        if re.search(r"\b(?:EXIT|RET|BRA)\b", sass_txt):
+                            continue
                     if th_exec <= 0 or active_ratio >= 0.95:
                         continue
                 else:

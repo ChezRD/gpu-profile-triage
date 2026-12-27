@@ -115,7 +115,21 @@ def analyze_nsys(
             "bw_gb_s": 0.0,
         }
         if _table_exists(conn, "TARGET_INFO_GPU"):
-            row = conn.execute("SELECT * FROM TARGET_INFO_GPU LIMIT 1").fetchone()
+            primary_dev_id: int | None = None
+            if _table_exists(conn, "CUPTI_ACTIVITY_KIND_KERNEL"):
+                kcols_dev = _table_cols(conn, "CUPTI_ACTIVITY_KIND_KERNEL")
+                if "deviceId" in kcols_dev:
+                    drow = conn.execute(
+                        "SELECT deviceId, COUNT(*) AS cnt FROM CUPTI_ACTIVITY_KIND_KERNEL GROUP BY deviceId ORDER BY cnt DESC LIMIT 1"
+                    ).fetchone()
+                    if drow is not None and drow["deviceId"] is not None:
+                        primary_dev_id = int(drow["deviceId"])
+            gcols_ti = _table_cols(conn, "TARGET_INFO_GPU")
+            row = None
+            if primary_dev_id is not None and "id" in gcols_ti:
+                row = conn.execute("SELECT * FROM TARGET_INFO_GPU WHERE id = ? LIMIT 1", (primary_dev_id,)).fetchone()
+            if row is None:
+                row = conn.execute("SELECT * FROM TARGET_INFO_GPU LIMIT 1").fetchone()
             if row:
                 d = dict(row)
                 gpu_info["name"] = d.get("name", "unknown")
@@ -256,7 +270,11 @@ def analyze_nsys(
         memcpy_kind_labels: dict[int, str] = {
             1: "H2D", 2: "D2H", 8: "D2D", 9: "H2H", 10: "P2P", 11: "UVM_H2D", 12: "UVM_D2H", 13: "UVM_D2D"
         }
-        mem_kind_labels: dict[int, str] = {0: "Unknown", 1: "Pageable", 2: "Pinned", 3: "Device", 4: "Array", 5: "Managed"}
+        # Verified against live NSYS 2026.5 `ENUM_CUDA_MEM_KIND`: 0=Pageable, 1=Pinned, 2=Device, 3=Array, 4=Managed...
+        mem_kind_labels: dict[int, str] = {
+            0: "Pageable", 1: "Pinned", 2: "Device", 3: "Array",
+            4: "Managed", 5: "Device Static", 6: "Managed Static", 7: "Unknown",
+        }
         if _table_exists(conn, "ENUM_CUDA_MEM_KIND"):
             for eid, name, label in conn.execute("SELECT id, name, label FROM ENUM_CUDA_MEM_KIND"):
                 mem_kind_labels[eid] = label or name
@@ -288,38 +306,80 @@ def analyze_nsys(
             ):
                 memset_intervals.append((r["start"], r["end"]))
 
-        # 4. Load Runtime API calls in window (for gap correlation & sync/alloc/graph audit)
+        # 4. Load Runtime, Driver & Synchronization API calls in window (for gap correlation & sync/alloc/graph audit)
         runtime_calls: list[tuple[int, int, str, int]] = []
         sync_summary: dict[str, dict[str, Any]] = defaultdict(lambda: {"calls": 0, "total_ms": 0.0})
         graph_launch_api_calls = 0
         alloc_free_api_calls = 0
         alloc_free_apis: dict[str, dict[str, Any]] = {}
-        if _table_exists(conn, "CUPTI_ACTIVITY_KIND_RUNTIME"):
+        for api_tbl in ("CUPTI_ACTIVITY_KIND_RUNTIME", "CUPTI_ACTIVITY_KIND_DRIVER"):
+            if not _table_exists(conn, api_tbl):
+                continue
             for r in conn.execute(
-                "SELECT start, end, nameId, correlationId FROM CUPTI_ACTIVITY_KIND_RUNTIME "
+                f"SELECT start, end, nameId, correlationId FROM {api_tbl} "
                 "WHERE end > ? AND start < ? ORDER BY start ASC",
                 (win_start - 5_000_000, win_end + 5_000_000),
             ):
                 api = str_map.get(r["nameId"], f"api_{r['nameId']}")
                 runtime_calls.append((r["start"], r["end"], api, r["correlationId"]))
                 in_strict_win = (r["end"] > win_start and r["start"] < win_end)
-                if in_strict_win and "GraphLaunch" in api:
+                if not in_strict_win:
+                    continue
+                if "GraphLaunch" in api:
                     graph_launch_api_calls += 1
-                if in_strict_win and any(tok in api for tok in ("cudaMalloc", "cudaFree", "cudaHostAlloc")):
+                is_sync_alloc = (
+                    any(tok in api for tok in ("cudaMalloc", "cudaFree", "cudaHostAlloc", "cuMemAlloc", "cuMemFree"))
+                    and "Async" not in api
+                )
+                if is_sync_alloc:
                     alloc_free_api_calls += 1
                     ae = alloc_free_apis.setdefault(api, {"calls": 0, "total_ms": 0.0})
                     ae["calls"] += 1
                     ae["total_ms"] = round(ae["total_ms"] + (r["end"] - r["start"]) / 1e6, 3)
-                if any(tok in api for tok in ("Synchronize", "Memcpy", "GraphLaunch", "WaitEvent", "cudaMalloc", "cudaFree", "cudaHostAlloc")):
+                if is_sync_alloc or any(tok in api for tok in ("Synchronize", "Memcpy", "GraphLaunch", "WaitEvent")):
                     sync_summary[api]["calls"] += 1
                     sync_summary[api]["total_ms"] += (r["end"] - r["start"]) / 1e6
+        if _table_exists(conn, "CUPTI_ACTIVITY_KIND_SYNCHRONIZATION"):
+            scols = _table_cols(conn, "CUPTI_ACTIVITY_KIND_SYNCHRONIZATION")
+            sync_type_map: dict[int, str] = {}
+            if _table_exists(conn, "ENUM_CUPTI_SYNC_TYPE"):
+                for eid, name, label in conn.execute("SELECT id, name, label FROM ENUM_CUPTI_SYNC_TYPE"):
+                    sync_type_map[int(eid)] = label or name
+            st_col = "syncType" if "syncType" in scols else "0 AS syncType"
+            corr_col = "correlationId" if "correlationId" in scols else "0 AS correlationId"
+            # Avoid double-counting CUPTI_ACTIVITY_KIND_SYNCHRONIZATION rows already tallied via RUNTIME/DRIVER
+            seen_sync_corrs = {c[3] for c in runtime_calls if c[3] and "Synchronize" in c[2]}
+            for r in conn.execute(
+                f"SELECT start, end, {st_col}, {corr_col} FROM CUPTI_ACTIVITY_KIND_SYNCHRONIZATION "
+                "WHERE end > ? AND start < ? ORDER BY start ASC",
+                (win_start, win_end),
+            ):
+                cid = int(r["correlationId"] or 0)
+                if cid and cid in seen_sync_corrs:
+                    continue
+                label = sync_type_map.get(int(r["syncType"] or 0), f"cuptiSync_{r['syncType']}")
+                api_lbl = f"Synchronize:{label}" if "Synchronize" not in label else label
+                runtime_calls.append((r["start"], r["end"], api_lbl, cid))
+                sync_summary[api_lbl]["calls"] += 1
+                sync_summary[api_lbl]["total_ms"] += (r["end"] - r["start"]) / 1e6
+        runtime_calls.sort(key=lambda c: c[0])
 
         # 5. Aggregate kernels (100% coverage, sorted by total_ms desc)
         ban_re = re.compile(ban_regex) if ban_regex else None
-        # Only flag MUTABLE (non-const) half*/float* output pointers or explicit fp16out/EP_HALF tokens
-        fp_half_out_re = re.compile(r"(?<!const\s)(?:\b__half\s*\*|\bhalf\s*\*)|fp16out|EP_HALF")
-        fp_float_out_re = re.compile(r"(?<!const\s)\bfloat\s*\*(?!\s*(?:const\b))")
+        # Only flag MUTABLE (non-const pointee) half*/float* output pointers or explicit fp16out/EP_HALF tokens.
+        # Handles multiple spaces (`const  float *`) and `float * const` (const pointer to MUTABLE float).
+        _half_ptr_re = re.compile(r"\b(?:__)?half\s*\*")
+        _float_ptr_re = re.compile(r"\bfloat\s*\*")
+        _const_before_re = re.compile(r"\bconst\s+$")
+        fp_half_tok_re = re.compile(r"fp16out|EP_HALF")
         int_target_k_re = re.compile(r"gemm|gemv|ffn|mlp|qkv|proj|attn|sdpa|norm|rms|fwht|had|gdn|conv|ssm|head|logit|verify|draft|silu|swiglu", re.I)
+
+        def _has_mutable_fp_ptr(dem: str, ptr_re: re.Pattern[str]) -> bool:
+            for m in ptr_re.finditer(dem):
+                if _const_before_re.search(dem[: m.start()]):
+                    continue
+                return True
+            return False
         sm_count = gpu_info["sm_count"]
 
         k_agg: dict[str, dict[str, Any]] = {}
@@ -559,9 +619,9 @@ def analyze_nsys(
                 flags.append(f"PARTIAL_WAVE(grid={e['grid_max']}/{sm_count})")
             if e["local_mem_max"] > 0:
                 flags.append(f"LOCAL_MEM_SPILL({e['local_mem_max']}B)")
-            if fp_half_out_re.search(e["demangled_name"]):
+            if fp_half_tok_re.search(e["demangled_name"]) or _has_mutable_fp_ptr(e["demangled_name"], _half_ptr_re):
                 flags.append("MUTABLE_HALF_OUT_PTR")
-            elif int_target_k_re.search(e["short_name"]) and fp_float_out_re.search(e["demangled_name"]):
+            elif int_target_k_re.search(e["short_name"]) and _has_mutable_fp_ptr(e["demangled_name"], _float_ptr_re):
                 flags.append("MUTABLE_FLOAT_OUT_PTR")
             if ban_re and ban_re.search(e["demangled_name"]):
                 flags.append("BANNED_PATTERN")
@@ -648,9 +708,13 @@ def analyze_nsys(
         total_graph_kernel_calls = sum(e["graph_calls"] for e in k_agg.values())
         total_coarse_graph_calls = sum(e["coarse_graph_calls"] for e in k_agg.values())
         graph_trace_mode = (
-            "graph"
-            if total_coarse_graph_calls > 0 and total_graph_kernel_calls == 0
-            else ("node" if total_graph_kernel_calls > 0 else ("mixed" if total_coarse_graph_calls > 0 else "none"))
+            "mixed"
+            if total_coarse_graph_calls > 0 and total_graph_kernel_calls > 0
+            else (
+                "graph"
+                if total_coarse_graph_calls > 0
+                else ("node" if total_graph_kernel_calls > 0 else "none")
+            )
         )
         trace_warnings: list[str] = []
         if (graph_launch_api_calls > 0 or total_coarse_graph_calls > 0) and total_graph_kernel_calls == 0:
@@ -658,7 +722,7 @@ def analyze_nsys(
                 trace_warnings.append(
                     f"GRAPH_KERNELS_HIDDEN_IN_NSYS: coarse graph trace recorded "
                     f"({total_coarse_graph_calls} CUPTI_ACTIVITY_KIND_GRAPH_TRACE interval(s), {graph_launch_api_calls} in-window cudaGraphLaunch API call(s), 0 inner kernel nodes). "
-                    "Wall-time and GPU autonomy are exact; re-profile with `--cuda-graph-trace=node` for per-kernel breakdown."
+                    "Outer graph wall-time is exact (inner node gaps are opaque); re-profile with `--cuda-graph-trace=node` for per-kernel breakdown."
                 )
             else:
                 trace_warnings.append(
@@ -701,10 +765,13 @@ def analyze_nsys(
             )
         tiny_entries = [
             e for e in k_agg.values()
-            if e["coarse_graph_calls"] == 0 and e["grid_max"] <= 128 and ((e["total_ns"] / max(1, e["calls"])) / 1e3) < 15.0
+            if e["coarse_graph_calls"] == 0
+            and e["host_calls"] > 0
+            and e["grid_max"] <= 128
+            and ((e["total_ns"] / max(1, e["calls"])) / 1e3) < 15.0
         ]
-        tiny_launches = sum(e["calls"] for e in tiny_entries)
-        tiny_ms = sum(e["total_ns"] for e in tiny_entries) / 1e6
+        tiny_launches = sum(e["host_calls"] for e in tiny_entries)
+        tiny_ms = sum(e["total_ns"] * (e["host_calls"] / max(1, e["calls"])) for e in tiny_entries) / 1e6
         tiny_pct = 100.0 * tiny_ms / max(1e-6, window_ns / 1e6)
         tiny_grid_glue_storm: dict[str, Any] | None = None
         if tiny_launches >= 200 and tiny_pct >= 2.0:
@@ -712,10 +779,10 @@ def analyze_nsys(
             top_tiny = [
                 {
                     "short_name": e["short_name"],
-                    "calls": e["calls"],
+                    "calls": e["host_calls"],
                     "avg_us": round((e["total_ns"] / max(1, e["calls"])) / 1e3, 2),
                     "grid_max": e["grid_max"],
-                    "total_ms": round(e["total_ns"] / 1e6, 3),
+                    "total_ms": round((e["total_ns"] * (e["host_calls"] / max(1, e["calls"]))) / 1e6, 3),
                 }
                 for e in tiny_entries[:12]
             ]

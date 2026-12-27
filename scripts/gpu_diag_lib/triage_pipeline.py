@@ -1,6 +1,7 @@
 """One-shot triage pipeline: headroom + manifest + advise + scaffold-response (+ optional recipe cards)."""
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 from typing import Any, Callable
 
@@ -32,7 +33,12 @@ def _compute_ncu_only_headroom(nc: dict[str, Any]) -> dict[str, Any]:
             if dur_us >= 50.0 and att < 50.0:
                 local_opt.append(f"{k.get('short_name', '?')}({att:.1f}%)")
     agg_att = round(w_att / tot_w, 1) if tot_w > 0.0 else None
-    verdict = "CONTINUE" if (local_opt or (agg_att is not None and agg_att < 60.0)) else "PIVOT"
+    if not per_k:
+        verdict = "DIAGNOSE"
+    elif local_opt or agg_att is None or agg_att < 80.0:
+        verdict = "CONTINUE"
+    else:
+        verdict = "PIVOT"
     return {
         "kind": "headroom",
         "mode": "ncu_only",
@@ -45,6 +51,45 @@ def _compute_ncu_only_headroom(nc: dict[str, Any]) -> dict[str, Any]:
         "per_kernel_roofline": per_k[:16],
         "note": "NCU-only per-kernel roofline (duration sums across mutually exclusive microbenches are non-additive).",
     }
+
+
+def _norm_bin_path(p: Any) -> str | None:
+    if not p:
+        return None
+    s = str(p).strip()
+    if not s:
+        return None
+    try:
+        return str(Path(s).expanduser().resolve())
+    except OSError:
+        return s
+
+
+def compute_prior_high_ncu_count(prev_mf_path: Path | None, cur_audit_binary: Any = None) -> int:
+    """Preserve prior open HIGH NCU count when overwriting a manifest for the same binary without `--ncu`."""
+    if prev_mf_path is None or not prev_mf_path.is_file():
+        return 0
+    try:
+        import json as _json  # noqa: PLC0415
+        prev_mf = _json.loads(prev_mf_path.read_text(encoding="utf-8"))
+        if not isinstance(prev_mf, dict):
+            return 0
+        prev_bin = _norm_bin_path((prev_mf.get("sources") or {}).get("audit_binary"))
+        cur_bin = _norm_bin_path(cur_audit_binary)
+        if not prev_bin or not cur_bin or prev_bin == cur_bin:
+            return max(
+                int(prev_mf.get("prior_open_high_ncu_count") or 0),
+                sum(
+                    1
+                    for pf in (prev_mf.get("findings") or [])
+                    if isinstance(pf, dict)
+                    and str(pf.get("category") or "").upper().startswith("NCU_")
+                    and str(pf.get("severity") or "").upper() == "HIGH"
+                ),
+            )
+    except Exception:
+        return 0
+    return 0
 
 
 def run_triage(
@@ -85,32 +130,24 @@ def run_triage(
     resp_path = out_dir / "diag_response.json"
 
     # NCU coverage continuity: preserve prior open HIGH NCU count if overwriting a bundle for the same binary without `--ncu`.
-    prior_high_ncu = 0
-    if nc is None and mf_path.is_file():
-        try:
-            import json as _json  # noqa: PLC0415
-            prev_mf = _json.loads(mf_path.read_text(encoding="utf-8"))
-            prev_bin = (prev_mf.get("sources") or {}).get("audit_binary")
-            cur_bin = au.get("binary") if au else None
-            if not prev_bin or not cur_bin or prev_bin == cur_bin:
-                prior_high_ncu = sum(
-                    1
-                    for pf in (prev_mf.get("findings") or [])
-                    if str(pf.get("category") or "").upper().startswith("NCU_")
-                    and str(pf.get("severity") or "").upper() == "HIGH"
-                )
-        except Exception:
-            prior_high_ncu = 0
+    prior_high_ncu = compute_prior_high_ncu_count(mf_path, au.get("binary") if au else None) if nc is None else 0
 
-    manifest = build_manifest_fn(
-        ns, nc, au,
-        min_kernel_pct=min_kernel_pct,
-        min_gap_ms=min_gap_ms,
-        group_similar=True,
-        source_report_paths={"nsys": nsys_path, "ncu": ncu_path, "audit": audit_path},
-    )
-    if prior_high_ncu > 0:
-        manifest["prior_open_high_ncu_count"] = prior_high_ncu
+    bm_kwargs: dict[str, Any] = {
+        "min_kernel_pct": min_kernel_pct,
+        "min_gap_ms": min_gap_ms,
+        "group_similar": True,
+        "source_report_paths": {"nsys": nsys_path, "ncu": ncu_path, "audit": audit_path},
+        "prior_open_high_ncu_count": prior_high_ncu,
+    }
+    try:
+        bm_params = inspect.signature(build_manifest_fn).parameters
+        if "backend" in bm_params:
+            bm_kwargs["backend"] = backend
+        if "framework" in bm_params:
+            bm_kwargs["framework"] = framework
+    except (TypeError, ValueError):
+        pass
+    manifest = build_manifest_fn(ns, nc, au, **bm_kwargs)
     atomic_write_json(mf_path, manifest)
 
     headroom: dict[str, Any] | None = None
@@ -141,11 +178,29 @@ def run_triage(
     scaffold = scaffold_response_fn(mf_path)
     atomic_write_json(resp_path, scaffold)
 
-    top_try = [r["id"] for r in advice.get("top_action_plan", [])[:3]]
-    top_anti = [a["id"] for a in advice.get("top_anti_traps", [])[:2]]
+    all_try = [r["id"] for r in advice.get("top_action_plan", []) if r.get("id")]
+    all_anti = [a["id"] for a in advice.get("top_anti_traps", []) if a.get("id")]
+    top_try = all_try[:3]
+    top_anti = all_anti[:2]
     recipe_cards: list[dict[str, str]] = []
     if read_top_recipes > 0:
-        wanted = (top_try[:read_top_recipes] + top_anti[:1])[: max(1, read_top_recipes)]
+        wanted: list[str] = []
+        if read_top_recipes >= 2 and all_anti:
+            for rid in all_try[: read_top_recipes - 1]:
+                if rid not in wanted:
+                    wanted.append(rid)
+            if all_anti[0] not in wanted:
+                wanted.append(all_anti[0])
+            # Backfill up to read_top_recipes from remaining try, then remaining anti
+            for rid in all_try[read_top_recipes - 1 :] + all_anti[1:]:
+                if len(wanted) >= read_top_recipes:
+                    break
+                if rid not in wanted:
+                    wanted.append(rid)
+        else:
+            for rid in (all_try + all_anti)[: max(1, read_top_recipes)]:
+                if rid not in wanted:
+                    wanted.append(rid)
         if wanted:
             recipe_cards = read_recipes_fn(wanted)
 

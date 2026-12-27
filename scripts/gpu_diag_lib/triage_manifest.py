@@ -8,14 +8,36 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from .coverage_gate import compute_manifest_sha256
 from .kb_routing import build_hot_op_checklists, classify_kernel_op, recommend_for_finding
-from .parsing import _compact_kname, sha256_canonical
+from .parsing import _compact_kname, build_kernel_lookup, match_kernel_lookup
 from .ptxas_tool import _demangle_symbols
 from .recipes_io import load_recipe_index
 
 # ---------------------------------------------------------------------------
 # Subcommand 4 & 5: Exhaustive Finding Manifest (F001..F0NN) + 100% Coverage Gate
 # ---------------------------------------------------------------------------
+
+def _strip_outer_ns(name: str) -> str:
+    s = name.strip()
+    lt = s.find("<")
+    if lt >= 0:
+        return s[:lt].split("::")[-1].strip() + s[lt:]
+    return s.split("::")[-1].strip()
+
+
+def _base_kname_only(name: str) -> str:
+    return name.split("<", 1)[0].split("::")[-1].strip()
+
+
+def _norm_tpl_name(name: str) -> str:
+    s = _strip_outer_ns(name)
+    s = re.sub(r"\((?:unsigned\s+)?(?:char|short|int|long(?:\s+long)?|bool)\)\s*", "", s)
+    s = re.sub(r"(?<=\d)[uUlL]+(?=\s*[,>\)])", "", s)
+    s = re.sub(r"\btrue\b", "1", s)
+    s = re.sub(r"\bfalse\b", "0", s)
+    return re.sub(r"\s+", "", s)
+
 
 def build_manifest(
     nsys_data: dict[str, Any] | None = None,
@@ -25,8 +47,46 @@ def build_manifest(
     min_gap_ms: float = 1.0,
     group_similar: bool = True,
     source_report_paths: dict[str, Path | None] | None = None,
+    prior_open_high_ncu_count: int = 0,
+    backend: str = "cuda",
+    framework: str = "native",
 ) -> dict[str, Any]:
     findings: list[dict[str, Any]] = []
+
+    nsys_hot_entries: list[tuple[str, float, float]] = []
+    nsys_hot_base: dict[str, tuple[str, float, float]] = {}
+    nsys_hot_base_cnt: dict[str, int] = {}
+    if nsys_data:
+        by_sn_max: dict[str, tuple[str, float, float]] = {}
+        for nk in nsys_data.get("kernels") or []:
+            sn = str(nk.get("short_name") or "").strip()
+            tms = float(nk.get("total_ms") or 0.0)
+            pct = float(nk.get("pct_kernel_time") or 0.0)
+            if not sn or tms <= 0.0:
+                continue
+            if sn not in by_sn_max or tms > by_sn_max[sn][1]:
+                by_sn_max[sn] = (sn, tms, pct)
+            base_n = _base_kname_only(sn)
+            if base_n:
+                nsys_hot_base_cnt[base_n] = nsys_hot_base_cnt.get(base_n, 0) + 1
+                if base_n not in nsys_hot_base or tms > nsys_hot_base[base_n][1]:
+                    nsys_hot_base[base_n] = (sn, tms, pct)
+        nsys_hot_entries = list(by_sn_max.values())
+    nsys_lookup = build_kernel_lookup(nsys_hot_entries, lambda e: e[0])
+
+    def _match_nsys_name(dn: str) -> tuple[str, float, float]:
+        hit = match_kernel_lookup(dn, nsys_lookup)
+        if hit is not None:
+            return hit
+        base_dn = _base_kname_only(dn)
+        if nsys_hot_base_cnt.get(base_dn) == 1:
+            cand = nsys_hot_base[base_dn]
+            # Never cross-match two different explicit namespaces (e.g. r1_turing::k vs r2b_ada::k)
+            q_head = dn.split("<", 1)[0].strip()
+            c_head = cand[0].split("<", 1)[0].strip()
+            if "::" not in q_head or "::" not in c_head or q_head == c_head or q_head.endswith("::" + c_head) or c_head.endswith("::" + q_head):
+                return cand
+        return ("", 0.0, 0.0)
 
     def add(category: str, severity: str, impact_ms: float, title: str, evidence: dict[str, Any]) -> None:
         findings.append({
@@ -127,6 +187,7 @@ def build_manifest(
                         "short_name": k["short_name"],
                         "calls": k["calls"],
                         "total_ms": k["total_ms"],
+                        "pct_kernel_time": k["pct_kernel_time"],
                         "avg_us": k["avg_us"],
                         "grid_max": k["grid_max"],
                         "block_threads": k["block_threads"],
@@ -167,6 +228,7 @@ def build_manifest(
                             "short_name": k["short_name"],
                             "calls": k["calls"],
                             "total_ms": k["total_ms"],
+                            "pct_kernel_time": k["pct_kernel_time"],
                             "avg_us": k["avg_us"],
                             "grid_max": k["grid_max"],
                             "block_threads": k["block_threads"],
@@ -179,10 +241,15 @@ def build_manifest(
         _HARD_MICRO_DEFECTS = {
             "SPILL_BOUND", "FP_PIPELINE_VIOLATION", "SMEM_BANK_CONFLICTS",
             "UNCOALESCED_GLOBAL_LD", "ICACHE_FETCH_STALL",
+            "MIO_THROTTLED", "BARRIER_BOUND", "SPARSE_GLOBAL_ST",
         }
+        nsys_bw_gb_s = float(((nsys_data or {}).get("gpu") or {}).get("bw_gb_s") or 0.0)
+        eff_bw_bps = (nsys_bw_gb_s * 1e9) if nsys_bw_gb_s > 0.0 else 250e9
         for k in ncu_data.get("kernels", []):
             dur_us = float(k["headline"]["duration_us"] or 0.0)
             dur_ms = dur_us / 1000.0
+            _nk_mkey, nk_nsys_ms, _nk_nsys_pct = _match_nsys_name(str(k.get("short_name") or ""))
+            eff_ms = nk_nsys_ms if nk_nsys_ms > 0.0 else dur_ms
             diags = [d for d in k.get("diagnoses", []) if d["severity"] in ("HIGH", "MEDIUM")]
             rules = [r for r in k.get("ncu_rules", []) if (r.get("est_speedup_pct") or 0.0) >= 15.0]
             if group_similar:
@@ -193,12 +260,21 @@ def build_manifest(
                 dram_b = float(h.get("dram_bytes_read") or 0.0)
                 has_hard_defect = any(p in _HARD_MICRO_DEFECTS for p in pats)
                 is_micro_kernel = (0.0 < dur_us < 30.0) and not has_hard_defect
-                launch_floor_us = round(max(4.0, (dram_b / 250e9) * 1e6), 2) if dram_b > 0 else 8.0
+                launch_floor_us = round(max(4.0, (dram_b / eff_bw_bps) * 1e6), 2) if dram_b > 0 else 8.0
                 if is_micro_kernel:
                     sev = "MEDIUM"
                 else:
                     sev = "HIGH" if (any(d["severity"] == "HIGH" for d in diags) or bool(rules)) else "MEDIUM"
                 top_rule = f"; top rule {rules[0]['rule']} (Est.{rules[0]['est_speedup_pct']}%)" if rules else ""
+                max_rule_sp = max((float(r.get("est_speedup_pct") or 0.0) for r in rules), default=0.0)
+                att_vals = [float(h[pk]) for pk in ("dram_pct", "tensor_pct", "sm_pct") if h.get(pk) is not None]
+                att_pct = min(100.0, max(att_vals)) if att_vals else None
+                if max_rule_sp > 0.0:
+                    est_sav_ms = round(eff_ms * min(1.0, max_rule_sp / 100.0), 3)
+                elif att_pct is not None:
+                    est_sav_ms = round(eff_ms * max(0.0, 1.0 - att_pct / 100.0), 3)
+                else:
+                    est_sav_ms = round(eff_ms, 3)
                 ev_payload: dict[str, Any] = {
                     "kernel": k["short_name"],
                     "headline": {hk: hv for hk, hv in h.items() if hv is not None},
@@ -210,7 +286,11 @@ def build_manifest(
                         {"rule": r["rule"], "est_speedup_pct": r.get("est_speedup_pct")}
                         for r in rules[:3]
                     ],
+                    "est_savings_ms": est_sav_ms,
                 }
+                if nk_nsys_ms > 0.0:
+                    ev_payload["nsys_total_ms"] = round(nk_nsys_ms, 3)
+                    ev_payload["nsys_pct_kernel_time"] = round(_nk_nsys_pct, 2)
                 if is_micro_kernel:
                     ev_payload["micro_kernel_floor"] = {
                         "duration_us": round(dur_us, 2),
@@ -220,24 +300,28 @@ def build_manifest(
                 add(
                     "NCU_KERNEL_TRIAGE",
                     sev,
-                    dur_ms,
+                    eff_ms,
                     f"[NCU] {_compact_kname(k['short_name'], 72)} ({h['duration_us']} us, SM={h['sm_pct']}% DRAM={h['dram_pct']}%): {', '.join(pats) or 'RULE_HIT'}{top_rule}",
                     ev_payload,
                 )
             else:
                 for d in diags:
+                    raw_ev: dict[str, Any] = {"kernel": k["short_name"], "headline": k["headline"], "fix_hint": d["fix"]}
+                    if nk_nsys_ms > 0.0:
+                        raw_ev["nsys_total_ms"] = round(nk_nsys_ms, 3)
+                        raw_ev["nsys_pct_kernel_time"] = round(_nk_nsys_pct, 2)
                     add(
                         f"NCU_{d['pattern']}",
                         d["severity"],
-                        dur_ms,
+                        eff_ms,
                         f"[NCU] {k['short_name']}: {d['pattern']} ({d['evidence']})",
-                        {"kernel": k["short_name"], "headline": k["headline"], "fix_hint": d["fix"]},
+                        raw_ev,
                     )
                 for r in rules:
                     add(
                         "NCU_RULE",
                         "HIGH",
-                        dur_ms * (r["est_speedup_pct"] / 100.0),
+                        eff_ms * (r["est_speedup_pct"] / 100.0),
                         f"[NCU Rule] {k['short_name']}: {r['rule']} (Est. Speedup {r['est_speedup_pct']}%)",
                         r,
                     )
@@ -314,45 +398,8 @@ def build_manifest(
             )
         # Cross-reference SASS SFU/MUFU offload & IMAD.WIDE/HI hotspots with nsys hot kernels
         # so they enter the sealed manifest + check-coverage + advise (never silently ignored in stdout).
-        nsys_hot_exact: dict[str, tuple[str, float, float]] = {}
-        nsys_hot_norm: dict[str, tuple[str, float, float]] = {}
-        nsys_hot_base: dict[str, tuple[str, float, float]] = {}
-
-        def _norm_tpl_name(name: str) -> str:
-            s = name.split("::")[-1].strip()
-            s = re.sub(r"\((?:int|unsigned int|bool|long|unsigned long)\)\s*", "", s)
-            s = re.sub(r"\btrue\b", "1", s)
-            s = re.sub(r"\bfalse\b", "0", s)
-            return re.sub(r"\s+", "", s)
-
-        if nsys_data:
-            for nk in nsys_data.get("kernels") or []:
-                sn = str(nk.get("short_name") or "").strip()
-                tms = float(nk.get("total_ms") or 0.0)
-                pct = float(nk.get("pct_kernel_time") or 0.0)
-                if not sn or tms <= 0.0:
-                    continue
-                if sn not in nsys_hot_exact or tms > nsys_hot_exact[sn][1]:
-                    nsys_hot_exact[sn] = (sn, tms, pct)
-                nn = _norm_tpl_name(sn)
-                if nn and (nn not in nsys_hot_norm or tms > nsys_hot_norm[nn][1]):
-                    nsys_hot_norm[nn] = (sn, tms, pct)
-                base_n = sn.split("<", 1)[0].split("::")[-1].strip()
-                if base_n and (base_n not in nsys_hot_base or tms > nsys_hot_base[base_n][1]):
-                    nsys_hot_base[base_n] = (sn, tms, pct)
-
         def _match_nsys_hot(item: dict[str, Any]) -> tuple[str, float, float]:
-            dn = _audit_display_name(item)
-            if dn in nsys_hot_exact:
-                return nsys_hot_exact[dn]
-            short_dn = dn.split("::")[-1]
-            if short_dn in nsys_hot_exact:
-                return nsys_hot_exact[short_dn]
-            nn = _norm_tpl_name(dn)
-            if nn in nsys_hot_norm:
-                return nsys_hot_norm[nn]
-            base_dn = short_dn.split("<", 1)[0].strip()
-            return nsys_hot_base.get(base_dn, ("", 0.0, 0.0))
+            return _match_nsys_name(_audit_display_name(item))
 
         def _dedup_hot_ms(items: list[tuple[str, float, float, dict[str, Any]]]) -> float:
             seen: dict[str, float] = {}
@@ -373,7 +420,15 @@ def build_manifest(
             imp_ms = _dedup_hot_ms(hot_mufu)
             top0 = top_mufu[0][3]
             is_high = bool(
-                any((x[2] >= 2.0 or x[1] >= 0.5) and (int(x[3].get("mufu_ops", 0)) >= 8 or int(x[3].get("scalar_f2i_i2f_ops", 0)) >= 16) for x in hot_mufu)
+                any(
+                    (x[2] >= 2.0 or x[1] >= 0.5)
+                    and (
+                        str(x[3].get("severity") or "").upper() == "HIGH"
+                        or int(x[3].get("mufu_ops", 0)) >= 8
+                        or int(x[3].get("scalar_f2i_i2f_ops", 0)) >= 16
+                    )
+                    for x in hot_mufu
+                )
                 or int(top0.get("mufu_ops", 0)) >= 32
                 or int(top0.get("scalar_f2i_i2f_ops", 0)) >= 64
             )
@@ -475,6 +530,10 @@ def build_manifest(
 
     sev_rank = {"HIGH": 0, "MEDIUM": 1, "INFO": 2}
     findings.sort(key=lambda f: (sev_rank.get(f["severity"], 9), -f["impact_ms"], f["category"], f["title"]))
+    eff_fw = framework
+    if eff_fw == "auto":
+        blob_fw = json.dumps(findings, ensure_ascii=False).lower()
+        eff_fw = "pytorch" if any(tok in blob_fw for tok in ("aten::", "triton_", "torch", "inductor", "cutlass_gemm_triton")) else "native"
     recipe_db = load_recipe_index()
     for idx, f in enumerate(findings, 1):
         f["id"] = f"F{idx:03d}"
@@ -484,13 +543,13 @@ def build_manifest(
             if op_c:
                 f["op_class"] = op_c
         if recipe_db:
-            rec = recommend_for_finding(f, recipe_db, backend="cuda", max_try=3, max_anti=2)
+            rec = recommend_for_finding(f, recipe_db, backend=backend, framework=eff_fw, max_try=3, max_anti=2)
             if rec["try_recipes"] or rec["anti_warnings"]:
                 f["recommended_recipes"] = {
                     "try": [r["id"] for r in rec["try_recipes"]],
                     "avoid": [r["id"] for r in rec["anti_warnings"]],
                 }
-    hot_op_checklists = build_hot_op_checklists(findings, recipe_db, backend="cuda", framework="native", top_k=8) if recipe_db else []
+    hot_op_checklists = build_hot_op_checklists(findings, recipe_db, backend=backend, framework=eff_fw, top_k=8) if recipe_db else []
 
     report_mtimes: dict[str, float] = {}
     if source_report_paths:
@@ -505,12 +564,13 @@ def build_manifest(
 
     payload = {
         "kind": "manifest",
-        "schema_version": 2,
+        "schema_version": 3,
         "generated_at": now_ts,
         "min_report_mtime": min_rep_mtime,
         "grouped": group_similar,
         "finding_count": len(findings),
         "ncu_omitted": ncu_data is None,
+        "prior_open_high_ncu_count": int(prior_open_high_ncu_count),
         "sources": {
             "nsys": nsys_data.get("source") if nsys_data else None,
             "ncu": ncu_data.get("source") if ncu_data else None,
@@ -523,7 +583,7 @@ def build_manifest(
         "hot_op_checklists": hot_op_checklists,
         "findings": findings,
     }
-    payload["manifest_sha256"] = sha256_canonical(payload["findings"])
+    payload["manifest_sha256"] = compute_manifest_sha256(payload)
     return payload
 
 

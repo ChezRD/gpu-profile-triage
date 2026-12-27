@@ -24,7 +24,12 @@ DOCKER_DIR = SKILL_DIR / "docker"
 FAIAL_DOCKER_IMAGE_DEFAULT = os.environ.get("GPU_TRIAGE_FAIAL_IMAGE", "gpu-triage-faial:2024.08")
 CUDA_LEGACY_IMAGE_DEFAULT = os.environ.get("GPU_TRIAGE_CUDA_LEGACY_IMAGE", "gpu-triage-cuda-legacy:12.4")
 CUDA_MODERN_IMAGE_DEFAULT = os.environ.get("GPU_TRIAGE_CUDA_MODERN_IMAGE", "gpu-triage-cuda-modern:13.4")
-AUTO_BUILD_DEFAULT = os.environ.get("GPU_TRIAGE_AUTO_BUILD", "1").strip().lower() not in ("0", "false", "no", "off")
+def auto_build_default() -> bool:
+    """Return dynamic `GPU_TRIAGE_AUTO_BUILD` default (never frozen at import time)."""
+    return os.environ.get("GPU_TRIAGE_AUTO_BUILD", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+AUTO_BUILD_DEFAULT = auto_build_default()
 DOCKER_REUSE_DEFAULT = os.environ.get("GPU_TRIAGE_DOCKER_REUSE", "pool").strip().lower() or "pool"
 try:
     DOCKER_TTL_DEFAULT = max(30, int(os.environ.get("GPU_TRIAGE_DOCKER_TTL", "600") or "600"))
@@ -388,9 +393,13 @@ def _terminate_process_tree(
 
 
 def terminate_active_children(*, grace_secs: float = 1.0) -> None:
-    """Terminate all active subprocess trees spawned by `run_cmd` (safe to call from signal handlers and atexit)."""
-    with _ACTIVE_LOCK:
+    """Terminate all active subprocess trees spawned by `run_cmd` (safe for atexit and non-blocking under re-entrancy)."""
+    if not _ACTIVE_LOCK.acquire(blocking=False):
+        return
+    try:
         entries = list(_ACTIVE_CHILDREN.values())
+    finally:
+        _ACTIVE_LOCK.release()
     for ent in entries:
         if ent.get("terminating"):
             continue
@@ -406,7 +415,7 @@ def terminate_active_children(*, grace_secs: float = 1.0) -> None:
 
 
 def _install_termination_signal_handlers() -> None:
-    """Ensure SIGTERM/SIGHUP raise SignalInterrupted (after killing active children) so `finally:` blocks run."""
+    """Ensure SIGTERM/SIGHUP raise SignalInterrupted so `except BaseException`/`finally:` unwind cleanly without signal-handler lock/subprocess deadlocks."""
     global _SIGNAL_HANDLERS_INSTALLED
     if _SIGNAL_HANDLERS_INSTALLED:
         return
@@ -414,7 +423,6 @@ def _install_termination_signal_handlers() -> None:
         return
 
     def _on_term_signal(signum: int, frame: Any) -> None:
-        terminate_active_children(grace_secs=0.8)
         raise SignalInterrupted(signum)
 
     for sig_name in ("SIGTERM", "SIGHUP"):
@@ -450,6 +458,7 @@ def run_cmd(
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "text": True,
+        "errors": "replace",
         "cwd": str(cwd) if cwd is not None else None,
         "env": c_locale_env(env),
         "start_new_session": use_pg,
@@ -545,8 +554,8 @@ def find_nvidia_bin_optional(name: str) -> str | None:
 
 
 @contextlib.contextmanager
-def locked_gpu_clocks(clocks_mhz: int | None) -> Iterator[None]:
-    """Pin GPU SM clocks via `sudo -n nvidia-smi -lgc M,M` and guarantee `-rgc` unlock on exit/signal."""
+def locked_gpu_clocks(clocks_mhz: int | None, *, gpu_idx: int | None = None) -> Iterator[None]:
+    """Pin GPU SM clocks via `sudo -n nvidia-smi [-i G] -lgc M,M` and guarantee `-rgc` unlock on exit/signal."""
     if not clocks_mhz or clocks_mhz <= 0:
         yield
         return
@@ -558,7 +567,8 @@ def locked_gpu_clocks(clocks_mhz: int | None) -> Iterator[None]:
     smi = shutil.which("nvidia-smi")
     if not smi:
         raise RuntimeError("`nvidia-smi` not found on PATH.")
-    res = run_cmd(["sudo", "-n", smi, "-lgc", f"{clocks_mhz},{clocks_mhz}"], timeout=20)
+    gpu_flag = ["-i", str(int(gpu_idx))] if gpu_idx is not None else []
+    res = run_cmd(["sudo", "-n", smi, *gpu_flag, "-lgc", f"{clocks_mhz},{clocks_mhz}"], timeout=20)
     if res.returncode != 0:
         raise RuntimeError(f"Failed to lock GPU clocks to {clocks_mhz} MHz: {(res.stderr or res.stdout).strip()}")
 
@@ -569,7 +579,7 @@ def locked_gpu_clocks(clocks_mhz: int | None) -> Iterator[None]:
         if not unlocked:
             unlocked = True
             try:
-                run_cmd(["sudo", "-n", smi, "-rgc"], timeout=20)
+                run_cmd(["sudo", "-n", smi, *gpu_flag, "-rgc"], timeout=20)
             except Exception:
                 pass
 
@@ -579,8 +589,6 @@ def locked_gpu_clocks(clocks_mhz: int | None) -> Iterator[None]:
     installed_sigs = False
 
     def _sig_handler(signum: int, frame: Any) -> None:
-        terminate_active_children(grace_secs=0.8)
-        _unlock()
         raise SignalInterrupted(signum)
 
     try:
@@ -613,7 +621,7 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".diag_", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, ensure_ascii=False)
+            json.dump(payload, f, indent=2, ensure_ascii=False, allow_nan=False)
         os.replace(tmp_name, path)
     except Exception:
         try:
@@ -724,7 +732,8 @@ def robust_cv_and_bimodality(values: list[float]) -> dict[str, Any]:
     robust_sigma = 1.4826 * mad
     robust_cv_pct = round(100.0 * robust_sigma / max(1e-9, abs(med)), 3)
     lo, hi = min(vals), max(vals)
-    spread_pct = round(100.0 * (hi - lo) / max(1e-9, abs(lo)), 2)
+    spread_denom = abs(lo) if abs(lo) > 1e-9 else max(1e-9, abs(med))
+    spread_pct = round(100.0 * (hi - lo) / spread_denom, 2)
 
     s = sorted(vals)
     best_gap = -1.0
@@ -735,11 +744,12 @@ def robust_cv_and_bimodality(values: list[float]) -> dict[str, Any]:
             best_gap = g
             split_idx = i
     max_gap_pct = round(100.0 * best_gap / max(1e-9, abs(mean)), 2)
-    bimodal = bool(spread_pct >= 10.0 and max_gap_pct >= 5.0)
+    low_c = s[: split_idx + 1]
+    high_c = s[split_idx + 1 :]
+    min_cluster_sz = 2 if len(vals) >= 4 else 1
+    bimodal = bool(spread_pct >= 10.0 and max_gap_pct >= 5.0 and len(low_c) >= min_cluster_sz and len(high_c) >= min_cluster_sz)
     clusters: dict[str, Any] | None = None
     if bimodal:
-        low_c = s[: split_idx + 1]
-        high_c = s[split_idx + 1 :]
         clusters = {
             "low_median": round(float(statistics.median(low_c)), 4),
             "low_count": len(low_c),

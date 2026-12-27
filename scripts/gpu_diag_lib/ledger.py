@@ -11,6 +11,11 @@ from .common import run_cmd
 
 VALID_VERDICTS = frozenset({"WIN", "LOSE", "NOISE", "CONDITIONAL"})
 _TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{2,}")
+_LEDGER_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "into", "over", "under", "only",
+    "high", "medium", "low", "kernel", "kernels", "gpu", "cuda", "ncu", "nsys", "audit",
+    "finding", "findings", "pass", "fail", "total", "avg", "max", "min", "ms", "us",
+})
 
 
 def _current_git_sha() -> str:
@@ -108,7 +113,7 @@ def ledger_add(
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        f.write(json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n")
 
     return {
         "kind": "ledger_add",
@@ -162,7 +167,8 @@ def ledger_check(
     items = _latest_by_id(load_ledger(path))
     wanted_v = {v.upper() for v in verdicts}
     rids = {r.strip().lower() for r in (recipe_ids or []) if r.strip()}
-    q_toks = set(_TOKEN_RE.findall((query or "").lower()))
+    has_query = bool((query or "").strip())
+    q_toks = {t for t in _TOKEN_RE.findall((query or "").lower()) if t not in _LEDGER_STOPWORDS}
     cat_low = category.strip().lower() if category else None
 
     warnings: list[dict[str, Any]] = []
@@ -189,11 +195,11 @@ def ledger_check(
                 str(e.get("summary") or ""),
                 " ".join(str(c) for c in (e.get("conditions") or [])),
             ]).lower()
-            e_toks = set(_TOKEN_RE.findall(blob))
+            e_toks = {t for t in _TOKEN_RE.findall(blob) if t not in _LEDGER_STOPWORDS}
             overlap = sorted(q_toks & e_toks)
             if len(overlap) >= 2 or (len(q_toks) == 1 and len(overlap) == 1):
                 matched_by.append(f"tokens:{','.join(overlap[:6])}")
-        elif not rids:
+        elif not has_query and not rids:
             matched_by.append("all_matching_verdict")
 
         if matched_by:
@@ -220,31 +226,55 @@ def ledger_check(
 
 
 def annotate_advice_with_ledger(advice: dict[str, Any], ledger_path: Path | None) -> dict[str, Any]:
-    """Attach `ALREADY_TESTED_LOSE`/`NOISE` warnings from a ledger onto an `advise` report."""
+    """Attach `ALREADY_TESTED_LOSE`/`NOISE` warnings from a ledger and demote LOSE recipes out of top_action_plan."""
     if ledger_path is None or not ledger_path.is_file():
         return advice
     plan_ids = [str(item.get("id") or "") for item in (advice.get("top_action_plan") or [])]
-    finding_blob = " ".join(
-        f"{r.get('category', '')} {r.get('title', '')}" for r in (advice.get("recommendations") or [])
-    )
-    chk = ledger_check(
-        ledger_path,
-        query=finding_blob if finding_blob.strip() else None,
-        recipe_ids=plan_ids,
-        verdicts=("LOSE", "NOISE"),
-    )
-    advice["ledger_path"] = str(ledger_path)
-    advice["ledger_warnings"] = chk["warnings"]
 
-    # Also tag matching top_action_plan items directly so compact display flags them inline
+    # Match per-finding (never concatenate unrelated findings into one token soup) + by exact recipe_id
+    warnings_by_hid: dict[str, dict[str, Any]] = {}
+    chk_ids = ledger_check(ledger_path, recipe_ids=plan_ids, verdicts=("LOSE", "NOISE")) if plan_ids else {"warnings": []}
+    for w in chk_ids["warnings"]:
+        hid = str(w.get("hypothesis_id") or "")
+        if hid:
+            warnings_by_hid[hid] = w
+    for rec in advice.get("recommendations") or []:
+        fq = f"{rec.get('category', '')} {rec.get('title', '')}".strip()
+        if not fq:
+            continue
+        chk_f = ledger_check(ledger_path, query=fq, verdicts=("LOSE", "NOISE"))
+        for w in chk_f["warnings"]:
+            hid = str(w.get("hypothesis_id") or "")
+            if hid and hid not in warnings_by_hid:
+                warnings_by_hid[hid] = w
+
+    merged_warnings = list(warnings_by_hid.values())
+    advice["ledger_path"] = str(ledger_path)
+    advice["ledger_warnings"] = merged_warnings
+
+    # Case-insensitive recipe_id + hypothesis_id lookup (preserve LOSE over NOISE if multiple entries match)
     by_rid: dict[str, dict[str, Any]] = {}
-    for w in chk["warnings"]:
-        rid = str(w.get("recipe_id") or "")
-        if rid:
-            by_rid[rid] = w
+    for w in merged_warnings:
+        for key_f in ("recipe_id", "hypothesis_id"):
+            rid = str(w.get(key_f) or "").strip().lower()
+            if not rid:
+                continue
+            prev = by_rid.get(rid)
+            if prev is None or (prev.get("verdict") != "LOSE" and w.get("verdict") == "LOSE"):
+                by_rid[rid] = w
+
+    kept_plan: list[dict[str, Any]] = []
+    suppressed_lose: list[dict[str, Any]] = []
     for item in advice.get("top_action_plan") or []:
-        rid = str(item.get("id") or "")
-        if rid in by_rid:
-            w = by_rid[rid]
+        rid_l = str(item.get("id") or "").strip().lower()
+        w = by_rid.get(rid_l)
+        if w is not None:
             item["ledger_warning"] = f"{w['code']} ({w['hypothesis_id']}): revisit_when={w['revisit_when']}"
+            if str(w.get("verdict") or "").upper() == "LOSE":
+                suppressed_lose.append(item)
+                continue
+        kept_plan.append(item)
+    advice["top_action_plan"] = kept_plan
+    if suppressed_lose:
+        advice["suppressed_prior_lose"] = suppressed_lose
     return advice

@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import csv
-import json
+import math
 import re
 from pathlib import Path
 from typing import Any
 
-from .parsing import parse_locale_float
+from .parsing import _load_json_report, parse_locale_float
 
 # ---------------------------------------------------------------------------
 # Subcommand 8: Linear Cost-Model Fitter (t = a + b1*x1 + ... -> ceiling & lever split)
@@ -35,28 +35,47 @@ def _fit_cost_rows(source: str, y_f: list[float], x_cols: list[str], x_rows: lis
     k = len(x_cols) + 1
     if len(y_f) < k + 1:
         raise RuntimeError(f"Need at least {k + 1} rows for {k} coefficients, got {len(y_f)}.")
+    # Column-scale regressors so X^T X stays well-conditioned for large x (e.g. 1e5..1e7 tokens/bytes).
+    scales = [1.0]
+    for j in range(len(x_cols)):
+        s_max = max((abs(xv[j]) for xv in x_rows), default=1.0)
+        scales.append(s_max if s_max > 1e-12 else 1.0)
+    feats_scaled = [[1.0] + [xv[j] / scales[j + 1] for j in range(len(x_cols))] for xv in x_rows]
+    xtx = [[sum(f[i] * f[j] for f in feats_scaled) for j in range(k)] for i in range(k)]
+    xty = [sum(f[i] * yi for f, yi in zip(feats_scaled, y_f, strict=True)) for i in range(k)]
+    coef_scaled = _solve_linear_system(xtx, xty)
+    coef = [coef_scaled[i] / scales[i] for i in range(k)]
     feats = [[1.0] + xv for xv in x_rows]
-    xtx = [[sum(f[i] * f[j] for f in feats) for j in range(k)] for i in range(k)]
-    xty = [sum(f[i] * yi for f, yi in zip(feats, y_f, strict=True)) for i in range(k)]
-    coef = _solve_linear_system(xtx, xty)
     pred = [sum(c * v for c, v in zip(coef, f, strict=True)) for f in feats]
     mean_y = sum(y_f) / len(y_f)
     ss_tot = sum((yi - mean_y) ** 2 for yi in y_f)
     ss_res = sum((yi - pi) ** 2 for yi, pi in zip(y_f, pred, strict=True))
-    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
+    r2_val: float | None = (1.0 - ss_res / ss_tot) if ss_tot > 0 else None
+    if r2_val is not None and not math.isfinite(r2_val):
+        r2_val = None
 
     const_a = coef[0]
-    ceiling_per_sec = round(1000.0 / const_a, 2) if const_a > 0 else None
+    if not all(math.isfinite(c) for c in coef):
+        raise RuntimeError("Cost model regression produced non-finite coefficients (collinear or degenerate inputs).")
+    ceiling_per_sec = round(1000.0 / const_a, 2) if const_a > 1e-9 else None
     terms = {name: round(val, 6) for name, val in zip(x_cols, coef[1:], strict=True)}
     max_x_share_pct = None
     recommendation = ""
     if len(x_cols) == 1 and const_a > 0:
-        shares = [100.0 * (coef[1] * f[1]) / max(1e-9, p) for f, p in zip(feats, pred, strict=True)]
-        max_x_share_pct = round(max(shares), 1)
-        if max_x_share_pct < 20.0:
-            recommendation = f"`{x_cols[0]}` term is only <= {max_x_share_pct}% of time -> optimize the CONSTANT part (`a={const_a:.2f} ms`: kernels, graphs, fusion)."
+        if coef[1] < 0.0:
+            max_x_share_pct = 0.0
+            recommendation = f"`{x_cols[0]}` has negative slope ({coef[1]:.4f} ms/unit) — verify measurement noise/clocks or non-linear regime before trusting linear extrapolation."
         else:
-            recommendation = f"`{x_cols[0]}` term is up to {max_x_share_pct}% of time -> optimize `{x_cols[0]}` (bytes/misses/rows) before micro-tuning constant part."
+            shares = [
+                min(100.0, max(0.0, 100.0 * (coef[1] * f[1]) / p))
+                for f, p in zip(feats, pred, strict=True)
+                if p > 1e-9
+            ]
+            max_x_share_pct = round(max(shares), 1) if shares else 0.0
+            if max_x_share_pct < 20.0:
+                recommendation = f"`{x_cols[0]}` term is only <= {max_x_share_pct}% of time -> optimize the CONSTANT part (`a={const_a:.2f} ms`: kernels, graphs, fusion)."
+            else:
+                recommendation = f"`{x_cols[0]}` term is up to {max_x_share_pct}% of time -> optimize `{x_cols[0]}` (bytes/misses/rows) before micro-tuning constant part."
 
     return {
         "kind": "cost_fit",
@@ -64,7 +83,7 @@ def _fit_cost_rows(source: str, y_f: list[float], x_cols: list[str], x_rows: lis
         "n_rows": len(y_f),
         "constant_ms": round(const_a, 4),
         "terms": terms,
-        "r2": round(r2, 5),
+        "r2": round(r2_val, 5) if r2_val is not None else None,
         "zero_x_ceiling_per_sec": ceiling_per_sec,
         "max_x_term_share_pct": max_x_share_pct,
         "recommendation": recommendation,
@@ -111,13 +130,24 @@ def fit_cost_model_from_nsys(
         if "=" not in item:
             raise RuntimeError(f"Invalid --nsys entry `{item}`; expected `NUMBER=path/to/diag_nsys.json`")
         x_str, p_str = item.split("=", 1)
-        xv = parse_locale_float(x_str.strip().rstrip("kK"))
+        x_raw = x_str.strip()
+        x_mult = 1.0
+        if x_raw and x_raw[-1] in ("k", "K"):
+            x_mult = 1000.0
+            x_raw = x_raw[:-1]
+        elif x_raw and x_raw[-1] in ("m", "M"):
+            x_mult = 1_000_000.0
+            x_raw = x_raw[:-1]
+        xv = parse_locale_float(x_raw)
         if xv is None:
             raise RuntimeError(f"Non-numeric x value in --nsys entry `{item}`")
+        xv = float(xv) * x_mult
+        if not math.isfinite(xv):
+            raise RuntimeError(f"Non-finite x value after scaling in --nsys entry `{item}`")
         p = Path(p_str.strip())
-        data = json.loads(p.read_text(encoding="utf-8"))
-        if data.get("kind") != "nsys" or "summary" not in data:
-            raise RuntimeError(f"{p} is not a gpu_diag nsys JSON report")
+        data = _load_json_report(p, ("nsys",))
+        if "summary" not in data or not isinstance(data.get("summary"), dict):
+            raise RuntimeError(f"{p} is not a gpu_diag nsys JSON report (missing summary)")
         parsed.append((float(xv), p, data["summary"], data))
 
     if metric == "auto":
@@ -136,11 +166,17 @@ def fit_cost_model_from_nsys(
         yv = s.get(metric_key)
         if yv is None and metric_key == "window_wall_ms":
             yv = s.get("window_ms")
-        if yv is None:
-            raise RuntimeError(f"Metric `{metric_key}` not found in {p} summary (available: {sorted(s.keys())})")
-        y_f.append(float(yv))
+        if yv is None or isinstance(yv, bool):
+            raise RuntimeError(f"Metric `{metric_key}` missing or invalid in {p} summary (available: {sorted(s.keys())})")
+        try:
+            yv_f = float(yv)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(f"Metric `{metric_key}` non-numeric in {p} summary: {yv!r}") from exc
+        if not math.isfinite(yv_f):
+            raise RuntimeError(f"Metric `{metric_key}` missing or non-finite in {p} summary (available: {sorted(s.keys())})")
+        y_f.append(yv_f)
         x_rows.append([xv])
-        pt: dict[str, Any] = {x_name: xv, metric_key: float(yv), "file": str(p)}
+        pt: dict[str, Any] = {x_name: xv, metric_key: yv_f, "file": str(p)}
         if s.get("total_kernel_launches") is not None:
             pt["launches"] = s.get("total_kernel_launches")
         points.append(pt)
@@ -184,14 +220,17 @@ def fit_cost_model_from_nsys(
     # Prompt-length != Decode-context gate (catches N_TOK hardcodes in BMMA-KV, n_splits, and graph buckets)
     is_ctx_sweep = bool(re.search(r"ctx|pos|seq|len|context", x_name, re.I))
     if short_prompt_long_decode is not None:
-        sp_data = json.loads(short_prompt_long_decode.read_text(encoding="utf-8"))
-        if sp_data.get("kind") != "nsys" or "summary" not in sp_data:
-            raise RuntimeError(f"{short_prompt_long_decode} is not a gpu_diag nsys JSON report")
+        sp_data = _load_json_report(short_prompt_long_decode, ("nsys",))
+        if "summary" not in sp_data or not isinstance(sp_data.get("summary"), dict):
+            raise RuntimeError(f"{short_prompt_long_decode} is not a gpu_diag nsys JSON report (missing summary)")
         # Choose matching reference long-prompt trace at `decode_pos` (or closest x >= 16, else max x)
         if decode_pos is not None:
+            if isinstance(decode_pos, bool) or not math.isfinite(float(decode_pos)):
+                raise RuntimeError(f"Invalid non-finite `--decode-pos`: {decode_pos!r}")
             ref_tuple = min(parsed, key=lambda t: abs(t[0] - float(decode_pos)))
         else:
-            ge16 = [t for t in parsed if t[0] >= 16.0]
+            min_pos = 16000.0 if x_max >= 1000.0 else 16.0
+            ge16 = [t for t in parsed if t[0] >= min_pos]
             ref_tuple = min(ge16, key=lambda t: t[0]) if ge16 else max(parsed, key=lambda t: t[0])
         ref_x, ref_p, ref_s, ref_data = ref_tuple
         sp_s = sp_data["summary"]
@@ -226,8 +265,13 @@ def fit_cost_model_from_nsys(
                         f"on short-prompt long-decode `{short_prompt_long_decode.name}` vs `{x_name}={ref_x:g}` "
                         "(likely `n_splits` sized from `N_TOK` instead of runtime `*d_pos_ptr`)."
                     )
-        ref_y = float(ref_s.get(metric_key) or ref_s.get("window_ms") or 0.0)
-        sp_y = float(sp_s.get(metric_key) or sp_s.get("window_ms") or 0.0)
+        if ref_s.get(metric_key) is not None and sp_s.get(metric_key) is None:
+            raise RuntimeError(
+                f"Unit mismatch: sweep uses `{metric_key}`, but `--short-prompt-long-decode` `{short_prompt_long_decode.name}` "
+                f"is missing `{metric_key}` (pass `--rounds` when capturing short-prompt trace so both use `{metric_key}`)."
+            )
+        ref_y = float(ref_s.get(metric_key) if ref_s.get(metric_key) is not None else (ref_s.get("window_ms") or 0.0))
+        sp_y = float(sp_s.get(metric_key) if sp_s.get(metric_key) is not None else (sp_s.get("window_ms") or 0.0))
         if ref_y > 0 and sp_y > ref_y * 1.25 and not pvd_failures:
             pvd_failures.append(
                 f"PROMPT_LEN_HARDCODE_SPLITS_COLLAPSE: short-prompt long-decode `{short_prompt_long_decode.name}` "

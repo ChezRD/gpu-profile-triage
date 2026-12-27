@@ -1,12 +1,14 @@
 """Single-method attribution / ablation runner (`attribution_ms = ms_ablated - ms_champion`)."""
 from __future__ import annotations
 
+import math
 import re
 import shlex
 import time
 from typing import Any
 
 from .common import gpu_lock, locked_gpu_clocks, robust_cv_and_bimodality, run_cmd
+from .parsing import parse_locale_float
 
 
 def _time_command(
@@ -53,15 +55,15 @@ def _time_command(
                     "stats": None,
                 }
             val_str = m.group(1) if m.lastindex and m.lastindex >= 1 else m.group(0)
-            try:
-                samples.append(float(val_str.replace(",", ".")))
-            except ValueError:
+            val = parse_locale_float(val_str)
+            if val is None or not math.isfinite(val):
                 return {
                     "ok": False,
                     "error": f"iter {i + 1}/{iters}: non-numeric metric match `{val_str}`",
                     "samples_ms": samples,
                     "stats": None,
                 }
+            samples.append(val)
         else:
             samples.append(round(wall_ms, 4))
 
@@ -94,7 +96,7 @@ def run_ablation(
         raise RuntimeError("Provide at least one `--variant name=<cmd>` for `ablate`.")
     m_re = re.compile(metric_regex, re.M) if metric_regex else None
 
-    with gpu_lock(gpu=gpu_idx, enabled=use_gpu_lock), locked_gpu_clocks(clocks_mhz):
+    with gpu_lock(gpu=gpu_idx, enabled=use_gpu_lock), locked_gpu_clocks(clocks_mhz, gpu_idx=gpu_idx):
         champ = _time_command(
             champion_cmd,
             warmup=warmup,
@@ -168,7 +170,10 @@ def run_ablation(
             })
 
     attributions.sort(
-        key=lambda a: (0 if a["attribution_ms"] is not None else 1, -(a["attribution_ms"] or -1e18))
+        key=lambda a: (
+            0 if a["attribution_ms"] is not None else 1,
+            -(a["attribution_ms"] if a["attribution_ms"] is not None else -1e18),
+        )
     )
     return {
         "kind": "ablate",

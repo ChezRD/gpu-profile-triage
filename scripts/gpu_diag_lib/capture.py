@@ -49,7 +49,7 @@ def capture_nsys(
     stem = out_base.with_suffix("") if out_base.suffix == ".nsys-rep" else out_base
 
     runs: list[dict[str, Any]] = []
-    with gpu_lock(gpu=gpu_idx, enabled=use_gpu_lock), locked_gpu_clocks(clocks_mhz):
+    with gpu_lock(gpu=gpu_idx, enabled=use_gpu_lock), locked_gpu_clocks(clocks_mhz, gpu_idx=gpu_idx):
         for idx in range(1, n_runs + 1):
             if idx > 1 and cooldown_secs > 0:
                 time.sleep(cooldown_secs)
@@ -73,7 +73,7 @@ def capture_nsys(
                     f"or `--cuda-graph-trace graph` for very large CUDA-graph workloads.\n"
                     f"Last target output:\n{tail}"
                 ) from None
-            rep_path = run_base.with_suffix(".nsys-rep")
+            rep_path = Path(f"{run_base}.nsys-rep")
             if res.returncode != 0 or not rep_path.is_file():
                 raise RuntimeError(
                     f"nsys-capture run {idx}/{n_runs} failed (rc={res.returncode}): "
@@ -150,7 +150,10 @@ def _select_kernels_from_nsys(
     min_cov_pct: float = 75.0,
 ) -> list[str]:
     """Select smallest prefix of hot NSYS kernels reaching `min_cov_pct` (up to `top_n`)."""
-    kernels = nsys_data.get("kernels") or []
+    kernels = sorted(
+        nsys_data.get("kernels") or [],
+        key=lambda k: (-float(k.get("pct_kernel_time") or 0.0), -float(k.get("total_ms") or 0.0)),
+    )
     if not kernels:
         raise RuntimeError("`--from-nsys` report contains 0 kernels.")
     chosen: list[str] = []
@@ -213,28 +216,34 @@ def capture_ncu_batch(
     rep_paths: list[Path] = []
     missing_specs: list[str] = []
 
-    with gpu_lock(gpu=gpu_idx, enabled=use_gpu_lock), locked_gpu_clocks(clocks_mhz):
+    with gpu_lock(gpu=gpu_idx, enabled=use_gpu_lock), locked_gpu_clocks(clocks_mhz, gpu_idx=gpu_idx):
         if len(specs) == 1:
-            rep = capture_single_fn(
-                out_base,
-                specs[0],
-                cmd_argv,
-                raw_regex=raw_regex,
-                launch_count=launch_count,
-                launch_skip=launch_skip,
-                launch_skip_before_match=launch_skip_before_match,
-                target_processes=target_processes,
-                extra_ncu_args=extra_ncu_args,
-                ncu_set=ncu_set,
-                metrics=metrics,
-                clock_control=clock_control,
-                no_sudo=no_sudo,
-                timeout_secs=timeout_secs,
-            )
-            captures.append(rep)
-            rep_paths.append(Path(rep["report_path"]))
+            try:
+                rep = capture_single_fn(
+                    out_base,
+                    specs[0],
+                    cmd_argv,
+                    raw_regex=raw_regex,
+                    launch_count=launch_count,
+                    launch_skip=launch_skip,
+                    launch_skip_before_match=launch_skip_before_match,
+                    target_processes=target_processes,
+                    extra_ncu_args=extra_ncu_args,
+                    ncu_set=ncu_set,
+                    metrics=metrics,
+                    clock_control=clock_control,
+                    no_sudo=no_sudo,
+                    timeout_secs=timeout_secs,
+                )
+                captures.append(rep)
+                rep_paths.append(Path(rep["report_path"]))
+            except RuntimeError as exc:
+                if allow_missing:
+                    missing_specs.append(f"{specs[0]}: {str(exc)[:140]}")
+                else:
+                    raise
         else:
-            out_dir = out_base if out_base.is_dir() or not out_base.suffix else out_base.parent / out_base.stem
+            out_dir = out_base.parent / out_base.stem if (not out_base.is_dir() and out_base.suffix in (".ncu-rep", ".ncu-repz")) else out_base
             out_dir.mkdir(parents=True, exist_ok=True)
             for idx, sp in enumerate(specs):
                 slug = re.sub(r"[^A-Za-z0-9_]+", "_", sp.split("<", 1)[0])[:32].strip("_") or f"k{idx}"
@@ -269,7 +278,7 @@ def capture_ncu_batch(
         merged_ncu = analyze_ncu_fn(rep_paths)
         atomic_write_json(json_out, merged_ncu)
 
-    if len(specs) == 1 and json_out is None:
+    if len(specs) == 1 and json_out is None and captures:
         # Preserve exact backwards-compatible single-kernel capture output dict
         return captures[0]
 
