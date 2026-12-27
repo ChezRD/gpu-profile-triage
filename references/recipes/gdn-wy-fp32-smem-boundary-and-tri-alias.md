@@ -22,7 +22,11 @@ However, keeping separate FP32 SMEM arrays for `Ks`, `Qs`, `K K^T`, and `L` (`>=
 3. Verify total SMEM per CTA `<= 48 KB` (`49,152 B` minus `+1,024 B` reserved SMEM per CTA on `sm_89+` when targeting `2 CTAs/SM`).
 
 ## Verification & Falsifier
-- Empirical probe: `FP32` `(I+L)^-1` rel-L2 = `2.64e-7` vs `BF16` `9.63e-3` (`36,400x` tighter).
+- Empirical probe (WY triangular solve): `FP32` `(I+L)^-1` rel-L2 = `2.64e-7` vs `BF16` `9.63e-3` (`36,400x` tighter).
+- **Independent `sm_89 @ 2535 MHz` recurrent-state silicon proof (1-copy Ozaki-2 2-limb `s_hi + s_lo` `int8` + per-32-row `float` scale = `2.125 B/el` vs `4.00 B/el` FP32, `M=16`, `128x128`, unit-norm keys `g=0.95, beta=0.1`, `0 B` stack, `faial DRF PASS`, `4/4 sanitize PASS`):**
+  - Parity: **16-step `relL2 = 2.638e-05`**, **256-step (16-chunk) cumulative `relL2 = 3.225e-05`** (zero drift explosion vs single-limb INT8).
+  - L2-warm single layer (`48` heads, `3.00` vs `1.59 MiB`): `FP32 = 20.40 us` vs `Ozaki-2 = 20.64 us` (`0.99x`, negligible overhead; NCU `regs=96`, `0 B` stack).
+  - Cold DRAM (`768` heads = 16 layers, `48.0` vs `25.5 MiB` state R+W): **`FP32 = 532.64 us` vs `Ozaki-2 = 350.17 us` (`1.52x` real silicon speedup + `1.88x` smaller recurrent state)**.
 - Inspect `nvcc -Xptxas=-v` / `cuobjdump`: assert `STACK == 0`, `SHARED <= 48,128 B` (leaving `>= 2 CTAs/SM` on `100 KB` `sm_89`).
 - **Falsifier:** If algebraic gate factoring ($L' = \text{StrictLower}(\text{diag}(\beta) K K^T)$) plus bounded-$\beta$ layers keep $\kappa(I+L') \le 2$ across all real prompts and `INT16` passes end-to-end 2-turn FP64 parity (`<= 1e-5` rel-L2), downgrade `L` to per-row scaled `int16_t` (`2x` smaller SMEM).
 
