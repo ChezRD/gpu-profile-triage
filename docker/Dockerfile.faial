@@ -1,4 +1,47 @@
-# Self-contained Faial static DRF / BC / UA analyzer with comprehensive CUDA 12.x/13.x intrinsic shims.
+# Self-contained patched Faial static DRF / BC / UA / Sync analyzer with comprehensive CUDA 12.x/13.x shims.
+# Stage 1 builds patched umb-svl/faial (MIT) at pinned commit with:
+#   - Hardware sub-warp 8B/16B (uint2/uint4) SMEM bank-conflict simulation (half/quarter-warps)
+#   - Concrete bitwise (&, ^, |, <<, >>) + uniform-bound-split loop-range solving (with Z3 Bv64 fallback)
+#   - Native --ignore-warp-ops, --opaque-calls, --cu-to-json in faial-cost
+#   - Opt-in --allow-ro-indirect-ptrs (read-only descriptor tables like MoE experts[], still rejecting writes/atomics)
+#   - D_lang.lower_switch support for return/continue/goto + sequential fall-through
+#   - For.Infer reversed subtraction guards (N - m, upstream issue #64)
+#   - faial-sync (barrier divergence) & faial-nbd (named barrier divergence) binaries
+FROM registry.gitlab.com/umb-svl/faial/faial:ci AS faial-builder
+
+USER faial
+WORKDIR /tmp/faial-build
+
+ARG FAIAL_UPSTREAM_COMMIT=c42ec65386801b19642cb32e8c8bda9c2268e2ba
+COPY --chown=faial:faial faial_patches/ /tmp/faial-build/patches/
+
+RUN set -eu && \
+    git init /tmp/faial-build/src && \
+    cd /tmp/faial-build/src && \
+    git remote add origin https://gitlab.com/umb-svl/faial.git && \
+    git fetch --depth 1 origin "${FAIAL_UPSTREAM_COMMIT}" && \
+    git checkout FETCH_HEAD && \
+    for p in /tmp/faial-build/patches/*.patch; do \
+      [ -f "$p" ] && git apply "$p"; \
+    done && \
+    opam exec -- dune build --release \
+      rel_cost/bin/cost.exe \
+      drf/bin/main.exe \
+      perf_bottleneck/bin/main.exe \
+      barrier_div/bin/check.exe \
+      named_barrier_div/bin/check.exe \
+      inference/bin/c_ast.exe && \
+    opam exec -- dune runtest rel_cost inference imp && \
+    mkdir -p /tmp/faial-build/dist/bin /tmp/faial-build/dist/lib && \
+    cp _build/default/drf/bin/main.exe /tmp/faial-build/dist/bin/faial-drf && \
+    cp _build/default/rel_cost/bin/cost.exe /tmp/faial-build/dist/bin/faial-cost && \
+    cp _build/default/perf_bottleneck/bin/main.exe /tmp/faial-build/dist/bin/faial-bc && \
+    cp _build/default/barrier_div/bin/check.exe /tmp/faial-build/dist/bin/faial-sync && \
+    cp _build/default/named_barrier_div/bin/check.exe /tmp/faial-build/dist/bin/faial-nbd && \
+    cp _build/default/inference/bin/c_ast.exe /tmp/faial-build/dist/bin/c-ast && \
+    cp "$(opam var lib)/stublibs/libz3.so" /tmp/faial-build/dist/lib/libz3.so && \
+    chmod 755 /tmp/faial-build/dist/bin/* /tmp/faial-build/dist/lib/libz3.so
+
 FROM registry.gitlab.com/umb-svl/faial/faial-tools:latest
 
 ARG GPU_TRIAGE_CONTEXT_SHA=unknown
@@ -8,6 +51,9 @@ LABEL gpu_triage.managed="1" \
 
 USER root
 
+COPY --from=faial-builder /tmp/faial-build/dist/bin/ /opt/faial/bin/
+COPY --from=faial-builder /tmp/faial-build/dist/lib/libz3.so /opt/faial/lib/libz3.so
+
 COPY faial_shims/fcntl.h /opt/faial/share/c-to-json/include/fcntl.h
 COPY faial_shims/sys_mman.h /opt/faial/share/c-to-json/include/sys/mman.h
 COPY faial_shims/cuda_fp8.h /opt/faial/share/c-to-json/include/cuda_fp8.h
@@ -16,11 +62,12 @@ COPY faial_shims/cuda_pipeline_primitives.h /opt/faial/share/c-to-json/include/c
 COPY faial_shims/cuda_profiler_api.h /opt/faial/share/c-to-json/include/cuda_profiler_api.h
 COPY faial_shims/nvToolsExt.h /opt/faial/share/c-to-json/include/nvToolsExt.h
 COPY faial_shims/nvtx3/nvToolsExt.h /opt/faial/share/c-to-json/include/nvtx3/nvToolsExt.h
+COPY faial_shims/cuda/atomic /opt/faial/share/c-to-json/include/cuda/atomic
 COPY faial_shims/gpu_triage_cuda_shims.h /opt/faial/share/c-to-json/include/gpu_triage_cuda_shims.h
 
 RUN <<'SCRIPT'
 set -eu
-for bin in faial-drf faial-bc faial-cost; do
+for bin in faial-drf faial-bc faial-cost faial-sync faial-nbd; do
   printf '#!/bin/sh\nexport PATH="/opt/faial/bin:${PATH:-/usr/local/bin:/usr/bin:/bin}"\nexport LD_LIBRARY_PATH="/opt/faial/lib:${LD_LIBRARY_PATH:-}"\nexec "/opt/faial/bin/%s" "$@"\n' "$bin" \
     > "/usr/local/bin/$bin"
   chmod +x "/usr/local/bin/$bin"
@@ -36,38 +83,49 @@ printf '\ntypedef __nv_bfloat16 __bfloat16;\ntypedef __nv_bfloat162 __bfloat162;
 sed -i 's/^template <typename T> __device__ T __ldg(const T \*ptr);$/template <typename T> __device__ __forceinline__ T __ldg(const T *ptr) { return *ptr; }/' \
   /opt/faial/share/c-to-json/include/cuda_runtime.h
 
-# Build-time smoke test verifying every intrinsic family parses cleanly via cu-to-json & faial-drf
+# Build-time smoke test verifying shims and patched Faial binaries (subwarp 16B BC, bitwise loop range,
+# native faial-cost --ignore-warp-ops, and --allow-ro-indirect-ptrs on descriptor tables).
 cat <<'EOF' > /tmp/faial_shim_smoke.cu
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
-#include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_pipeline.h>
+#include <cuda/atomic>
 #include <stdint.h>
 
-__global__ void k_shim_smoke(const uint4* g_in, int32_t* g_out, __nv_fp8_e4m3* g_fp8) {
+struct ExpertDesc {
+  const int8_t* W_ptr;
+};
+
+__global__ void k_shim_smoke(
+    const uint4* g_in, const ExpertDesc* experts, const int* pos_ptr,
+    int32_t* g_out, __nv_fp8_e4m3* g_fp8, int max_seq) {
   __shared__ uint4 sm[128];
   int tid = threadIdx.x;
-  __pipeline_memcpy_async(&sm[tid], &g_in[tid], 16u);
-  __pipeline_commit();
-  __pipeline_wait_prior(0);
+  int row = (tid >> 3);
+  int col = (tid & 7);
+  sm[row * 12 + col] = g_in[tid];
   __syncthreads();
-  uint4 v = __ldcs(&sm[tid]);
-  int acc = __dp4a((int)v.x, (int)v.y, 0);
-  unsigned int sh = __funnelshift_r(v.z, v.w, 4u);
-  unsigned int br = __brev(sh);
-  int mx = __reduce_max_sync(0xFFFFFFFFu, acc + (int)br);
-  unsigned int m = __match_any_sync(0xFFFFFFFFu, mx);
-  float f = __exp2f(__log2f((float)(mx + (int)m + 1)));
-  __nv_fp8_storage_t q = __nv_cvt_float_to_fp8(f, __NV_SATFINITE, __NV_E4M3);
-  g_fp8[tid].__x = q;
-  __stcs(&g_out[tid], mx);
+  const int8_t* w = experts[0].W_ptr;
+  int lim = (max_seq < (1 + pos_ptr[0])) ? max_seq : (1 + pos_ptr[0]);
+  int acc = 0;
+  for (int t = (tid >> 5); t < lim; t += 32) {
+    acc += (int)w[t];
+  }
+  uint4 v = sm[row * 12 + col];
+  acc = __dp4a((int)v.x, (int)v.y, acc);
+  int mx = __reduce_max_sync(0xFFFFFFFFu, acc);
+  g_fp8[tid].__x = __nv_cvt_float_to_fp8((float)mx, __NV_SATFINITE, __NV_E4M3);
+  g_out[tid] = mx;
 }
 EOF
 
-/usr/local/bin/faial-drf -b 128 --ignore-warp-ops --opaque-calls=skip-without-arrays --assume-delin /tmp/faial_shim_smoke.cu
-/usr/local/bin/faial-bc --help >/dev/null
-/usr/local/bin/faial-cost --help >/dev/null
+/usr/local/bin/faial-drf -b 128 --ignore-warp-ops --opaque-calls=skip-without-arrays --allow-ro-indirect-ptrs --assume-delin /tmp/faial_shim_smoke.cu
+BC_OUT=$(/usr/local/bin/faial-cost --metric bc --bc-delin -b 128 --ignore-warp-ops --opaque-calls=skip-without-arrays --allow-ro-indirect-ptrs --only-cost /tmp/faial_shim_smoke.cu)
+test "$BC_OUT" = "0" || { echo "Expected 0 BC for stride-12 uint4 SMEM, got: $BC_OUT" >&2; exit 1; }
+/usr/local/bin/faial-cost --metric ua -b 128 --ignore-warp-ops --opaque-calls=skip-without-arrays --allow-ro-indirect-ptrs --json /tmp/faial_shim_smoke.cu >/dev/null
+/usr/local/bin/faial-sync --help >/dev/null
+/usr/local/bin/faial-nbd --help >/dev/null
 rm -f /tmp/faial_shim_smoke.cu
 SCRIPT
 

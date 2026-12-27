@@ -1,0 +1,901 @@
+From 8ee5820bb14da203b7e1b8a110ace16983ef8037 Mon Sep 17 00:00:00 2001
+From: Evgeny ChezRD Rumiantcev <chezrd@gmail.com>
+Date: Sun, 27 Dec 2026 14:50:40 +0300
+Subject: [PATCH 8/9] inference,imp: lower inline PTX ldmatrix, stmatrix, and
+ cp.async SMEM accesses
+
+Track __cvta_generic_to_{shared,global} integer SMEM address aliases
+(including byte offset arithmetic and uint32_t helper parameter
+forwarding across __device__ calls) and parse inline PTX templates for:
+  - ldmatrix.sync.aligned.m8n8.x{1,2,4}[.trans].shared (16B SMEM read,
+    guarded to active lanes < 8*N for x1/x2)
+  - stmatrix.sync.aligned.m8n8.x{1,2,4}[.trans].shared (16B SMEM write)
+  - cp.async.{cg,ca}.shared.global (4/8/16B global read + SMEM write,
+    supporting optional 4th src-size operand)
+  - cp.async.{commit_group,wait_group,wait_all} (per-thread no-op,
+    preserving CTA barrier soundness for DRF)
+
+Enables both exact bank-conflict verification in faial-cost and formal
+data-race detection in faial-drf on Tensor Core SMEM pipelines.
+
+Adds 9 BC fixtures in examples/bc/ and 4 DRF fixtures in examples/drf/.
+---
+ examples/bc/ptx-cpasync-16b-clean.cu         |  13 +
+ examples/bc/ptx-cpasync-16b-conflict8.cu     |  12 +
+ examples/bc/ptx-helper-u32-addr-conflict8.cu |  16 ++
+ examples/bc/ptx-helper-wrapper-conflict8.cu  |  21 ++
+ examples/bc/ptx-ldmatrix-x2-conflict8.cu     |  13 +
+ examples/bc/ptx-ldmatrix-x4-64b-bad-swz.cu   |  14 +
+ examples/bc/ptx-ldmatrix-x4-conflict8.cu     |  13 +
+ examples/bc/ptx-ldmatrix-x4-swizzle-ok.cu    |  15 ++
+ examples/bc/ptx-stmatrix-x4-conflict8.cu     |  11 +
+ examples/bc/test.ml                          |   9 +
+ examples/drf/drf-ptx-cpasync.cu              |  14 +
+ examples/drf/drf-ptx-ldmatrix.cu             |  15 ++
+ examples/drf/dune.inc                        |  28 ++
+ examples/drf/racy-ptx-cpasync.cu             |  13 +
+ examples/drf/racy-ptx-ldmatrix.cu            |  14 +
+ imp/lib/inline_calls.ml                      |  10 +-
+ inference/lib/d_to_imp.ml                    | 268 ++++++++++++++++++-
+ inference/lib/ptx.ml                         | 156 +++++++++--
+ 18 files changed, 631 insertions(+), 24 deletions(-)
+ create mode 100644 examples/bc/ptx-cpasync-16b-clean.cu
+ create mode 100644 examples/bc/ptx-cpasync-16b-conflict8.cu
+ create mode 100644 examples/bc/ptx-helper-u32-addr-conflict8.cu
+ create mode 100644 examples/bc/ptx-helper-wrapper-conflict8.cu
+ create mode 100644 examples/bc/ptx-ldmatrix-x2-conflict8.cu
+ create mode 100644 examples/bc/ptx-ldmatrix-x4-64b-bad-swz.cu
+ create mode 100644 examples/bc/ptx-ldmatrix-x4-conflict8.cu
+ create mode 100644 examples/bc/ptx-ldmatrix-x4-swizzle-ok.cu
+ create mode 100644 examples/bc/ptx-stmatrix-x4-conflict8.cu
+ create mode 100644 examples/drf/drf-ptx-cpasync.cu
+ create mode 100644 examples/drf/drf-ptx-ldmatrix.cu
+ create mode 100644 examples/drf/racy-ptx-cpasync.cu
+ create mode 100644 examples/drf/racy-ptx-ldmatrix.cu
+
+diff --git a/examples/bc/ptx-cpasync-16b-clean.cu b/examples/bc/ptx-cpasync-16b-clean.cu
+new file mode 100644
+index 0000000..d281c9d
+--- /dev/null
++++ b/examples/bc/ptx-cpasync-16b-clean.cu
+@@ -0,0 +1,13 @@
++// Inline PTX cp.async.cg 16B linear 128B write via base + tid*16 -> 0 BC.
++#include <stdint.h>
++#include <stddef.h>
++__device__ size_t __cvta_generic_to_shared(const void *);
++__global__ void k(const uint4 *in) {
++  __shared__ uint8_t sm[64 * 128];
++  int tid = threadIdx.x;
++  uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(sm));
++  uint32_t dst = base + tid * 16;
++  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(&in[tid]) : "memory");
++  asm volatile("cp.async.commit_group;" ::: "memory");
++  asm volatile("cp.async.wait_group 0;" ::: "memory");
++}
+diff --git a/examples/bc/ptx-cpasync-16b-conflict8.cu b/examples/bc/ptx-cpasync-16b-conflict8.cu
+new file mode 100644
+index 0000000..279625e
+--- /dev/null
++++ b/examples/bc/ptx-cpasync-16b-conflict8.cu
+@@ -0,0 +1,12 @@
++// Inline PTX cp.async.cg 16B with 8-way SMEM conflict -> 4 quarter-warps x 7 = 28.
++#include <stdint.h>
++#include <stddef.h>
++__device__ size_t __cvta_generic_to_shared(const void *);
++__global__ void k(const uint4 *in) {
++  __shared__ uint8_t sm[64 * 128];
++  int tid = threadIdx.x;
++  uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&sm[(tid & 7) * 128 + (tid >> 3) * 16]));
++  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(&in[tid]) : "memory");
++  asm volatile("cp.async.commit_group;" ::: "memory");
++  asm volatile("cp.async.wait_group 0;" ::: "memory");
++}
+diff --git a/examples/bc/ptx-helper-u32-addr-conflict8.cu b/examples/bc/ptx-helper-u32-addr-conflict8.cu
+new file mode 100644
+index 0000000..f3bdea3
+--- /dev/null
++++ b/examples/bc/ptx-helper-u32-addr-conflict8.cu
+@@ -0,0 +1,16 @@
++// Passing uint32_t __cvta_generic_to_shared address across a __device__ helper boundary.
++#include <stdint.h>
++#include <stddef.h>
++__device__ size_t __cvta_generic_to_shared(const void *);
++__device__ __forceinline__ void ldmatrix_x4_u32(uint32_t &r0, uint32_t &r1, uint32_t &r2, uint32_t &r3, uint32_t addr) {
++  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
++               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
++}
++__global__ void k(uint32_t *out) {
++  __shared__ uint8_t sm[64 * 128];
++  int tid = threadIdx.x;
++  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sm[(tid & 7) * 128]));
++  uint32_t r0, r1, r2, r3;
++  ldmatrix_x4_u32(r0, r1, r2, r3, addr);
++  out[tid] = r0;
++}
+diff --git a/examples/bc/ptx-helper-wrapper-conflict8.cu b/examples/bc/ptx-helper-wrapper-conflict8.cu
+new file mode 100644
+index 0000000..fafc28e
+--- /dev/null
++++ b/examples/bc/ptx-helper-wrapper-conflict8.cu
+@@ -0,0 +1,21 @@
++#include <stdint.h>
++#include <stddef.h>
++__device__ size_t __cvta_generic_to_shared(const void *);
++__device__ __forceinline__ void ldmatrix_x4(uint32_t &r0, uint32_t &r1, uint32_t &r2, uint32_t &r3, const void *ptr) {
++  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
++  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
++               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
++}
++__device__ __forceinline__ void cp_async_cg_16(void *dst, const void *src, int src_size) {
++  uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
++  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(s), "l"(src), "r"(src_size) : "memory");
++}
++__global__ void k(const uint4 *in, uint32_t *out) {
++  __shared__ uint8_t sm[64 * 128];
++  int tid = threadIdx.x;
++  cp_async_cg_16(&sm[tid * 16], &in[tid], 16);
++  __syncthreads();
++  uint32_t r0, r1, r2, r3;
++  ldmatrix_x4(r0, r1, r2, r3, &sm[(tid & 7) * 128]);
++  out[tid] = r0;
++}
+diff --git a/examples/bc/ptx-ldmatrix-x2-conflict8.cu b/examples/bc/ptx-ldmatrix-x2-conflict8.cu
+new file mode 100644
+index 0000000..dbb1959
+--- /dev/null
++++ b/examples/bc/ptx-ldmatrix-x2-conflict8.cu
+@@ -0,0 +1,13 @@
++// Inline PTX ldmatrix.x2 activates only lanes 0..15 (2 quarter-warps x 7 = 14).
++#include <stdint.h>
++#include <stddef.h>
++__device__ size_t __cvta_generic_to_shared(const void *);
++__global__ void k(uint32_t *out) {
++  __shared__ uint8_t sm[64 * 128];
++  int tid = threadIdx.x;
++  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sm[(tid & 7) * 128]));
++  uint32_t r0, r1;
++  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
++               : "=r"(r0), "=r"(r1) : "r"(addr));
++  out[tid] = r0;
++}
+diff --git a/examples/bc/ptx-ldmatrix-x4-64b-bad-swz.cu b/examples/bc/ptx-ldmatrix-x4-64b-bad-swz.cu
+new file mode 100644
+index 0000000..fc011e4
+--- /dev/null
++++ b/examples/bc/ptx-ldmatrix-x4-64b-bad-swz.cu
+@@ -0,0 +1,14 @@
++// Inline PTX ldmatrix.x4 with wrong 64B swizzle c ^ (r & 3) -> exact 4 (2-way).
++#include <stdint.h>
++#include <stddef.h>
++__device__ size_t __cvta_generic_to_shared(const void *);
++__global__ void k(uint32_t *out) {
++  __shared__ uint8_t sm[64 * 64];
++  int tid = threadIdx.x;
++  int r = tid & 15, c = (tid >> 4) & 3;
++  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(sm + r * 64 + ((c ^ (r & 3)) << 4)));
++  uint32_t r0, r1, r2, r3;
++  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
++               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
++  out[tid] = r0;
++}
+diff --git a/examples/bc/ptx-ldmatrix-x4-conflict8.cu b/examples/bc/ptx-ldmatrix-x4-conflict8.cu
+new file mode 100644
+index 0000000..913b380
+--- /dev/null
++++ b/examples/bc/ptx-ldmatrix-x4-conflict8.cu
+@@ -0,0 +1,13 @@
++// Inline PTX ldmatrix.x4 on unswizzled 128B rows: 4 quarter-warps x 7 = 28.
++#include <stdint.h>
++#include <stddef.h>
++__device__ size_t __cvta_generic_to_shared(const void *);
++__global__ void k(uint32_t *out) {
++  __shared__ uint8_t sm[64 * 128];
++  int tid = threadIdx.x;
++  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sm[(tid & 7) * 128]));
++  uint32_t r0, r1, r2, r3;
++  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
++               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
++  out[tid] = r0;
++}
+diff --git a/examples/bc/ptx-ldmatrix-x4-swizzle-ok.cu b/examples/bc/ptx-ldmatrix-x4-swizzle-ok.cu
+new file mode 100644
+index 0000000..8b7fdd5
+--- /dev/null
++++ b/examples/bc/ptx-ldmatrix-x4-swizzle-ok.cu
+@@ -0,0 +1,15 @@
++// Inline PTX ldmatrix.x4 with Swizzle<3,4,3> via base + offset -> 0 BC.
++#include <stdint.h>
++#include <stddef.h>
++__device__ size_t __cvta_generic_to_shared(const void *);
++__global__ void k(uint32_t *out) {
++  __shared__ uint8_t sm[64 * 128];
++  int tid = threadIdx.x;
++  int r = tid & 7, c = (tid >> 3) & 7;
++  uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(sm));
++  uint32_t addr = base + r * 128 + ((c ^ r) << 4);
++  uint32_t r0, r1, r2, r3;
++  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
++               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
++  out[tid] = r0;
++}
+diff --git a/examples/bc/ptx-stmatrix-x4-conflict8.cu b/examples/bc/ptx-stmatrix-x4-conflict8.cu
+new file mode 100644
+index 0000000..f74a780
+--- /dev/null
++++ b/examples/bc/ptx-stmatrix-x4-conflict8.cu
+@@ -0,0 +1,11 @@
++// Inline PTX stmatrix.x4 on unswizzled 128B rows -> 4 quarter-warps x 7 = 28.
++#include <stdint.h>
++#include <stddef.h>
++__device__ size_t __cvta_generic_to_shared(const void *);
++__global__ void k(uint32_t v) {
++  __shared__ uint8_t sm[64 * 128];
++  int tid = threadIdx.x;
++  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sm[(tid & 7) * 128]));
++  asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};"
++               :: "r"(addr), "r"(v), "r"(v), "r"(v), "r"(v));
++}
+diff --git a/examples/bc/test.ml b/examples/bc/test.ml
+index ecedae8..9bf71a7 100644
+--- a/examples/bc/test.ml
++++ b/examples/bc/test.ml
+@@ -42,6 +42,15 @@ let bc_tests =
+     ("smem-extern-u8-uint4-conflict8.cu", [ "--blockDim=32" ], "56");
+     ("smem-struct-uint4-clean.cu", [ "--blockDim=32" ], "0");
+     ("smem-struct-uint4-field-conflict4.cu", [ "--blockDim=32" ], "3");
++    ("ptx-ldmatrix-x4-conflict8.cu", [ "--blockDim=32" ], "28");
++    ("ptx-ldmatrix-x4-swizzle-ok.cu", [ "--blockDim=32" ], "0");
++    ("ptx-ldmatrix-x4-64b-bad-swz.cu", [ "--blockDim=32" ], "4");
++    ("ptx-ldmatrix-x2-conflict8.cu", [ "--blockDim=32" ], "14");
++    ("ptx-stmatrix-x4-conflict8.cu", [ "--blockDim=32" ], "28");
++    ("ptx-cpasync-16b-conflict8.cu", [ "--blockDim=32" ], "28");
++    ("ptx-cpasync-16b-clean.cu", [ "--blockDim=32" ], "0");
++    ("ptx-helper-wrapper-conflict8.cu", [ "--blockDim=32" ], "28");
++    ("ptx-helper-u32-addr-conflict8.cu", [ "--blockDim=32" ], "28");
+     ("32tid.cu", [ "--blockDim=1024"; "--gridDim=1" ], "31");
+     (* [m] is all ones, so C's unsigned shift [m >> 60] is 15 and the stride
+        is 16: two banks, sixteen threads each, which is 32tid's neighbour
+diff --git a/examples/drf/drf-ptx-cpasync.cu b/examples/drf/drf-ptx-cpasync.cu
+new file mode 100644
+index 0000000..96b7203
+--- /dev/null
++++ b/examples/drf/drf-ptx-cpasync.cu
+@@ -0,0 +1,14 @@
++// Synchronized cp.async.cg SMEM write + cross-lane read -> DRF.
++#include <stdint.h>
++#include <stddef.h>
++__device__ size_t __cvta_generic_to_shared(const void *);
++__global__ void k(const uint4 *in, uint4 *out) {
++  __shared__ uint8_t sm[64 * 128];
++  int tid = threadIdx.x;
++  uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&sm[tid * 16]));
++  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(&in[tid]) : "memory");
++  asm volatile("cp.async.commit_group;" ::: "memory");
++  asm volatile("cp.async.wait_group 0;" ::: "memory");
++  __syncthreads();
++  out[tid] = reinterpret_cast<uint4 *>(sm)[(tid + 1) & 31];
++}
+diff --git a/examples/drf/drf-ptx-ldmatrix.cu b/examples/drf/drf-ptx-ldmatrix.cu
+new file mode 100644
+index 0000000..7b2e84d
+--- /dev/null
++++ b/examples/drf/drf-ptx-ldmatrix.cu
+@@ -0,0 +1,15 @@
++// Synchronized SMEM store + cross-lane ldmatrix.x4 read -> DRF.
++#include <stdint.h>
++#include <stddef.h>
++__device__ size_t __cvta_generic_to_shared(const void *);
++__global__ void k(const uint4 *in, uint32_t *out) {
++  __shared__ uint8_t sm[64 * 128];
++  int tid = threadIdx.x;
++  reinterpret_cast<uint4 *>(sm)[tid] = in[tid];
++  __syncthreads();
++  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sm[((tid + 1) & 31) * 16]));
++  uint32_t r0, r1, r2, r3;
++  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
++               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
++  out[tid] = r0;
++}
+diff --git a/examples/drf/dune.inc b/examples/drf/dune.inc
+index 4957744..cfe7e22 100644
+--- a/examples/drf/dune.inc
++++ b/examples/drf/dune.inc
+@@ -5172,3 +5172,31 @@
+  (action
+   (with-accepted-exit-codes 1
+    (run %{exe:../../drf/bin/main.exe} "-b" "32" "racy-for-sub-cond.cu"))))
++
++(rule
++ (alias runtest)
++ (deps drf-ptx-ldmatrix.cu)
++ (action
++  (with-accepted-exit-codes 0
++   (run %{exe:../../drf/bin/main.exe} "-b" "32" "drf-ptx-ldmatrix.cu"))))
++
++(rule
++ (alias runtest)
++ (deps drf-ptx-cpasync.cu)
++ (action
++  (with-accepted-exit-codes 0
++   (run %{exe:../../drf/bin/main.exe} "-b" "32" "drf-ptx-cpasync.cu"))))
++
++(rule
++ (alias runtest)
++ (deps racy-ptx-ldmatrix.cu)
++ (action
++  (with-accepted-exit-codes 1
++   (run %{exe:../../drf/bin/main.exe} "-b" "32" "racy-ptx-ldmatrix.cu"))))
++
++(rule
++ (alias runtest)
++ (deps racy-ptx-cpasync.cu)
++ (action
++  (with-accepted-exit-codes 1
++   (run %{exe:../../drf/bin/main.exe} "-b" "32" "racy-ptx-cpasync.cu"))))
+diff --git a/examples/drf/racy-ptx-cpasync.cu b/examples/drf/racy-ptx-cpasync.cu
+new file mode 100644
+index 0000000..e4c91ba
+--- /dev/null
++++ b/examples/drf/racy-ptx-cpasync.cu
+@@ -0,0 +1,13 @@
++// Missing __syncthreads() between cp.async.cg SMEM write and cross-lane read -> RACY.
++#include <stdint.h>
++#include <stddef.h>
++__device__ size_t __cvta_generic_to_shared(const void *);
++__global__ void k(const uint4 *in, uint4 *out) {
++  __shared__ uint8_t sm[64 * 128];
++  int tid = threadIdx.x;
++  uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&sm[tid * 16]));
++  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(&in[tid]) : "memory");
++  asm volatile("cp.async.commit_group;" ::: "memory");
++  asm volatile("cp.async.wait_group 0;" ::: "memory");
++  out[tid] = reinterpret_cast<uint4 *>(sm)[(tid + 1) & 31];
++}
+diff --git a/examples/drf/racy-ptx-ldmatrix.cu b/examples/drf/racy-ptx-ldmatrix.cu
+new file mode 100644
+index 0000000..4dc6f77
+--- /dev/null
++++ b/examples/drf/racy-ptx-ldmatrix.cu
+@@ -0,0 +1,14 @@
++// Missing __syncthreads() between SMEM store and cross-lane ldmatrix.x4 read -> RACY.
++#include <stdint.h>
++#include <stddef.h>
++__device__ size_t __cvta_generic_to_shared(const void *);
++__global__ void k(const uint4 *in, uint32_t *out) {
++  __shared__ uint8_t sm[64 * 128];
++  int tid = threadIdx.x;
++  reinterpret_cast<uint4 *>(sm)[tid] = in[tid];
++  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sm[((tid + 1) & 31) * 16]));
++  uint32_t r0, r1, r2, r3;
++  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
++               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
++  out[tid] = r0;
++}
+diff --git a/imp/lib/inline_calls.ml b/imp/lib/inline_calls.ml
+index 688ae3a..20348c4 100644
+--- a/imp/lib/inline_calls.ml
++++ b/imp/lib/inline_calls.ml
+@@ -193,7 +193,15 @@ module Inline = struct
+                    let lane = Variable.update_name (fun n -> n ^ "." ^ axis) in
+                    decl_set (lane x) (Protocols.Exp.Var (lane v)) s)
+                  s axes
+-           | Arg.Scalar e -> decl_set ~ty x e s
++           | Arg.Scalar e -> (
++               match Call.Arg.addr arg with
++               | Some alias ->
++                   decl_set ~ty x e
++                     (Scoped.Code.resolve ~arrays
++                        ~aliased:
++                          (Variable.Set.union aliased (Scoped.Code.binders s))
++                        ~target:x ~alias:(Some alias) s)
++               | None -> decl_set ~ty x e s)
+            | Arg.Unsupported _ -> decl_unset ~ty x s
+            | Arg.Array u ->
+                (* The callee indexes in its parameter's step and the caller
+diff --git a/inference/lib/d_to_imp.ml b/inference/lib/d_to_imp.ml
+index e4b9eaf..0a143dd 100644
+--- a/inference/lib/d_to_imp.ml
++++ b/inference/lib/d_to_imp.ml
+@@ -1002,6 +1002,101 @@ module Make (L : Logger) = struct
+               Skip)
+     in
+ 
++    let byte_ptr_ty : Ty.t = Ty.make (Ty.Pointer Ty.char) in
++    let is_cvta_func (name : string) : bool =
++      String.equal name "__cvta_generic_to_shared"
++      || String.equal name "__cvta_generic_to_global"
++    in
++    let rec cvta_addr_arms_in (vars : Variable.Set.t) (e : D_lang.Expr.t) :
++        arm list option =
++      let ( let* ) = Option.bind in
++      let over f = List.map (fun (a : arm) -> { a with addr = f a.addr }) in
++      match e with
++      | CallExpr { func = Ident { name = f; _ }; args = [ arg ]; _ }
++        when is_cvta_func (Variable.name f) ->
++          let* b = addr_arms ~resolve arg in
++          Some (over (C_addr.cast ~ty:byte_ptr_ty) b)
++      | Ident x when Variable.Set.mem (Decl_expr.name x) vars ->
++          Some
++            [
++              {
++                guard = [];
++                addr = C_addr.var ~ty:byte_ptr_ty (Decl_expr.name x);
++              };
++            ]
++      | Convert { arg; _ } -> cvta_addr_arms_in vars arg
++      | BinaryOperator { opcode = ("+" | "-") as op; lhs; rhs; _ } -> (
++          let negate_expr (x : D_lang.Expr.t) : D_lang.Expr.t =
++            BinaryOperator
++              { opcode = "-"; lhs = IntegerLiteral 0; rhs = x; ty = J_type.int }
++          in
++          match cvta_addr_arms_in vars lhs with
++          | Some b ->
++              let offset = if op = "-" then negate_expr rhs else rhs in
++              Some (over (C_addr.add ~offset) b)
++          | None when op = "+" -> (
++              match cvta_addr_arms_in vars rhs with
++              | Some b -> Some (over (C_addr.add ~offset:lhs) b)
++              | None -> None)
++          | None -> None)
++      | ConditionalOperator { cond; then_expr; else_expr; _ } ->
++          let* on_true = cvta_addr_arms_in vars then_expr in
++          let* on_false = cvta_addr_arms_in vars else_expr in
++          let cond = infer_expr cond in
++          let under negated =
++            List.map (fun (a : arm) ->
++                { a with guard = { Infer_alias.negated; cond } :: a.guard })
++          in
++          Some (under false on_true @ under true on_false)
++      | _ -> None
++    in
++    let collect_cvta_vars (root : D_lang.Stmt.t) : Variable.Set.t =
++      let rec scan (acc : Variable.Set.t) (s : D_lang.Stmt.t) : Variable.Set.t =
++        match s with
++        | DeclStmt ds ->
++            List.fold_left
++              (fun acc (d : D_lang.Decl.t) ->
++                match d.init with
++                | Some (IExpr rhs)
++                  when Option.is_some (cvta_addr_arms_in acc rhs) ->
++                    Variable.Set.add d.var acc
++                | _ -> acc)
++              acc ds
++        | SExpr
++            (BinaryOperator
++               { opcode = "="; lhs = Ident { name = var; _ }; rhs; _ })
++          when Option.is_some (cvta_addr_arms_in acc rhs) ->
++            Variable.Set.add var acc
++        | Seq (s1, s2) -> scan (scan acc s1) s2
++        | IfStmt { then_stmt; else_stmt; _ } ->
++            scan (scan acc then_stmt) else_stmt
++        | ForStmt { init; body; _ } ->
++            let acc =
++              match init with
++              | Some (D_lang.ForInit.Decls ds) -> scan acc (DeclStmt ds)
++              | Some (D_lang.ForInit.Expr e) -> scan acc (SExpr e)
++              | None -> acc
++            in
++            scan acc body
++        | DoStmt { body; _ }
++        | WhileStmt { body; _ }
++        | SwitchStmt { body; _ }
++        | CaseStmt { body; _ }
++        | DefaultStmt body ->
++            scan acc body
++        | _ -> acc
++      in
++      let rec fixpoint acc =
++        let next = scan acc root in
++        if Variable.Set.equal acc next then acc else fixpoint next
++      in
++      fixpoint Variable.Set.empty
++    in
++    let cvta_vars : Variable.Set.t = collect_cvta_vars code in
++    let cvta_addr_arms (e : D_lang.Expr.t) : arm list option =
++      cvta_addr_arms_in cvta_vars e
++    in
++
+     let byte_arg (a : D_lang.Expr.t) : D_lang.Expr.t =
+       if a |> D_lang.Expr.to_type |> infer_type |> Ty.is_array_or_pointer then
+         Option.value (to_byte_offset infer_type a) ~default:a
+@@ -1073,7 +1168,9 @@ module Make (L : Logger) = struct
+       let addressed (value : Infer_exp.t) : Infer_stmt.arg =
+         {
+           Infer_stmt.value;
+-          addr = (if Option.is_some pointee then alias_of_expr a else None);
++          addr =
++            (if Option.is_some pointee then alias_of_expr a
++             else Option.bind (cvta_addr_arms a) alias_of_arms);
+         }
+       in
+       let member_addr (field : string) (mty : Ty.t) : Infer_alias.t option =
+@@ -1310,6 +1407,148 @@ module Make (L : Logger) = struct
+             Some (Infer_stmt.seq decl (infer_call func (self :: args)))
+       | _ -> None
+     in
++    let ptx_access_ptr_ty : int -> Ty.t = function
++      | 16 ->
++          Ty.make
++            (Ty.Pointer
++               (Ty.make
++                  (Ty.Vector
++                     { size = Vector_size.Four; scalar = Scalar.unsigned_int })))
++      | 8 ->
++          Ty.make
++            (Ty.Pointer
++               (Ty.make
++                  (Ty.Vector
++                     { size = Vector_size.Two; scalar = Scalar.unsigned_int })))
++      | _ -> Ty.make (Ty.Pointer Ty.unsigned_int)
++    in
++    let rec ptx_fallback_byte_arms (e : D_lang.Expr.t) : arm list option =
++      let over f = List.map (fun (a : arm) -> { a with addr = f a.addr }) in
++      match e with
++      | Ident x ->
++          Some
++            [
++              {
++                guard = [];
++                addr = C_addr.var ~ty:byte_ptr_ty (Decl_expr.name x);
++              };
++            ]
++      | Convert { arg; _ } -> ptx_fallback_byte_arms arg
++      | BinaryOperator { opcode = ("+" | "-") as op; lhs; rhs; _ } -> (
++          let negate_expr (x : D_lang.Expr.t) : D_lang.Expr.t =
++            BinaryOperator
++              { opcode = "-"; lhs = IntegerLiteral 0; rhs = x; ty = J_type.int }
++          in
++          match ptx_fallback_byte_arms lhs with
++          | Some b ->
++              let offset = if op = "-" then negate_expr rhs else rhs in
++              Some (over (C_addr.add ~offset) b)
++          | None -> None)
++      | _ -> None
++    in
++    let infer_ptx_mem (all_ops : D_lang.Expr.t Asm.operand list)
++        (operands : Exp.nexp option list) (m : Ptx.mem_access) : Infer_stmt.t =
++      let and_guard (g1 : Infer_exp.t option) (g2 : Infer_exp.t option) :
++          Infer_exp.t option =
++        match (g1, g2) with
++        | None, g | g, None -> g
++        | Some a, Some b -> Some (Infer_exp.BExp (BRel (BAnd, a, b)))
++      in
++      let lane_guard =
++        Option.map
++          (fun n ->
++            Infer_exp.BExp
++              (Infer_exp.lt
++                 (Infer_exp.NExp
++                    (Binary
++                       ( BitAnd,
++                         Infer_exp.NExp (Var Variable.tid_x),
++                         Infer_exp.num 31 )))
++                 (Infer_exp.num n)))
++          m.active_lanes
++      in
++      let size_guard =
++        Option.bind m.src_size_operand (fun idx ->
++            Option.bind (List.nth_opt operands idx) (fun opt_n ->
++                Option.bind opt_n (fun n ->
++                    Option.map
++                      (fun e ->
++                        Infer_exp.BExp (Infer_exp.gt e (Infer_exp.num 0)))
++                      (Infer_exp.of_nexp n))))
++      in
++      let base_guard = and_guard lane_guard size_guard in
++      let arm_guard (a : arm) : Infer_exp.t option =
++        List.fold_left
++          (fun acc (l : Infer_alias.literal) ->
++            let lit =
++              if l.negated then Infer_exp.BExp (Infer_exp.not_ l.cond)
++              else l.cond
++            in
++            and_guard acc (Some lit))
++          base_guard a.guard
++      in
++      let ptr_ty = ptx_access_ptr_ty m.access_bytes in
++      let loc = Option.value m.loc ~default:Location.empty in
++      let emit_arms ~(is_read : bool) ~(is_ptx_int_addr : bool)
++          (expr : D_lang.Expr.t) : Infer_stmt.t =
++        let arms =
++          match cvta_addr_arms expr with
++          | Some a -> Some a
++          | None -> (
++              let is_ptr =
++                Ty.is_array_or_pointer
++                  (resolve (Ty.strip_reference (D_lang.Expr.to_type expr)))
++              in
++              if is_ptr then addr_arms ~resolve expr
++              else if is_ptx_int_addr then ptx_fallback_byte_arms expr
++              else addr_arms ~resolve expr)
++        in
++        match arms with
++        | None -> Infer_stmt.Skip
++        | Some arms ->
++            arms
++            |> List.map (fun (arm : arm) ->
++                   let deref =
++                     C_addr.deref (C_addr.cast ~ty:ptr_ty arm.addr)
++                   in
++                   let { addr; unresolved } =
++                     access_addr ~location:loc (Some deref)
++                   in
++                   let guard = arm_guard arm in
++                   if is_read then
++                     Infer_stmt.Read
++                       { target = None; addr; guard; unresolved }
++                   else
++                     Infer_stmt.Write
++                       {
++                         addr;
++                         payload = None;
++                         value = None;
++                         guard;
++                         unresolved;
++                       })
++            |> Infer_stmt.from_list
++      in
++      let smem_expr =
++        List.nth_opt all_ops m.smem_operand |> Option.map (fun o -> o.Asm.expr)
++      in
++      match (m.op, smem_expr) with
++      | Ptx.Ldmatrix, Some e -> emit_arms ~is_read:true ~is_ptx_int_addr:true e
++      | Ptx.Stmatrix, Some e -> emit_arms ~is_read:false ~is_ptx_int_addr:true e
++      | Ptx.Cp_async, Some dst_e ->
++          let wr = emit_arms ~is_read:false ~is_ptx_int_addr:true dst_e in
++          let rd =
++            match
++              Option.bind m.global_operand (List.nth_opt all_ops)
++              |> Option.map (fun o -> o.Asm.expr)
++            with
++            | Some src_e ->
++                emit_arms ~is_read:true ~is_ptx_int_addr:false src_e
++            | None -> Infer_stmt.Skip
++          in
++          Infer_stmt.seq rd wr
++      | _, None -> Infer_stmt.Skip
++    in
+     let rec infer : D_lang.Stmt.t -> Imp.Infer_stmt.t = function
+       | Skip -> Skip
+       | SExpr
+@@ -1408,6 +1647,13 @@ module Make (L : Logger) = struct
+               when Context.lookup_sig func (List.length args) ctx
+                    |> returns_location ->
+                 Some (infer_call ~result:(Some (d.var, infer_type d.ty)) func args)
++            (* Track integer SMEM/global address variables derived from __cvta_generic_to_{shared,global}. *)
++            | { init = Some (IExpr rhs); _ }
++              when Option.is_some (cvta_addr_arms rhs) ->
++                let arms = Option.get (cvta_addr_arms rhs) in
++                Some
++                  (Infer_stmt.LocationAlias
++                     { target = d.var; alias = alias_of_arms arms })
+             (* Detect kernel-calls: *)
+             | { init = Some (IExpr (CallExpr { func; args; _ })); _ }
+               when Context.lookup_sig func (List.length args) ctx
+@@ -1506,6 +1752,13 @@ module Make (L : Logger) = struct
+         when Ty.is_pointer ty ->
+           infer_location_alias ~source:rhs lhs
+           |> Option.value ~default:Infer_stmt.Skip
++      | SExpr
++          (BinaryOperator
++             { opcode = "="; lhs = Ident { name = var; _ }; rhs; _ })
++        when Option.is_some (cvta_addr_arms rhs) ->
++          let arms = Option.get (cvta_addr_arms rhs) in
++          Infer_stmt.LocationAlias
++            { target = var; alias = alias_of_arms arms }
+       | SExpr
+           (BinaryOperator
+              { opcode = "="; lhs = Ident { name = var; _ }; rhs; ty; _ }) ->
+@@ -1601,13 +1854,20 @@ module Make (L : Logger) = struct
+           infer s
+       | AsmStmt a ->
+           (* Outputs precede inputs in %N indexing, per GCC inline-asm. *)
++          let all_ops = a.outputs @ a.inputs in
+           let operands : Exp.nexp option list =
+-            (a.outputs @ a.inputs)
++            all_ops
+             |> List.map (fun (o : D_lang.Expr.t Asm.operand) ->
+                    try_to_nexp o.expr)
+           in
+-          (match Ptx.parse ?loc:a.loc ~operands a.asm_string with
+-           | Some s -> Infer_stmt.Sync s
++          (match Ptx.parse_stmt ?loc:a.loc ~operands a.asm_string with
++           | Some stmts ->
++               stmts
++               |> List.map (function
++                      | Ptx.Sync s -> Infer_stmt.Sync s
++                      | Ptx.Mem m -> infer_ptx_mem all_ops operands m
++                      | Ptx.Noop -> Infer_stmt.Skip)
++               |> Infer_stmt.from_list
+            | None ->
+                L.warning (fun () ->
+                  "asm: dropping (unrecognized PTX template): " ^ a.asm_string);
+diff --git a/inference/lib/ptx.ml b/inference/lib/ptx.ml
+index 43ff2ee..ae9d4e5 100644
+--- a/inference/lib/ptx.ml
++++ b/inference/lib/ptx.ml
+@@ -1,32 +1,59 @@
+ open Stage0
+ open Protocols
+ 
+-(* V2 scope: accept `bar.{sync,arrive}[.aligned]` and
+-   `barrier.{sync,arrive}[.aligned]`. Each numeric operand may be either
+-   a literal integer or a `%N` placeholder; placeholders are resolved by
+-   indexing into the [operands] list (positions count outputs first, then
+-   inputs, matching the GCC inline-asm convention).
++type mem_op = Ldmatrix | Stmatrix | Cp_async
+ 
+-   Unrecognized templates return None, and the caller drops the node with
+-   a warning. A `%N` whose corresponding operand could not be lifted to
+-   an [Exp.nexp] (passed as [None] in the operand list) also makes the
+-   parser return None.
++type mem_access = {
++  op : mem_op;
++  smem_operand : int;
++  global_operand : int option;
++  access_bytes : int;
++  active_lanes : int option;
++  src_size_operand : int option;
++  loc : Location.t option;
++}
+ 
+-   Supported forms (whitespace-tolerant, trailing `;` optional):
+-     bar.sync N
+-     bar.sync N, M
+-     bar.sync %0
+-     bar.sync %0, %1
+-     bar.arrive N, M
+-     barrier.sync N[, M]
+-     bar.sync.aligned N[, M]   (* .aligned is a codegen hint; stripped *)
++type stmt =
++  | Sync of Sync.t
++  | Mem of mem_access
++  | Noop
++
++(* Supported forms (whitespace-tolerant, trailing `;` optional):
++     bar.sync N[, M] / barrier.sync N[, M] / bar.arrive N[, M]
++     ldmatrix.sync.aligned.m8n8.x{1,2,4}[.trans].shared[.b16|.b8] {...}, [%N]
++     stmatrix.sync.aligned.m8n8.x{1,2,4}[.trans].shared[.b16|.b8] [%N], {...}
++     cp.async.{cg,ca}.shared.global[.L2::...]* [%D], [%S], (4|8|16)[, (%Z|Z)]
++     cp.async.commit_group / cp.async.wait_group N / cp.async.wait_all
+ *)
+-let re =
++let re_bar =
+   Str.regexp
+     "^[ \t]*\\(bar\\|barrier\\)\\.\\(sync\\|arrive\\)\\(\\.aligned\\)?[ \t]+\
+      \\(%[0-9]+\\|[0-9]+\\)\\([ \t]*,[ \t]*\\(%[0-9]+\\|[0-9]+\\)\\)?\
+      [ \t]*;?[ \t]*$"
+ 
++let re_ldmatrix =
++  Str.regexp
++    "^[ \t]*ldmatrix\\.sync\\.aligned\\.m\\(8n8\\|8n16\\|16n16\\)\\.x\\([124]\\)\
++     \\(\\.trans\\)?\\.shared\\(\\.b16\\|\\.b8\\|\\.s8\\.s4\\|\\.u8\\.u4\\)?\
++     [ \t]+{[^}]+}[ \t]*,[ \t]*\\[[ \t]*%\\([0-9]+\\)[ \t]*\\][ \t]*;?[ \t]*$"
++
++let re_stmatrix =
++  Str.regexp
++    "^[ \t]*stmatrix\\.sync\\.aligned\\.m\\(8n8\\|8n16\\|16n16\\)\\.x\\([124]\\)\
++     \\(\\.trans\\)?\\.shared\\(\\.b16\\|\\.b8\\)?\
++     [ \t]+\\[[ \t]*%\\([0-9]+\\)[ \t]*\\][ \t]*,[ \t]*{[^}]+}[ \t]*;?[ \t]*$"
++
++let re_cp_async =
++  Str.regexp
++    "^[ \t]*cp\\.async\\.\\(cg\\|ca\\)\\.shared\\.global\\(\\.[^ \t]+\\)*\
++     [ \t]+\\[[ \t]*%\\([0-9]+\\)[ \t]*\\][ \t]*,[ \t]*\\[[ \t]*%\\([0-9]+\\)[ \t]*\\]\
++     [ \t]*,[ \t]*\\(4\\|8\\|16\\)\
++     \\([ \t]*,[ \t]*\\(%[0-9]+\\|[0-9]+\\)\\)?[ \t]*;?[ \t]*$"
++
++let re_cp_async_ctrl =
++  Str.regexp
++    "^[ \t]*cp\\.async\\.\\(commit_group\\|wait_all\\|wait_group[ \t]+\\(%[0-9]+\\|[0-9]+\\)\\)[ \t]*;?[ \t]*$"
++
+ (* Resolve a single operand token. Literal integers always succeed;
+    a `%N` placeholder is looked up in [operands] (and may itself be [None]
+    if the C-side expression couldn't be lifted to an nexp). *)
+@@ -43,7 +70,7 @@ let parse
+     ?(operands : Exp.nexp option list = [])
+     (asm_string : string) : Sync.t option =
+   let ( let* ) = Option.bind in
+-  if Str.string_match re asm_string 0 then
++  if Str.string_match re_bar asm_string 0 then
+     let mnemonic = Str.matched_group 2 asm_string in
+     let mode : Sync.Mode.t =
+       match mnemonic with
+@@ -62,3 +89,94 @@ let parse
+     in
+     Some Sync.{ mode; id; participants; loc }
+   else None
++
++let active_lanes_of_x = function
++  | 1 -> Some 8
++  | 2 -> Some 16
++  | _ -> None
++
++let parse_one
++    ?(loc : Location.t option)
++    ?(operands : Exp.nexp option list = [])
++    (line : string) : stmt option =
++  match parse ?loc ~operands line with
++  | Some s -> Some (Sync s)
++  | None ->
++      if Str.string_match re_ldmatrix line 0 then
++        let x = int_of_string (Str.matched_group 2 line) in
++        let smem_operand = int_of_string (Str.matched_group 5 line) in
++        Some
++          (Mem
++             {
++               op = Ldmatrix;
++               smem_operand;
++               global_operand = None;
++               access_bytes = 16;
++               active_lanes = active_lanes_of_x x;
++               src_size_operand = None;
++               loc;
++             })
++      else if Str.string_match re_stmatrix line 0 then
++        let x = int_of_string (Str.matched_group 2 line) in
++        let smem_operand = int_of_string (Str.matched_group 5 line) in
++        Some
++          (Mem
++             {
++               op = Stmatrix;
++               smem_operand;
++               global_operand = None;
++               access_bytes = 16;
++               active_lanes = active_lanes_of_x x;
++               src_size_operand = None;
++               loc;
++             })
++      else if Str.string_match re_cp_async line 0 then
++        let smem_operand = int_of_string (Str.matched_group 3 line) in
++        let global_operand = Some (int_of_string (Str.matched_group 4 line)) in
++        let access_bytes = int_of_string (Str.matched_group 5 line) in
++        let src_size_operand =
++          try
++            let tok = Str.matched_group 7 line in
++            if String.length tok > 1 && tok.[0] = '%' then
++              Some (int_of_string (String.sub tok 1 (String.length tok - 1)))
++            else None
++          with Not_found -> None
++        in
++        Some
++          (Mem
++             {
++               op = Cp_async;
++               smem_operand;
++               global_operand;
++               access_bytes;
++               active_lanes = None;
++               src_size_operand;
++               loc;
++             })
++      else if Str.string_match re_cp_async_ctrl line 0 then Some Noop
++      else None
++
++let parse_stmt
++    ?(loc : Location.t option)
++    ?(operands : Exp.nexp option list = [])
++    (asm_string : string) : stmt list option =
++  let strip_braces s =
++    let s = String.trim s in
++    let s =
++      if String.length s > 0 && s.[0] = '{' then
++        String.sub s 1 (String.length s - 1)
++      else s
++    in
++    let s = String.trim s in
++    if String.length s > 0 && s.[String.length s - 1] = '}' then
++      String.sub s 0 (String.length s - 1)
++    else s
++  in
++  let parts =
++    asm_string |> strip_braces |> String.split_on_char ';'
++    |> List.map String.trim
++    |> List.filter (fun s -> s <> "")
++  in
++  match parts with
++  | [] -> None
++  | _ -> Common.map_all_some (parse_one ?loc ~operands) parts
+-- 
+2.56.1
+

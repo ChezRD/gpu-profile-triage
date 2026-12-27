@@ -5,10 +5,14 @@ import json
 import shutil
 import subprocess
 import sys
+import unittest
+from pathlib import Path
+from unittest import mock
 
 from tests.helpers import (
     DIAG,
     GpuDiagTestCase,
+    _docker_daemon_ok,
     run_diag,
 )
 
@@ -1133,11 +1137,11 @@ static inline void host_prof_wrap() {
         self.assertEqual(r_race.returncode, 1, f"Real race inside fmaxf MUST fail closed!\n{r_race.stdout}")
         self.assertIn("FAIAL_DRF_RACE", r_race.stdout)
 
-    def test_96_faial_mixed_uint4_cast_smem_subwarp_probe(self) -> None:
+    def test_96_faial_reinterpreted_uint4_cast_smem_exact_zero_and_real_conflict(self) -> None:
         """A kernel declaring `__shared__ uint32_t` and writing via `reinterpret_cast<uint4*>`
-        must populate `wide_ptr_cast_bytes=[16]`, trigger the `--warp-size 8` sub-warp probe
-        (`subwarp_probe_cost == '0'`), emit the mixed 16B/4B diagnostic note, and STILL keep
-        fail-closed `EXIT 2 [FAIAL_COST_WARNINGS]` until verified by NCU `sass-conflicts`."""
+        at stride-12 uint4 (48 words) executes conflict-free in 8-lane quarter-warps (`cost == 0`
+        natively via `Access.extent_bytes`), while a true `float4` +8-float padding trap reports
+        exact `cost == 8` and an `extern __shared__ uint8_t` stride-8 `uint4*` reports exact `56`."""
         from gpu_diag_lib.docker_tool import docker_daemon_ready  # noqa: PLC0415
         if not docker_daemon_ready()[0]:
             self.skipTest("Docker daemon unavailable")
@@ -1163,15 +1167,304 @@ static inline void host_prof_wrap() {
             "faial", str(cu), "--mode", "bc", "-b", "32", "--kernel", "k_u4_cast_stride12",
             "--out", str(out_j), check=False,
         )
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         d = json.loads(out_j.read_text(encoding="utf-8"))
-        km = d["ast_meta"]["kernel_mem_widths"]["k_u4_cast_stride12"]
-        self.assertEqual(km["smem_bytes"], [4])
-        self.assertEqual(km["wide_ptr_cast_bytes"], [16])
-        kc = d["cost"]["bc"]["kernels"][0]
-        self.assertEqual(kc.get("subwarp_probe_cost"), "0", kc)
-        self.assertTrue(any("--warp-size 8 gives 0" in n for n in d["notes"]), d["notes"])
-        self.assertIn("FAIAL_COST_BC_NONZERO", r.stdout)
+        self.assertEqual(d["cost"]["bc"]["max_numeric_cost"], 0, d["cost"]["bc"])
+        accs = d["cost"]["bc"]["kernels"][0].get("accesses") or []
+        self.assertTrue(any(a.get("access_bytes") == 16 and a.get("cost") == 0 for a in accs), accs)
+
+        cu_trap = self.td / "k_f4_pad8_trap.cu"
+        cu_trap.write_text(
+            "#include <cuda_runtime.h>\n"
+            "__global__ void k_f4_pad8(const float4* in, float4* out) {\n"
+            "    __shared__ __align__(16) float sm[16][128 + 8];\n"
+            "    int tid = threadIdx.x;\n"
+            "    int r = tid & 7, c = tid >> 3;\n"
+            "    reinterpret_cast<float4*>(&sm[r][c * 4])[0] = in[tid];\n"
+            "    __syncthreads();\n"
+            "    out[tid] = reinterpret_cast<float4*>(&sm[r][c * 4])[0];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        out_trap = self.td / "faial_96_trap.json"
+        r_trap = run_diag("faial", str(cu_trap), "--mode", "bc", "-b", "32", "--out", str(out_trap), check=False)
+        self.assertEqual(r_trap.returncode, 2, r_trap.stdout + r_trap.stderr)
+        d_trap = json.loads(out_trap.read_text(encoding="utf-8"))
+        self.assertEqual(d_trap["cost"]["bc"]["max_numeric_cost"], 8, d_trap["cost"]["bc"])
+        self.assertIn("sm@", r_trap.stdout)
+        self.assertIn("16B)=4", r_trap.stdout)
+
+    @unittest.skipUnless(_docker_daemon_ok(), "Docker daemon required for live Faial E2E")
+    def test_97_faial_builtin_memcpy_shared_race_rejected_while_local_scalar_bitcast_passes(self) -> None:
+        cu_race = self.td / "memcpy_shared_race.cu"
+        cu_race.write_text(
+            "#include <cuda_runtime.h>\n"
+            "__global__ void k_smem_memcpy_race(const int* in, int* out) {\n"
+            "  __shared__ int sm[128];\n"
+            "  int tid = threadIdx.x;\n"
+            "  __builtin_memcpy(&sm[tid], &in[tid], sizeof(int));\n"
+            "  out[tid] = sm[(tid + 1) & 127];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_race = run_diag("faial", str(cu_race), "--mode", "drf", "-b", "128", check=False)
+        self.assertNotEqual(
+            r_race.returncode,
+            0,
+            msg=f"Racy __shared__ __builtin_memcpy falsely passed DRF!\n{r_race.stdout}\n{r_race.stderr}",
+        )
+        self.assertIn("__builtin_memcpy", r_race.stdout, msg=r_race.stdout + r_race.stderr)
+
+        cu_ok = self.td / "memcpy_local_bitcast.cu"
+        cu_ok.write_text(
+            "#include <cuda_runtime.h>\n"
+            "__global__ void k_local_bitcast(const float* in, unsigned int* out) {\n"
+            "  int tid = threadIdx.x;\n"
+            "  float f = in[tid];\n"
+            "  unsigned int u = 0;\n"
+            "  __builtin_memcpy(&u, &f, sizeof(unsigned int));\n"
+            "  out[tid] = u;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_ok = run_diag("faial", str(cu_ok), "--mode", "drf", "-b", "128", check=False)
+        self.assertEqual(r_ok.returncode, 0, msg=r_ok.stdout + r_ok.stderr)
+        self.assertIn("DRF: PASS", r_ok.stdout)
+
+    @unittest.skipUnless(_docker_daemon_ok(), "Docker daemon required for live Faial E2E")
+    def test_98_faial_multi_kernel_nonparam_warning_does_not_mask_sibling_exact_bc(self) -> None:
+        cu = self.td / "multi_k_sibling_bc.cu"
+        cu.write_text(
+            "#include <cuda_runtime.h>\n"
+            "__global__ void k_lut_unmodeled(const int* lut, int* out) {\n"
+            "  __shared__ int s[128];\n"
+            "  int tid = threadIdx.x;\n"
+            "  int idx = lut[tid] & 127;\n"
+            "  s[tid] = tid;\n"
+            "  __syncthreads();\n"
+            "  out[tid] = s[idx];\n"
+            "}\n"
+            "__global__ void k_exact_bc16(int* out) {\n"
+            "  __shared__ int s[1024];\n"
+            "  int tid = threadIdx.x;\n"
+            "  s[tid * 16] = tid;\n"
+            "  __syncthreads();\n"
+            "  out[tid] = s[tid * 16];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        out_json = self.td / "multi_k_bc.json"
+        res = run_diag("faial", str(cu), "--mode", "bc", "-b", "32", "--out", str(out_json), check=False)
+        self.assertEqual(res.returncode, 2, msg=f"Expected EXIT 2 [FAIAL_COST_WARNINGS] on k_exact_bc16:\n{res.stdout}\n{res.stderr}")
+        doc = json.loads(out_json.read_text(encoding="utf-8"))
+        self.assertTrue(
+            any("k_exact_bc16" in w and "FAIAL_COST_BC_NONZERO" in w for w in (doc.get("cost_warnings") or [])),
+            msg=f"Sibling unmodeled warning masked k_exact_bc16 exact BC! doc={json.dumps(doc.get('cost', {}).get('bc', {}), indent=2)}",
+        )
+
+    def test_99_faial_custom_unpatched_image_omits_patched_only_cli_flags(self) -> None:
+        sys.path.insert(0, str(DIAG.parent))
+        from gpu_diag_lib import faial_tool
+
+        cu = self.td / "custom_img.cu"
+        cu.write_text("__global__ void k(int* a) { a[threadIdx.x] = 1; }\n", encoding="utf-8")
+        seen_cmds: list[tuple[str, list[str]]] = []
+
+        class _FakeSession:
+            image = "registry.gitlab.com/umb-svl/faial/faial-tools:latest"
+            is_managed_image = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return None
+
+            def meta(self):
+                return {"target": "faial", "image": self.image, "reuse_mode": "none", "container_id": None, "container_reused": False, "is_managed_image": False}
+
+        def _fake_run(sess, prog, args, *, timeout=45, env=None):
+            bname = Path(prog).name
+            seen_cmds.append((bname, list(args)))
+            if bname == "cu-to-json":
+                return subprocess.CompletedProcess([prog, *args], 0, json.dumps({"kind": "TranslationUnitDecl", "inner": []}), "")
+            return subprocess.CompletedProcess([prog, *args], 0, json.dumps({"kernels": [{"kernel_name": "k", "status": "drf", "total_cost": "0"}]}), "")
+
+        with (
+            mock.patch.object(faial_tool, "acquire_docker_session", return_value=_FakeSession()),
+            mock.patch.object(faial_tool, "run_in_docker_session", side_effect=_fake_run),
+        ):
+            faial_tool.run_faial(cu, mode="all", image="registry.gitlab.com/umb-svl/faial/faial-tools:latest")
+
+        drf_args = next(a for b, a in seen_cmds if b == "faial-drf")
+        cost_args = next(a for b, a in seen_cmds if b == "faial-cost")
+        self.assertNotIn("--allow-ro-indirect-ptrs", drf_args)
+        self.assertNotIn("--allow-ro-indirect-ptrs", cost_args)
+        self.assertNotIn("--ignore-warp-ops", cost_args)
+
+    @unittest.skipUnless(_docker_daemon_ok(), "Docker daemon required for live Faial E2E")
+    def test_100_faial_patched_cost_uses_native_ignore_warp_ops_without_warp_shim_header(self) -> None:
+        sys.path.insert(0, str(DIAG.parent))
+        from gpu_diag_lib import faial_tool
+
+        cu = self.td / "shfl_native_cost.cu"
+        cu.write_text(
+            "#include <cuda_runtime.h>\n"
+            "__global__ void k_shfl_bc(int* out) {\n"
+            "  __shared__ int sm[32];\n"
+            "  int tid = threadIdx.x;\n"
+            "  int peer = __shfl_xor_sync(0xFFFFFFFFu, tid, 1);\n"
+            "  sm[tid] = peer;\n"
+            "  __syncthreads();\n"
+            "  out[tid] = sm[peer];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        seen_c2j_args: list[list[str]] = []
+        orig_run = faial_tool.run_in_docker_session
+
+        def _spy_run(sess, prog, args, **kw):
+            if Path(prog).name == "cu-to-json":
+                seen_c2j_args.append(list(args))
+            return orig_run(sess, prog, args, **kw)
+
+        with mock.patch.object(faial_tool, "run_in_docker_session", side_effect=_spy_run):
+            rep = faial_tool.run_faial(cu, mode="bc", block_dim="32")
+
+        self.assertTrue(rep["passed"], msg=str(rep))
+        self.assertTrue(seen_c2j_args)
+        self.assertFalse(
+            any("faial_warp_shims.h" in a for a in seen_c2j_args[0]),
+            msg=f"Patched faial-cost injected warp-shim header: {seen_c2j_args[0]}",
+        )
+
+    def test_101_faial_cost_helper_uses_clamped_launch_bounds_block_dim(self) -> None:
+        sys.path.insert(0, str(DIAG.parent))
+        from gpu_diag_lib import faial_tool
+
+        cu = self.td / "lb32_ua.cu"
+        cu.write_text(
+            "__global__ void __launch_bounds__(32) k_lb32(const int* a, int* b) {\n"
+            "  for (int i = 0; i < 4; i++) b[i * 32 + threadIdx.x] = a[i * 32 + threadIdx.x];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        cost_b_flags: list[tuple[str, str]] = []
+
+        class _FakeSession:
+            image = faial_tool.FAIAL_DOCKER_IMAGE_DEFAULT
+            is_managed_image = True
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return None
+
+            def meta(self):
+                return {"target": "faial", "image": self.image, "reuse_mode": "none", "container_id": None, "container_reused": False, "is_managed_image": True}
+
+        fake_ast = {
+            "kind": "TranslationUnitDecl",
+            "inner": [
+                {
+                    "kind": "FunctionDecl",
+                    "name": "k_lb32",
+                    "loc": {"file": str(cu), "line": 1},
+                    "inner": [
+                        {"kind": "CUDAGlobalAttr"},
+                        {"kind": "CUDALaunchBoundsAttr", "inner": [{"kind": "IntegerLiteral", "value": "32"}]},
+                        {"kind": "ParmVarDecl", "name": "a", "type": {"qualType": "const int *"}},
+                        {"kind": "ParmVarDecl", "name": "b", "type": {"qualType": "int *"}},
+                    ],
+                }
+            ],
+        }
+
+        def _fake_run(sess, prog, args, *, timeout=45, env=None):
+            bname = Path(prog).name
+            if bname == "cu-to-json":
+                return subprocess.CompletedProcess([prog, *args], 0, json.dumps(fake_ast), "")
+            metric = args[args.index("--metric") + 1] if "--metric" in args else ""
+            bval = args[args.index("-b") + 1] if "-b" in args else ""
+            cost_b_flags.append((metric, bval))
+            if metric == "ua":
+                return subprocess.CompletedProcess([prog, *args], 0, json.dumps({"kernels": [{"kernel_name": "k_lb32", "total_cost": "32", "total_loop": 1, "total_index": 2, "approximate_index": 0}]}), "")
+            return subprocess.CompletedProcess([prog, *args], 0, json.dumps({"kernels": [{"kernel_name": "k_lb32", "total_cost": "8"}]}), "")
+
+        with (
+            mock.patch.object(faial_tool, "acquire_docker_session", return_value=_FakeSession()),
+            mock.patch.object(faial_tool, "run_in_docker_session", side_effect=_fake_run),
+        ):
+            faial_tool.run_faial(cu, mode="ua", block_dim="128")
+
+        self.assertIn(("ua", "32"), cost_b_flags)
+        self.assertIn(("count", "32"), cost_b_flags, msg=f"_run_cost_helper used unclamped block_dim: {cost_b_flags}")
+
+    @unittest.skipUnless(_docker_daemon_ok(), "Docker daemon required for live Faial E2E")
+    def test_102_faial_inline_ptx_ldmatrix_cpasync_bc_drf_and_per_access_lut_isolation(self) -> None:
+        # 1) Inline PTX ldmatrix.x4 conflict (28) + data-dependent SMEM LUT gather in the SAME kernel:
+        #    per-access attribution MUST still flag exact sm_bad@...:15(ro,16B)=28 (EXIT 2) AND emit
+        #    the data-dependent SMEM gather note for lut!
+        cu = self.td / "ptx_mixed_lut_and_ldsm.cu"
+        cu.write_text(
+            "#include <cuda_runtime.h>\n"
+            "#include <stdint.h>\n"
+            "__device__ __forceinline__ void ldsm_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {\n"
+            "  asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\"\n"
+            "               : \"=r\"(r0), \"=r\"(r1), \"=r\"(r2), \"=r\"(r3) : \"r\"(addr));\n"
+            "}\n"
+            "__global__ void k_ptx_mixed(const uint4* in, const int* idx_in, uint32_t* out) {\n"
+            "  __shared__ __align__(128) uint8_t sm_good[64 * 128];\n"
+            "  __shared__ __align__(128) uint8_t sm_bad[64 * 128];\n"
+            "  __shared__ int lut[256];\n"
+            "  int tid = threadIdx.x;\n"
+            "  uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_good[tid * 16]));\n"
+            "  asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\" :: \"r\"(dst), \"l\"(&in[tid]) : \"memory\");\n"
+            "  asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n"
+            "  asm volatile(\"cp.async.wait_group 0;\" ::: \"memory\");\n"
+            "  lut[tid] = tid;\n"
+            "  __syncthreads();\n"
+            "  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_bad[(tid & 7) * 128]));\n"
+            "  uint32_t r0, r1, r2, r3;\n"
+            "  ldsm_x4(r0, r1, r2, r3, addr);\n"
+            "  int v = lut[idx_in[tid] & 255];\n"
+            "  out[tid] = r0 + v;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        out_j = self.td / "ptx_mixed.json"
+        r_bc = run_diag("faial", str(cu), "--mode", "bc", "-b", "32", "--out", str(out_j), check=False)
+        self.assertEqual(r_bc.returncode, 2, r_bc.stdout + r_bc.stderr)
+        doc = json.loads(out_j.read_text(encoding="utf-8"))
+        self.assertTrue(
+            any("sm_bad@" in w and "(ro,16B)=28" in w for w in (doc.get("cost_warnings") or [])),
+            msg=f"Missing per-access attribution for sm_bad ldmatrix.x4 conflict: {doc.get('cost_warnings')}",
+        )
+        self.assertTrue(
+            any("data-dependent SMEM gather" in n and "lut@" in n for n in (doc.get("notes") or [])),
+            msg=f"Missing data-dependent SMEM gather note for lut: {doc.get('notes')}",
+        )
+
+        # 2) DRF soundness: missing __syncthreads() after cp.async.cg MUST report FAIAL_DRF_RACE!
+        cu_race = self.td / "ptx_cpasync_race.cu"
+        cu_race.write_text(
+            "#include <cuda_runtime.h>\n"
+            "#include <stdint.h>\n"
+            "__global__ void k_cpasync_race(const uint4* in, uint4* out) {\n"
+            "  __shared__ __align__(128) uint8_t sm[64 * 128];\n"
+            "  int tid = threadIdx.x;\n"
+            "  uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&sm[tid * 16]));\n"
+            "  asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\" :: \"r\"(dst), \"l\"(&in[tid]) : \"memory\");\n"
+            "  asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n"
+            "  asm volatile(\"cp.async.wait_group 0;\" ::: \"memory\");\n"
+            "  out[tid] = reinterpret_cast<uint4*>(sm)[(tid + 1) & 31];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_race = run_diag("faial", str(cu_race), "--mode", "drf", "-b", "32", check=False)
+        self.assertEqual(r_race.returncode, 1, r_race.stdout + r_race.stderr)
+        self.assertIn("FAIAL_DRF_RACE", r_race.stdout)
 
 
 

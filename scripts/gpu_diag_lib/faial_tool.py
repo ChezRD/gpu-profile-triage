@@ -39,7 +39,6 @@ from .docker_tool import DockerExecSession, acquire_docker_session, run_in_docke
 
 from .faial_ast import (
     _CAT_JSON_SHIM_SH,
-    _EXTRA_BUILTIN_SHIMS_H,
     _FAIAL_COST_UNDEF_VAR_RE,
     _FAIAL_COST_UNKNOWN_CALL_RE,
     _FAIAL_COST_UNKNOWN_READ_RE,
@@ -140,16 +139,11 @@ def run_faial(
         os.chmod(cat_shim, 0o755)
 
         warp_shim_file = work_dir / "faial_warp_shims.h"
-        warp_shim_file.write_text(_WARP_SHIMS_CUH, encoding="utf-8")
 
-        extra_shims_dir = work_dir / "faial_extra_shims"
-        extra_shims_dir.mkdir(parents=True, exist_ok=True)
-        builtin_shim_file = extra_shims_dir / "faial_builtin_shims.h"
-        builtin_shim_file.write_text(_EXTRA_BUILTIN_SHIMS_H, encoding="utf-8")
-        # Mirror repo-bundled `<cuda/atomic>` shim into `work_dir` so warm Docker containers pick it up immediately
-        # without requiring an image rebuild.
+        extra_shims_dir: Path | None = None
         src_cuda_atomic = (DOCKER_DIR / "faial_shims" / "cuda" / "atomic").resolve()
         if src_cuda_atomic.is_file():
+            extra_shims_dir = work_dir / "faial_extra_shims"
             dst_cuda_dir = extra_shims_dir / "cuda"
             dst_cuda_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src_cuda_atomic, dst_cuda_dir / "atomic")
@@ -201,7 +195,12 @@ def run_faial(
                     "reuse_mode": "host",
                     "container_id": None,
                     "container_reused": False,
+                    "is_managed_image": False,
                 }
+            patched_faial = bool(
+                session is not None
+                and docker_meta.get("is_managed_image", docker_meta.get("image") == FAIAL_DOCKER_IMAGE_DEFAULT)
+            )
 
             def _exec_faial_bin(
                 bin_name: str,
@@ -233,13 +232,16 @@ def run_faial(
                             clang_flags.extend(["-include", str(shim_hdr)])
                 for d in inc_dirs:
                     clang_flags.extend(["-I", str(d)])
-                clang_flags.extend(["-I", str(extra_shims_dir), "-include", str(builtin_shim_file)])
+                if extra_shims_dir is not None:
+                    clang_flags.extend(["-I", str(extra_shims_dir)])
                 clang_flags.extend(["-U__CUDA_ARCH__", f"-D__CUDA_ARCH__={arch_num}"])
                 for df in (defines or []):
                     clang_flags.append(f"-D{df}")
                 if shims_path is not None:
                     clang_flags.extend(["-include", str(shims_path.resolve())])
-                if for_cost:
+                if for_cost and not patched_faial:
+                    if not warp_shim_file.is_file():
+                        warp_shim_file.write_text(_WARP_SHIMS_CUH, encoding="utf-8")
                     clang_flags.extend(["-include", str(warp_shim_file)])
 
                 res = _exec_faial_bin(
@@ -288,9 +290,47 @@ def run_faial(
                 short = base.split("::")[-1].strip()
                 return table.get(short)
 
-            def _run_cost_helper(metric_name: str, extra_flags: list[str], exec_env_in: dict[str, str]) -> dict[str, dict[str, Any]]:
+            def _keep_only_bases(nd: Any, keep_set: set[str]) -> Any:
+                if not isinstance(nd, dict):
+                    return nd
+                if "inner" in nd and isinstance(nd["inner"], list):
+                    kept_in = []
+                    for ch in nd["inner"]:
+                        if (
+                            isinstance(ch, dict)
+                            and ch.get("kind") == "FunctionDecl"
+                            and any(isinstance(a, dict) and a.get("kind") == "CUDAGlobalAttr" for a in (ch.get("inner") or []))
+                        ):
+                            nm = str(ch.get("name") or "")
+                            if nm not in keep_set:
+                                continue
+                        pr = _keep_only_bases(ch, keep_set)
+                        if (
+                            isinstance(pr, dict)
+                            and pr.get("kind") == "FunctionTemplateDecl"
+                            and not any(isinstance(s, dict) and s.get("kind") == "FunctionDecl" for s in (pr.get("inner") or []))
+                        ):
+                            continue
+                        kept_in.append(pr)
+                    nd = {**nd, "inner": kept_in}
+                return nd
+
+            def _run_cost_helper(
+                metric_name: str,
+                extra_flags: list[str],
+                exec_env_in: dict[str, str],
+                *,
+                eff_block_dim_in: str | None = None,
+            ) -> dict[str, dict[str, Any]]:
                 """Run a fast auxiliary `faial-cost` pass (e.g. --warp-size 8/16 or --metric count) on the cached AST."""
-                h_args = ["--metric", metric_name, "-b", str(block_dim), "--json", *extra_flags]
+                h_args = ["--metric", metric_name, "-b", str(eff_block_dim_in or block_dim), "--json", *extra_flags]
+                if patched_faial:
+                    h_args.extend([
+                        f"--cu-to-json={cat_shim}",
+                        "--ignore-warp-ops",
+                        "--opaque-calls=skip-without-arrays",
+                        "--allow-ro-indirect-ptrs",
+                    ])
                 if metric_name == "bc":
                     h_args.append("--bc-delin")
                 if grid_dim:
@@ -362,6 +402,8 @@ def run_faial(
                         "-t", str(z3_timeout_ms),
                         "--json",
                     ]
+                    if patched_faial:
+                        tool_args.append("--allow-ro-indirect-ptrs")
                     if grid_dim:
                         tool_args.extend(["-g", str(grid_dim)])
                     if rules_path is not None:
@@ -383,6 +425,13 @@ def run_faial(
                         "-b", eff_block_dim,
                         "--json",
                     ]
+                    if patched_faial:
+                        tool_args.extend([
+                            f"--cu-to-json={cat_shim}",
+                            "--ignore-warp-ops",
+                            "--opaque-calls=skip-without-arrays",
+                            "--allow-ro-indirect-ptrs",
+                        ])
                     if m == "bc":
                         tool_args.append("--bc-delin")
                     if grid_dim:
@@ -437,31 +486,6 @@ def run_faial(
                             except Exception:
                                 base_ast = None
                             if isinstance(base_ast, dict):
-                                def _keep_only_bases(nd: Any, keep_set: set[str]) -> Any:
-                                    if not isinstance(nd, dict):
-                                        return nd
-                                    if "inner" in nd and isinstance(nd["inner"], list):
-                                        kept_in = []
-                                        for ch in nd["inner"]:
-                                            if (
-                                                isinstance(ch, dict)
-                                                and ch.get("kind") == "FunctionDecl"
-                                                and any(isinstance(a, dict) and a.get("kind") == "CUDAGlobalAttr" for a in (ch.get("inner") or []))
-                                            ):
-                                                nm = str(ch.get("name") or "")
-                                                if nm not in keep_set:
-                                                    continue
-                                            pr = _keep_only_bases(ch, keep_set)
-                                            if (
-                                                isinstance(pr, dict)
-                                                and pr.get("kind") == "FunctionTemplateDecl"
-                                                and not any(isinstance(s, dict) and s.get("kind") == "FunctionDecl" for s in (pr.get("inner") or []))
-                                            ):
-                                                continue
-                                            kept_in.append(pr)
-                                        nd = {**nd, "inner": kept_in}
-                                    return nd
-
                                 replacements: dict[str, dict[str, Any]] = {}
                                 for k_lb, base_names in reverify_by_lb.items():
                                     sub_ast = _keep_only_bases(base_ast, base_names)
@@ -738,6 +762,7 @@ def run_faial(
                             "approximate_index": int(k.get("approximate_index") or 0),
                             "total_index": int(k.get("total_index") or 0),
                             "total_loop": int(k.get("total_loop") or 0),
+                            "accesses": list(k.get("accesses") or []),
                         })
 
                     empty_kernels = (len(k_costs) == 0)
@@ -745,29 +770,39 @@ def run_faial(
                     cost_notes: list[str] = []
 
                     # Hardware sub-warp bank-conflict refinement for 16B (uint4, 4 quarter-warps of 8 threads)
-                    # and 8B (uint2, 2 half-warps of 16 threads) SMEM arrays. Default faial-cost --warp-size 32
-                    # models all 32 lanes as 4B words, emitting a false 4-way (3/access) or 2-way (1/access)
-                    # conflict on clean linear uint4/uint2 SMEM!
+                    # and 8B (uint2, 2 half-warps of 16 threads) SMEM arrays.
+                    # Our patched Docker `faial-cost` models 8B/16B SMEM natively in half/quarter-warps on the
+                    # primary pass (re-running `--warp-size 8/16` on top would double-divide!). Only record
+                    # hardware_warp_size metadata there, while preserving `--warp-size` fallback for unpatched
+                    # host `faial-cost` and raw-buffer `reinterpret_cast<uint4*>` (`wide_ptr_cast_bytes`).
                     if m == "bc" and base_clean:
+                        native_subwarp = patched_faial
                         need_ws: dict[int, list[dict[str, Any]]] = {}
                         mixed_probe: list[tuple[int, dict[str, Any]]] = []
                         for kc in k_costs:
                             if kc.get("error"):
                                 continue
+                            km = _lookup_kmeta(k_widths_tbl, kc["kernel"]) or {}
+                            sbytes = km.get("smem_bytes") or []
+                            wcasts = km.get("wide_ptr_cast_bytes") or []
+                            narrow_cast = bool(km.get("has_narrow_ptr_cast"))
+                            if native_subwarp:
+                                if sbytes == [16] and not narrow_cast:
+                                    kc["hardware_warp_size"] = 8
+                                    continue
+                                if sbytes == [8] and not narrow_cast:
+                                    kc["hardware_warp_size"] = 16
+                                    continue
                             has_nz = (kc.get("numeric_cost") is not None and kc["numeric_cost"] > 0) or (
                                 kc.get("numeric_cost") is None and bool(kc.get("total_cost"))
                             )
                             if not has_nz:
                                 continue
-                            km = _lookup_kmeta(k_widths_tbl, kc["kernel"]) or {}
-                            sbytes = km.get("smem_bytes") or []
-                            wcasts = km.get("wide_ptr_cast_bytes") or []
-                            narrow_cast = bool(km.get("has_narrow_ptr_cast"))
-                            if sbytes == [16] and not narrow_cast:
+                            if not native_subwarp and sbytes == [16] and not narrow_cast:
                                 need_ws.setdefault(8, []).append(kc)
-                            elif sbytes == [8] and not narrow_cast:
+                            elif not native_subwarp and sbytes == [8] and not narrow_cast:
                                 need_ws.setdefault(16, []).append(kc)
-                            elif (16 in sbytes or 8 in sbytes) and (len(sbytes) > 1 or narrow_cast):
+                            elif (not native_subwarp) and (16 in sbytes or 8 in sbytes) and (len(sbytes) > 1 or narrow_cast):
                                 ws_p = 8 if 16 in sbytes else 16
                                 mixed_probe.append((ws_p, kc))
                             elif sbytes and (16 in wcasts or 8 in wcasts):
@@ -776,7 +811,7 @@ def run_faial(
 
                         ws_cache: dict[int, dict[str, dict[str, Any]]] = {}
                         for ws_val, kc_list in need_ws.items():
-                            sub_map = _run_cost_helper("bc", ["--warp-size", str(ws_val)], exec_env)
+                            sub_map = _run_cost_helper("bc", ["--warp-size", str(ws_val)], exec_env, eff_block_dim_in=eff_block_dim)
                             ws_cache[ws_val] = sub_map
                             for kc in kc_list:
                                 hk = sub_map.get(kc["kernel"])
@@ -801,7 +836,7 @@ def run_faial(
 
                         for ws_p, kc in mixed_probe:
                             if ws_p not in ws_cache:
-                                ws_cache[ws_p] = _run_cost_helper("bc", ["--warp-size", str(ws_p)], exec_env)
+                                ws_cache[ws_p] = _run_cost_helper("bc", ["--warp-size", str(ws_p)], exec_env, eff_block_dim_in=eff_block_dim)
                             hk = ws_cache[ws_p].get(kc["kernel"])
                             if hk and not hk.get("error"):
                                 p_raw = str(hk.get("total_cost") if hk.get("total_cost") is not None else "").strip()
@@ -863,39 +898,111 @@ def run_faial(
                                 nonparam_vars.append(uv)
                         warns.append(w)
 
+                    # In multi-kernel files, isolate per-kernel nonparam warning counts so an unmodeled
+                    # `$read_*` warning in one kernel never masks a sibling kernel's proven exact BC or UA.
+                    per_kernel_nonparam: dict[str, int] = {}
+                    if nonparam_warn_count > 0 and len(k_costs) > 1 and base_clean:
+                        try:
+                            cost_base_ast = json.loads(json_path.read_text(encoding="utf-8"))
+                        except Exception:
+                            cost_base_ast = None
+                        if isinstance(cost_base_ast, dict):
+                            for kc in k_costs:
+                                if kc.get("error"):
+                                    continue
+                                kn_i = str(kc.get("kernel") or "")
+                                tc_i = kc.get("numeric_cost")
+                                if not kn_i or (tc_i is not None and tc_i <= 0):
+                                    per_kernel_nonparam[kn_i] = 0
+                                    continue
+                                if int(kc.get("approximate_index") or 0) > 0:
+                                    per_kernel_nonparam[kn_i] = nonparam_warn_count
+                                    continue
+                                base_nm = kn_i.split("<", 1)[0].split("::")[-1].strip()
+                                sub_ast = _keep_only_bases(cost_base_ast, {base_nm})
+                                sub_json = work_dir / f"ast_cost_iso_{m}_{abs(hash(kn_i)) & 0xFFFFFF}.json"
+                                sub_json.write_text(json.dumps(sub_ast), encoding="utf-8")
+                                sub_env = {**exec_env, "GD_PRECOMPUTED_JSON": str(sub_json)}
+                                try:
+                                    iso_p = _exec_faial_bin(bin_name, tool_args, env=sub_env, timeout=timeout_secs)
+                                    iso_comb = (iso_p.stdout or "") + "\n" + (iso_p.stderr or "")
+                                    iso_raw_w = [wm.group(0).strip() for wm in _FAIAL_WARN_RE.finditer(iso_comb)]
+                                    iso_np = 0
+                                    for iw in iso_raw_w:
+                                        if _FAIAL_COST_UNKNOWN_READ_RE.search(iw) or _FAIAL_COST_UNKNOWN_CALL_RE.search(iw):
+                                            iso_np += 1
+                                        else:
+                                            imuv = _FAIAL_COST_UNDEF_VAR_RE.search(iw)
+                                            if imuv:
+                                                iuv = imuv.group(1)
+                                                if iuv.startswith("@") or re.fullmatch(r"u\d+", iuv) or (bool(k_params) and iuv not in k_params):
+                                                    iso_np += 1
+                                    per_kernel_nonparam[kn_i] = iso_np
+                                except Exception:
+                                    per_kernel_nonparam[kn_i] = nonparam_warn_count
+
                     # Recompute numeric/symbolic/exact BC summaries after hardware vector-SMEM refinement.
                     max_numeric_cost: int | None = None
                     symbolic_nonzero_kernels: list[str] = []
                     exact_bc_nonzero_kernels: list[dict[str, Any]] = []
                     approx_only_bc_kernels: list[str] = []
+                    data_dep_bc_notes: list[str] = []
                     for kc in k_costs:
                         if kc.get("error"):
                             continue
                         tc_int = kc.get("numeric_cost")
                         tc_raw = str(kc.get("total_cost") or "")
-                        approx_idx = max(int(kc.get("approximate_index") or 0), nonparam_warn_count)
+                        k_np = per_kernel_nonparam.get(kc["kernel"], nonparam_warn_count)
+                        approx_idx = max(int(kc.get("approximate_index") or 0), k_np)
                         tot_loop = int(kc.get("total_loop") or 0)
+                        accs = [a for a in (kc.get("accesses") or []) if isinstance(a, dict)]
+                        exact_acc_hits = sorted(
+                            [a for a in accs if a.get("exact") and isinstance(a.get("cost"), int) and a["cost"] > 0],
+                            key=lambda a: (-int(a.get("cost") or 0), int(a.get("line") or 0)),
+                        )
+                        data_dep_hits = [a for a in accs if a.get("data_dependent") and not a.get("exact")]
+                        if exact_acc_hits:
+                            kc["exact_bc_accesses"] = exact_acc_hits
+                        if data_dep_hits:
+                            kc["data_dependent_accesses"] = data_dep_hits
+                            if m == "bc":
+                                dd_lbl = ", ".join(
+                                    f"{a.get('array', '?')}@{a.get('file', '?')}:{a.get('line', 0)}({a.get('mode', '?')},{a.get('access_bytes', 4)}B)"
+                                    for a in data_dep_hits[:4]
+                                )
+                                data_dep_bc_notes.append(f"{kc['kernel']}: {dd_lbl}")
                         if tc_int is not None:
                             max_numeric_cost = tc_int if max_numeric_cost is None else max(max_numeric_cost, tc_int)
                             if m == "bc" and tc_int > 0:
-                                # When faial-cost cannot simulate a data-dependent SMEM index (e.g. LUT read, __popc,
-                                # or bitshift loop var), it substitutes worst-case 31 conflicts per unmodeled access
-                                # (and leaves `approximate_index == 0` in JSON). Only flag proven exact conflicts!
-                                is_sim_fallback = approx_idx > 0 and (
-                                    (tot_loop == 0 and tc_int <= 31 * approx_idx)
-                                    or (tot_loop > 0 and (tc_int % 31 == 0 or nonparam_warn_count > 0))
-                                )
-                                if not is_sim_fallback:
+                                if exact_acc_hits:
+                                    # Per-access breakdown proves at least one deterministic bank conflict
+                                    # even when another access in the same kernel is data-dependent.
                                     exact_bc_nonzero_kernels.append(kc)
                                 else:
-                                    approx_only_bc_kernels.append(f"{kc['kernel']}={tc_int}(unmodeled={approx_idx})")
+                                    # When faial-cost cannot simulate a data-dependent SMEM index (e.g. LUT read,
+                                    # __popc, or bitshift loop var), it substitutes worst-case 31 per unmodeled access.
+                                    is_sim_fallback = approx_idx > 0 and (
+                                        (tot_loop == 0 and tc_int <= 31 * approx_idx)
+                                        or (tot_loop > 0 and (tc_int % 31 == 0 or k_np > 0))
+                                    )
+                                    if not is_sim_fallback:
+                                        exact_bc_nonzero_kernels.append(kc)
+                                    else:
+                                        approx_only_bc_kernels.append(f"{kc['kernel']}={tc_int}(unmodeled={approx_idx})")
                         elif tc_raw:
                             symbolic_nonzero_kernels.append(f"{kc['kernel']}={tc_raw[:64]}")
                             if m == "bc":
-                                if approx_idx == 0:
+                                if exact_acc_hits or approx_idx == 0:
                                     exact_bc_nonzero_kernels.append(kc)
                                 else:
                                     approx_only_bc_kernels.append(f"{kc['kernel']}={tc_raw[:48]}(unmodeled={approx_idx})")
+                    if data_dep_bc_notes:
+                        note_dd = (
+                            f"COST[bc] data-dependent SMEM gather(s) (potential runtime bank conflicts): {'; '.join(data_dep_bc_notes[:4])}"
+                        )
+                        cost_notes.append(note_dd)
+                        if note_dd not in all_notes:
+                            all_notes.append(note_dd)
 
                     # Global coalescing (UA / UA-SAT) over-fetch analysis:
                     # For element width W in {1,2,4,8,16}B, 100% coalesced 32-thread warp = W 32B sectors/access.
@@ -906,7 +1013,8 @@ def run_faial(
                             if kc.get("error"):
                                 continue
                             tc_int = kc.get("numeric_cost")
-                            approx_idx = max(int(kc.get("approximate_index") or 0), nonparam_warn_count)
+                            k_np = per_kernel_nonparam.get(kc["kernel"], nonparam_warn_count)
+                            approx_idx = max(int(kc.get("approximate_index") or 0), k_np)
                             tot_idx = int(kc.get("total_index") or 0)
                             tot_loop = int(kc.get("total_loop") or 0)
                             if tc_int is None or tc_int <= 0 or approx_idx > 0:
@@ -917,7 +1025,7 @@ def run_faial(
                                 denom = tot_idx
                             elif tot_loop > 0 and int(km.get("smem_decl_count") or 0) == 0:
                                 if count_map is None:
-                                    count_map = _run_cost_helper("count", [], exec_env)
+                                    count_map = _run_cost_helper("count", [], exec_env, eff_block_dim_in=eff_block_dim)
                                 ck = count_map.get(kc["kernel"])
                                 c_raw = str(ck.get("total_cost") or "").strip() if ck else ""
                                 if re.fullmatch(r"\d+", c_raw) and int(c_raw) > 0:
@@ -965,9 +1073,17 @@ def run_faial(
                         failures.extend(f"FAIAL_COST_{m.upper()}_KERNEL_ERROR: {ke}" for ke in k_errs[:5])
                     elif m == "bc" and exact_bc_nonzero_kernels and not warns:
                         for ek in exact_bc_nonzero_kernels[:6]:
+                            exact_hits = ek.get("exact_bc_accesses") or []
+                            loc_detail = ""
+                            if exact_hits:
+                                loc_detail = " at " + ", ".join(
+                                    f"{a.get('array', '?')}@{a.get('file', '?')}:{a.get('line', 0)}"
+                                    f"({a.get('mode', '?')},{a.get('access_bytes', 4)}B)={a.get('cost')}"
+                                    for a in exact_hits[:4]
+                                )
                             cw = (
                                 f"FAIAL_COST_BC_NONZERO: {ek['kernel']} has proven exact bank conflicts "
-                                f"(cost={ek['total_cost']}) -> add XOR swizzle or +4B/+16B SMEM padding "
+                                f"(cost={ek['total_cost']}{loc_detail}) -> add XOR swizzle or +4B/+16B SMEM padding "
                                 "(or verify 0 excessive wavefronts via `ncu` `sass-conflicts`). "
                                 "See KB recipe `smem-xor-swizzle-faial-bc-and-cost-proof`."
                             )

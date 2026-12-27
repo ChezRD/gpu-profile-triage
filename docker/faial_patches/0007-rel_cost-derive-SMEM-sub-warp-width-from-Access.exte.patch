@@ -1,0 +1,173 @@
+From b5676e383cd897f5d9925615a30c2a397c5ee106 Mon Sep 17 00:00:00 2001
+From: Evgeny ChezRD Rumiantcev <chezrd@gmail.com>
+Date: Sun, 27 Dec 2026 14:42:24 +0300
+Subject: [PATCH 7/9] rel_cost: derive SMEM sub-warp width from
+ Access.extent_bytes
+
+Use Access.extent_bytes (the dereferenced lvalue byte width after casts
+and struct member projections) instead of only the declared array cell
+size in Linearize_index.linearize_with_width.
+
+Fixes false-positive bank conflicts and miscomputed conflict counts on
+reinterpret_cast<uint4*>/float4* views over __shared__ uint8_t/uint32_t/float
+buffers, extern __shared__ dynamic slices, and __shared__ structs, while
+correctly distinguishing 16B vector accesses (sm.A[tid]) from 4B scalar
+field reads (sm.A[tid].x).
+
+Adds 6 end-to-end CUDA fixtures in examples/bc/ verified against sm_89
+Nsight Compute hardware counters.
+---
+ examples/bc/smem-extern-u8-uint4-conflict8.cu    | 11 +++++++++++
+ examples/bc/smem-reinterp-float4-pad8.cu         | 10 ++++++++++
+ examples/bc/smem-reinterp-uint4-clean.cu         | 11 +++++++++++
+ examples/bc/smem-reinterp-uint8-swizzle-clean.cu | 11 +++++++++++
+ examples/bc/smem-struct-uint4-clean.cu           | 13 +++++++++++++
+ examples/bc/smem-struct-uint4-field-conflict4.cu | 12 ++++++++++++
+ examples/bc/test.ml                              |  6 ++++++
+ rel_cost/lib/linearize_index.ml                  |  3 ++-
+ 8 files changed, 76 insertions(+), 1 deletion(-)
+ create mode 100644 examples/bc/smem-extern-u8-uint4-conflict8.cu
+ create mode 100644 examples/bc/smem-reinterp-float4-pad8.cu
+ create mode 100644 examples/bc/smem-reinterp-uint4-clean.cu
+ create mode 100644 examples/bc/smem-reinterp-uint8-swizzle-clean.cu
+ create mode 100644 examples/bc/smem-struct-uint4-clean.cu
+ create mode 100644 examples/bc/smem-struct-uint4-field-conflict4.cu
+
+diff --git a/examples/bc/smem-extern-u8-uint4-conflict8.cu b/examples/bc/smem-extern-u8-uint4-conflict8.cu
+new file mode 100644
+index 0000000..61851ad
+--- /dev/null
++++ b/examples/bc/smem-extern-u8-uint4-conflict8.cu
+@@ -0,0 +1,11 @@
++// extern __shared__ uint8_t accessed via uint4* at stride-8 (32 words):
++// 8-way per quarter-warp (4 x 7 = 28 per access -> 56 total for store + load).
++#include <stdint.h>
++__global__ void k(const uint4 *in, uint4 *out) {
++  extern __shared__ uint8_t sm_raw[];
++  uint4 *s4 = reinterpret_cast<uint4 *>(sm_raw);
++  int tid = threadIdx.x;
++  s4[tid * 8] = in[tid];
++  __syncthreads();
++  out[tid] = s4[tid * 8];
++}
+diff --git a/examples/bc/smem-reinterp-float4-pad8.cu b/examples/bc/smem-reinterp-float4-pad8.cu
+new file mode 100644
+index 0000000..e6e4ccd
+--- /dev/null
++++ b/examples/bc/smem-reinterp-float4-pad8.cu
+@@ -0,0 +1,10 @@
++// float sm[16][128+8] (+32B pad) accessed via float4 across 8 rows:
++// 2-way conflict per quarter-warp (4 quarter-warps x 1 = 4 per access -> 8 total).
++__global__ void k(const float4 *in, float4 *out) {
++  __shared__ float sm[16][128 + 8];
++  int tid = threadIdx.x;
++  int r = tid & 7, c = tid >> 3;
++  reinterpret_cast<float4 *>(&sm[r][c * 4])[0] = in[tid];
++  __syncthreads();
++  out[tid] = reinterpret_cast<float4 *>(&sm[r][c * 4])[0];
++}
+diff --git a/examples/bc/smem-reinterp-uint4-clean.cu b/examples/bc/smem-reinterp-uint4-clean.cu
+new file mode 100644
+index 0000000..777bac5
+--- /dev/null
++++ b/examples/bc/smem-reinterp-uint4-clean.cu
+@@ -0,0 +1,11 @@
++// 16B uint4 view over __shared__ uint32_t with stride-12 uint4 (48 words):
++// 4 quarter-warps x 8 lanes x 4 banks -> 0 bank conflicts.
++#include <stdint.h>
++__global__ void k(const uint4 *in, uint4 *out) {
++  __shared__ uint32_t sm[4 * 48];
++  int tid = threadIdx.x;
++  uint4 *s4 = reinterpret_cast<uint4 *>(sm);
++  s4[(tid >> 3) * 12 + (tid & 7)] = in[tid];
++  __syncthreads();
++  out[tid] = s4[(tid >> 3) * 12 + (tid & 7)];
++}
+diff --git a/examples/bc/smem-reinterp-uint8-swizzle-clean.cu b/examples/bc/smem-reinterp-uint8-swizzle-clean.cu
+new file mode 100644
+index 0000000..eaf077e
+--- /dev/null
++++ b/examples/bc/smem-reinterp-uint8-swizzle-clean.cu
+@@ -0,0 +1,11 @@
++// 16B uint4 view over __shared__ uint8_t with Swizzle<3,4,3> byte offsets -> 0 BC.
++#include <stdint.h>
++__global__ void k(const uint4 *in, uint4 *out) {
++  __shared__ uint8_t sm[64 * 128];
++  int tid = threadIdx.x;
++  int r = tid >> 3, c = tid & 7;
++  int off = r * 128 + ((c ^ (r & 7)) << 4);
++  *reinterpret_cast<uint4 *>(sm + off) = in[tid];
++  __syncthreads();
++  out[tid] = *reinterpret_cast<uint4 *>(sm + off);
++}
+diff --git a/examples/bc/smem-struct-uint4-clean.cu b/examples/bc/smem-struct-uint4-clean.cu
+new file mode 100644
+index 0000000..a98588f
+--- /dev/null
++++ b/examples/bc/smem-struct-uint4-clean.cu
+@@ -0,0 +1,13 @@
++// __shared__ struct with full 16B uint4 load/store + padded float matrix -> 0 BC.
++struct SmemBuf { uint4 A[64]; float C[32][33]; };
++__global__ void k(const uint4 *in, uint4 *out4, float *out) {
++  __shared__ SmemBuf sm;
++  int tid = threadIdx.x;
++  sm.A[tid] = in[tid];
++  __syncthreads();
++  uint4 v = sm.A[tid];
++  sm.C[tid][0] = (float)v.x;
++  __syncthreads();
++  out4[tid] = v;
++  out[tid] = sm.C[0][tid];
++}
+diff --git a/examples/bc/smem-struct-uint4-field-conflict4.cu b/examples/bc/smem-struct-uint4-field-conflict4.cu
+new file mode 100644
+index 0000000..884ab9b
+--- /dev/null
++++ b/examples/bc/smem-struct-uint4-field-conflict4.cu
+@@ -0,0 +1,12 @@
++// __shared__ struct: 16B store sm.A[tid] is 0 BC (quarter-warp), while 4B scalar
++// field read sm.A[tid].x is stride-4 words across 32 lanes -> exact 4-way (cost=3).
++struct SmemBuf { uint4 A[64]; float C[32][33]; };
++__global__ void k(const uint4 *in, float *out) {
++  __shared__ SmemBuf sm;
++  int tid = threadIdx.x;
++  sm.A[tid] = in[tid];
++  __syncthreads();
++  sm.C[tid][0] = (float)sm.A[tid].x;
++  __syncthreads();
++  out[tid] = sm.C[0][tid];
++}
+diff --git a/examples/bc/test.ml b/examples/bc/test.ml
+index 9e54d36..ecedae8 100644
+--- a/examples/bc/test.ml
++++ b/examples/bc/test.ml
+@@ -36,6 +36,12 @@ let bc_tests =
+     ("smem-uint4-broadcast.cu", [ "--blockDim=32" ], "0");
+     ("smem-uint2-stride1.cu", [ "--blockDim=32" ], "0");
+     ("smem-uint2-stride2.cu", [ "--blockDim=32" ], "2");
++    ("smem-reinterp-uint4-clean.cu", [ "--blockDim=32" ], "0");
++    ("smem-reinterp-uint8-swizzle-clean.cu", [ "--blockDim=32" ], "0");
++    ("smem-reinterp-float4-pad8.cu", [ "--blockDim=32" ], "8");
++    ("smem-extern-u8-uint4-conflict8.cu", [ "--blockDim=32" ], "56");
++    ("smem-struct-uint4-clean.cu", [ "--blockDim=32" ], "0");
++    ("smem-struct-uint4-field-conflict4.cu", [ "--blockDim=32" ], "3");
+     ("32tid.cu", [ "--blockDim=1024"; "--gridDim=1" ], "31");
+     (* [m] is all ones, so C's unsigned shift [m >> 60] is 15 and the stride
+        is 16: two banks, sixteen threads each, which is 32tid's neighbour
+diff --git a/rel_cost/lib/linearize_index.ml b/rel_cost/lib/linearize_index.ml
+index d502df3..8c5c8c4 100644
+--- a/rel_cost/lib/linearize_index.ml
++++ b/rel_cost/lib/linearize_index.ml
+@@ -35,7 +35,8 @@ let linearize_with_width (cfg : Config.t) (mem : Array.t Variable.Map.t) :
+     let* bytes = Addr.byte_offset (Access.addr a) in
+     if Variable.Map.find array mem |> Array.is_shared then
+       let idx = Exp.n_div bytes (Exp.Num cfg.bytes_per_word) in
+-      let words_per_access = max 1 (s / cfg.bytes_per_word) in
++      let access_bytes = Option.value ~default:s (Access.extent_bytes a) in
++      let words_per_access = max 1 (access_bytes / cfg.bytes_per_word) in
+       Ok (Constfold.n_opt idx, words_per_access)
+     else Ok (Constfold.n_opt bytes, 1)
+ 
+-- 
+2.56.1
+

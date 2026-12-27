@@ -63,8 +63,8 @@ MANAGED_IMAGES: dict[str, ManagedImageSpec] = {
         target="faial",
         default_tag=FAIAL_DOCKER_IMAGE_DEFAULT,
         dockerfile="Dockerfile.faial",
-        extra_hash_paths=("faial_shims",),
-        description="Faial static DRF/BC/UA analyzer with comprehensive CUDA 12.x/13.x intrinsic shims",
+        extra_hash_paths=("faial_shims", "faial_patches"),
+        description="Patched Faial static DRF/BC/UA/Sync analyzer with subwarp 8B/16B BC, bitwise ranges, RO indirect ptrs, and CUDA 12.x/13.x shims",
     ),
     "cuda-legacy": ManagedImageSpec(
         target="cuda-legacy",
@@ -334,10 +334,10 @@ def reap_stale_containers(
             # Compare running pool containers against the currently built image's context SHA
             # (fallback to local context SHA only when image label is missing) so editing a shim
             # before running `docker build` does not cause infinite pool teardown/respawn churn.
-            img_info = inspect_docker_image(MANAGED_IMAGES[t]["default_tag"])
+            img_info = inspect_docker_image(MANAGED_IMAGES[t].default_tag)
             img_sha = (img_info or {}).get("context_sha256")
             expected_shas[t] = str(img_sha) if img_sha else compute_context_sha(t, docker_dir=docker_dir)
-        except Exception:
+        except (RuntimeError, OSError):
             pass
 
     removed: list[str] = []
@@ -594,6 +594,7 @@ class DockerExecSession:
         ro_roots: list[Path],
         lock_cm: Any = None,
         owns_container: bool = False,
+        is_managed_image: bool | None = None,
     ) -> None:
         self.target = target
         self.image = image
@@ -606,6 +607,11 @@ class DockerExecSession:
         self.ro_roots = ro_roots
         self._lock_cm = lock_cm
         self._owns_container = owns_container
+        self.is_managed_image = (
+            bool(is_managed_image)
+            if is_managed_image is not None
+            else (target in MANAGED_IMAGES and image == MANAGED_IMAGES[target].default_tag)
+        )
         self._closed = False
         self._prev_int: Any = None
         self._prev_term: Any = None
@@ -641,6 +647,10 @@ class DockerExecSession:
         if self._closed:
             return
         self._closed = True
+        try:
+            atexit.unregister(self.close)
+        except Exception:
+            pass
         try:
             if self._owns_container and self.container_id:
                 remove_container_force(self.container_id)
@@ -798,6 +808,7 @@ class DockerExecSession:
             "role": self.role,
             "container_id": self.container_id[:12] if self.container_id else None,
             "container_reused": self.container_reused,
+            "is_managed_image": self.is_managed_image,
             "mounted_roots": [str(p) for p in self.mounted_roots],
         }
 

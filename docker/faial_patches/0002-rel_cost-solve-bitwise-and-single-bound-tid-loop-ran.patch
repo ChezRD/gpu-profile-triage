@@ -1,0 +1,401 @@
+From fa2455c6c938ac9021d94db1e9d949abd5508662 Mon Sep 17 00:00:00 2001
+From: Evgeny ChezRD Rumiantcev <chezrd@gmail.com>
+Date: Sun, 27 Dec 2026 13:39:32 +0300
+Subject: [PATCH 2/6] rel_cost: solve bitwise and single-bound tid loop ranges
+ in Uniform_range
+
+Add concrete tid evaluation for bitwise and conditional loop bounds
+(&, |, ^, <<, >>, ?:) in Uniform_range, optimize only the tid-dependent
+bound when the opposite bound is warp-uniform (e.g. global reads or
+symbolic parameters), and fall back from IntGen to Bv64Gen on
+Gen_z3.Not_implemented.
+
+Adds OCaml unit tests in rel_cost/test/test_metric_analysis.ml and end-to-end
+CUDA fixtures in examples/bc/.
+
+diff --git a/examples/bc/loops-1-tid-read-ub.cu b/examples/bc/loops-1-tid-read-ub.cu
+new file mode 100644
+index 0000000..1ce175d
+--- /dev/null
++++ b/examples/bc/loops-1-tid-read-ub.cu
+@@ -0,0 +1,9 @@
++// Bitwise threadIdx.x lower bound paired with a warp-uniform global read
++// upper bound and a 2-way conflict inside the loop body.
++__global__ void k(const int *counts) {
++  __shared__ int s[1024];
++  int limit = counts[blockIdx.x];
++  for (int i = (threadIdx.x & 7); i < limit; i += 8) {
++    s[threadIdx.x * 2] = i;
++  }
++}
+diff --git a/examples/bc/loops-1-tid-xor.cu b/examples/bc/loops-1-tid-xor.cu
+new file mode 100644
+index 0000000..c56ea22
+--- /dev/null
++++ b/examples/bc/loops-1-tid-xor.cu
+@@ -0,0 +1,8 @@
++// Bitwise XOR on threadIdx.x in a loop bound with a 2-way SMEM conflict.
++__global__ void k(int n) {
++  __shared__ int s[1024];
++  int start = (threadIdx.x ^ 1) & 7;
++  for (int i = start; i < n; i += 8) {
++    s[threadIdx.x * 2] = i;
++  }
++}
+diff --git a/examples/bc/test.ml b/examples/bc/test.ml
+index 6ca50a2..a7b0cd7 100644
+--- a/examples/bc/test.ml
++++ b/examples/bc/test.ml
+@@ -65,6 +65,8 @@ let bc_tests =
+     ("loops-1-pow-unknown-bound.cu", [ "-p"; "n=1025" ], "10");
+     ("loops-1-rsh.cu", [], "9");
+     (* tid in the lower bound *)
++    ("loops-1-tid-xor.cu", [ "--blockDim=32" ], "Σ_{i | 0 ≤ i ≤ ⌊(n - 1) / 8⌋} 1");
++    ("loops-1-tid-read-ub.cu", [ "--blockDim=32" ], "Σ_{i | 0 ≤ i ≤ ⌊($read_counts - 1) / 8⌋} 1");
+     ("loops-1-tid-lb.cu", [], "1024");
+     (* tid in the upper bound *)
+     ("loops-1-tid-ub.cu", [ "--blockDim=32" ], "31");
+diff --git a/rel_cost/lib/uniform_range.ml b/rel_cost/lib/uniform_range.ml
+index 224e997..799c7a3 100644
+--- a/rel_cost/lib/uniform_range.ml
++++ b/rel_cost/lib/uniform_range.ml
+@@ -2,10 +2,107 @@ open Protocols
+ 
+ type t = Maximize | Minimize
+ 
++let flip : t -> t = function Maximize -> Minimize | Minimize -> Maximize
++
++(* Concrete scalar evaluator over a single (tx, ty, tz) lane.
++   Handles all bitwise operators (&, |, ^, <<, >>), modulo, division,
++   and ternary conditionals directly without invoking Z3. *)
++let eval_over_tids (strategy : t) (block_dim : Dim3.t) (e : Exp.nexp) :
++    (Variable.t * Exp.nexp) list option =
++  let fvs = Exp.n_free_names e Variable.Set.empty in
++  let total = block_dim.x * block_dim.y * block_dim.z in
++  if
++    total <= 0 || total > 2048
++    || not (Variable.Set.subset fvs Variable.tid_set)
++  then None
++  else
++    let rec eval_n tx ty tz (n : Exp.nexp) : int option =
++      let ( let* ) = Option.bind in
++      match n with
++      | Exp.Num k -> Some k
++      | Exp.Var x ->
++          if Variable.equal x Variable.tid_x then Some tx
++          else if Variable.equal x Variable.tid_y then Some ty
++          else if Variable.equal x Variable.tid_z then Some tz
++          else None
++      | Exp.Unary (o, a) ->
++          let* v = eval_n tx ty tz a in
++          Some (N_unary.eval o v)
++      | Exp.Binary (o, a, b) -> (
++          let* v1 = eval_n tx ty tz a in
++          let* v2 = eval_n tx ty tz b in
++          try Some (N_binary.eval o v1 v2) with
++          | Division_by_zero | N_binary.Unknown_width
++          | N_binary.Shift_amount_out_of_range ->
++              None)
++      | Exp.NIf (c, a, b) ->
++          let* cond = eval_b tx ty tz c in
++          eval_n tx ty tz (if cond then a else b)
++      | Exp.CastInt b ->
++          let* v = eval_b tx ty tz b in
++          Some (if v then 1 else 0)
++      | Exp.Convert c -> eval_n tx ty tz c.arg
++      | Exp.NCall _ | Exp.ReadResult _ -> None
++    and eval_b tx ty tz (b : Exp.bexp) : bool option =
++      let ( let* ) = Option.bind in
++      match b with
++      | Exp.Bool v -> Some v
++      | Exp.CastBool (Exp.CastInt e) -> eval_b tx ty tz e
++      | Exp.CastBool n ->
++          let* v = eval_n tx ty tz n in
++          Some (v <> 0)
++      | Exp.NRel (o, a, b) ->
++          let* v1 = eval_n tx ty tz a in
++          let* v2 = eval_n tx ty tz b in
++          Some (N_rel.eval o v1 v2)
++      | Exp.BRel (o, a, b) ->
++          let* v1 = eval_b tx ty tz a in
++          let* v2 = eval_b tx ty tz b in
++          Some (B_rel.eval o v1 v2)
++      | Exp.BNot a ->
++          let* v = eval_b tx ty tz a in
++          Some (not v)
++      | Exp.Pred _ | Exp.Distinct _ | Exp.AtomicResult _ | Exp.IsThreadUnif _ ->
++          None
++    in
++    let best = ref None in
++    let failed = ref false in
++    for tz = 0 to block_dim.z - 1 do
++      for ty = 0 to block_dim.y - 1 do
++        for tx = 0 to block_dim.x - 1 do
++          if not !failed then
++            match eval_n tx ty tz e with
++            | None -> failed := true
++            | Some v -> (
++                match !best with
++                | None -> best := Some (v, tx, ty, tz)
++                | Some (bv, _, _, _) ->
++                    let better =
++                      match strategy with
++                      | Maximize -> v > bv
++                      | Minimize -> v < bv
++                    in
++                    if better then best := Some (v, tx, ty, tz))
++        done
++      done
++    done;
++    if !failed then None
++    else
++      match !best with
++      | None -> None
++      | Some (_, tx, ty, tz) ->
++          Some
++            [
++              (Variable.tid_x, Exp.Num tx);
++              (Variable.tid_y, Exp.Num ty);
++              (Variable.tid_z, Exp.Num tz);
++            ]
++
+ (*
+-  Maximizes the given expression, and replaces tids by concrete values.
++  Maximizes or minimizes the given expression via Z3, trying IntGen first
++  and falling back to Bv64Gen on bitwise operators (Not_implemented).
+   *)
+-let optimize ?(timeout = 100) (strategy : t) (block_dim : Dim3.t)
++let optimize_z3 ~use_bv ?(timeout = 100) (strategy : t) (block_dim : Dim3.t)
+     (pre : Exp.bexp) (n : Exp.nexp) : (Variable.t * Exp.nexp) list option =
+   let open Exp in
+   let solve (opt : Z3.Optimize.optimize) (lb : Z3.Expr.expr) :
+@@ -21,9 +118,16 @@ let optimize ?(timeout = 100) (strategy : t) (block_dim : Dim3.t)
+   in
+   let open Z3 in
+   let ctx = mk_context [ ("timeout", string_of_int timeout) ] in
+-  let b_to_expr = Gen_z3.IntGen.b_to_expr ctx in
+-  let n_to_expr = Gen_z3.IntGen.n_to_expr ctx in
+-  let parse_num = Gen_z3.IntGen.parse_num in
++  let b_to_expr, n_to_expr, parse_num =
++    if use_bv then
++      ( Gen_z3.Bv64Gen.b_to_expr ctx,
++        Gen_z3.Bv64Gen.n_to_expr ctx,
++        Gen_z3.Bv64Gen.parse_num )
++    else
++      ( Gen_z3.IntGen.b_to_expr ctx,
++        Gen_z3.IntGen.n_to_expr ctx,
++        Gen_z3.IntGen.parse_num )
++  in
+   let x = Var (Variable.from_name "?max") in
+   let restrict tid tid_count =
+     let lhs = n_ge (Var tid) (Num 0) in
+@@ -31,57 +135,56 @@ let optimize ?(timeout = 100) (strategy : t) (block_dim : Dim3.t)
+     Formula.make (b_and lhs rhs)
+   in
+   let opt = Optimize.mk_opt ctx in
+-  let asserts =
+-    List.map b_to_expr
+-    [
+-      (*
+-        Bit-vector maximization has no notion of signedness.
+-        The following constrain guarantees that the goal being maximized
+-        is a signed-positive number.
+-
+-        https://stackoverflow.com/questions/64484347/
+-      *)
+-      Formula.make (n_ge x (Num 0));
+-      Formula.make (n_eq x n);
+-      Formula.make pre;
+-      restrict Variable.tid_x block_dim.x;
+-      restrict Variable.tid_y block_dim.y;
+-      restrict Variable.tid_z block_dim.z;
+-    ]
+-  in
+-  Optimize.add opt asserts;
+-  solve opt (n_to_expr x)
+-  |> Option.map (fun m ->
+-      (* Go through all declarations of the model *)
+-      Model.get_const_decls m
+-      |> List.map (fun d ->
+-          (* Convert the declaration to a variable *)
+-          let tid : Variable.t =
+-            d |> FuncDecl.get_name |> Symbol.get_string |> Variable.from_name
+-          in
+-          (d, tid))
+-      (* Only keep tids *)
+-      |> List.filter (fun (_, tid) -> Variable.is_tid tid)
+-      (* Evaluate the value *)
+-      |> List.filter_map (fun (d, tid) ->
+-          (* Replace each tid by the value in the model *)
+-          (* Variables in the model are actually functions with
+-        0 args, so we create a function call *)
+-          (* We then evaluate the function call *)
+-          Model.eval m (FuncDecl.apply d []) true
+-          |> Option.map (fun tid_val -> (tid, tid_val)))
+-      |> List.filter_map (fun (tid, tid_val) ->
+-          (* Try to cast tid to an integer and then substitute *)
+-          (* Try to cast a value to a string, if we fail, return None *)
+-          try
+-            let tid_val : int =
+-              Expr.to_string tid_val |> parse_num |> int_of_string
++  try
++    let asserts =
++      List.map b_to_expr
++        [
++          Formula.make (n_ge x (Num 0));
++          Formula.make (n_eq x n);
++          Formula.make pre;
++          restrict Variable.tid_x block_dim.x;
++          restrict Variable.tid_y block_dim.y;
++          restrict Variable.tid_z block_dim.z;
++        ]
++    in
++    Optimize.add opt asserts;
++    solve opt (n_to_expr x)
++    |> Option.map (fun m ->
++        Model.get_const_decls m
++        |> List.map (fun d ->
++            let tid : Variable.t =
++              d |> FuncDecl.get_name |> Symbol.get_string |> Variable.from_name
+             in
+-            Some (tid, Num tid_val)
+-          with Failure _ -> None))
++            (d, tid))
++        |> List.filter (fun (_, tid) -> Variable.is_tid tid)
++        |> List.filter_map (fun (d, tid) ->
++            Model.eval m (FuncDecl.apply d []) true
++            |> Option.map (fun tid_val -> (tid, tid_val)))
++        |> List.filter_map (fun (tid, tid_val) ->
++            try
++              let tid_val : int =
++                Expr.to_string tid_val |> parse_num |> int_of_string
++              in
++              Some (tid, Num tid_val)
++            with Failure _ -> None))
++  with Gen_z3.Not_implemented _ -> None
++
++let optimize ?(timeout = 100) (strategy : t) (block_dim : Dim3.t)
++    (pre : Exp.bexp) (n : Exp.nexp) : (Variable.t * Exp.nexp) list option =
++  match eval_over_tids strategy block_dim n with
++  | Some _ as r -> r
++  | None -> (
++      match optimize_z3 ~use_bv:false ~timeout strategy block_dim pre n with
++      | Some _ as r -> r
++      | None ->
++          optimize_z3 ~use_bv:true ~timeout:(max timeout 500) strategy block_dim
++            pre n)
+ 
+ (*
+   Given a range, makes that range uniform according to tids.
++  When only one bound depends on tids (e.g., lower = tid >> 5 while upper
++  contains uniform reads/params), optimize only the tid-dependent bound so
++  uniform symbolic terms / reads in the other bound never block solving.
+   *)
+ let uniform (strategy : t) (params : Params.t) (block_dim : Dim3.t)
+     (r : Range.t) : Range.t option =
+@@ -92,9 +195,18 @@ let uniform (strategy : t) (params : Params.t) (block_dim : Dim3.t)
+     let r_subst (r : Range.t) : (Variable.t * Exp.nexp) list -> Range.t =
+       List.fold_left (fun r (k, v) -> Subst.ReplacePair.r_subst (k, v) r) r
+     in
+-    match
+-      optimize strategy block_dim pre (n_minus r.upper_bound r.lower_bound)
+-    with
++    let lo_has_tid =
++      Variable.contains_tids (Exp.n_free_names r.lower_bound Variable.Set.empty)
++    in
++    let hi_has_tid =
++      Variable.contains_tids (Exp.n_free_names r.upper_bound Variable.Set.empty)
++    in
++    let eff_strategy, target_exp =
++      if lo_has_tid && not hi_has_tid then (flip strategy, r.lower_bound)
++      else if hi_has_tid && not lo_has_tid then (strategy, r.upper_bound)
++      else (strategy, n_minus r.upper_bound r.lower_bound)
++    in
++    match optimize eff_strategy block_dim pre target_exp with
+     | None -> None
+     | Some v ->
+         let r' = r_subst r v in
+diff --git a/rel_cost/test/test_metric_analysis.ml b/rel_cost/test/test_metric_analysis.ml
+index dfcd00d..fc40ac3 100644
+--- a/rel_cost/test/test_metric_analysis.ml
++++ b/rel_cost/test/test_metric_analysis.ml
+@@ -709,6 +709,76 @@ let tests : unit Alcotest.test_case list =
+        in
+        Alcotest.(check int) "uint2 linear 2*tx" 0 (run8 (n_mult (Num 2) tx));
+        Alcotest.(check int) "uint2 16-way conflict" 30 (run8 (n_mult (Num 32) tx)));
++    ("uniform_range: bitwise tid lower bound with symbolic/read upper bound",
++     `Quick,
++     fun () ->
++       let open Exp in
++       let tx = Var Variable.tid_x in
++       let max_seq = Var (Variable.from_name "max_seq") in
++       let pos_read =
++         ReadResult
++           {
++             array = Variable.from_name "pos_ptr";
++             args = [ Num 0 ];
++             version = 0;
++             ty = None;
++           }
++       in
++       let upper =
++         n_minus
++           (NIf
++              ( n_lt max_seq (n_plus (Num 1) pos_read),
++                max_seq,
++                n_plus (Num 1) pos_read ))
++           (Num 1)
++       in
++       let lower_shr = Binary (N_binary.RightShift Signedness.Signed, tx, Num 5) in
++       let r1 =
++         Range.
++           {
++             var = Variable.from_name "t";
++             ty = Scalar.int;
++             dir = Increase;
++             lower_bound = lower_shr;
++             upper_bound = upper;
++             step = Step.plus (Num 32);
++           }
++       in
++       let solved1 =
++         Uniform_range.uniform Uniform_range.Maximize Params.empty
++           (Dim3.make ~x:128 ()) r1
++       in
++       (match solved1 with
++        | Some r' ->
++            Alcotest.(check bool) "solved lower has no tid" false
++              (Variable.contains_tids
++                 (Exp.n_free_names r'.lower_bound Variable.Set.empty))
++        | None ->
++            Alcotest.fail
++              "expected uniform_range to solve tid>>5 with read upper bound");
++       let lower_xor =
++         Binary (N_binary.BitXOr, Binary (N_binary.BitAnd, tx, Num 7), Num 3)
++       in
++       let r2 =
++         Range.
++           {
++             var = Variable.from_name "k";
++             ty = Scalar.int;
++             dir = Increase;
++             lower_bound = lower_xor;
++             upper_bound = max_seq;
++             step = Step.plus (Num 1);
++           }
++       in
++       let solved2 =
++         Uniform_range.uniform Uniform_range.Maximize Params.empty
++           (Dim3.make ~x:128 ()) r2
++       in
++       match solved2 with
++       | Some r' ->
++           let lo_val = Constfold.n_opt r'.lower_bound in
++           Alcotest.(check bool) "xor&7 min is 0" true (lo_val = Num 0)
++       | None -> Alcotest.fail "expected uniform_range to solve (tid&7)^3");
+   ]
+ 
+ let () = Alcotest.run "Index Analysis" [ ("test_predicates", tests) ]
+-- 
+2.56.1
+

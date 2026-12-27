@@ -1,0 +1,173 @@
+From 783ceeb413007f1c20d760dfaa99432cf18b4a8f Mon Sep 17 00:00:00 2001
+From: Evgeny ChezRD Rumiantcev <chezrd@gmail.com>
+Date: Sun, 27 Dec 2026 13:39:41 +0300
+Subject: [PATCH 6/6] imp: infer structured For ranges from reversed
+ subtraction guards (N - x)
+
+Handle the symmetric `e - x R arg` case in `For.Infer.parse_cond` by mirroring
+the relation to `x (mirror R) e - arg`, complementing the existing `x - e R arg`
+and `e + x R arg` arms. This infers structured ranges for loops such as
+`for (int m = 0; p_Np - m; m += 2)` and `for (int m = 0; n - m > 0; m++)`.
+
+Closes #64
+
+Adds OCaml unit tests in imp/test/test_for.ml and DRF/racy CUDA fixtures
+in examples/drf/.
+
+diff --git a/examples/drf/drf-for-sub-cond.cu b/examples/drf/drf-for-sub-cond.cu
+new file mode 100644
+index 0000000..5473cf2
+--- /dev/null
++++ b/examples/drf/drf-for-sub-cond.cu
+@@ -0,0 +1,8 @@
++// Issue #64: for-loop guard of the form (N - m) / (N - m > 0) with step 2.
++__global__ void k(float *a, int p_Np) {
++  for (int m = 0; p_Np - m; m += 2) {
++    if (threadIdx.x < 2) {
++      a[m + threadIdx.x] = 1.0f;
++    }
++  }
++}
+diff --git a/examples/drf/dune.inc b/examples/drf/dune.inc
+index b87e024..4957744 100644
+--- a/examples/drf/dune.inc
++++ b/examples/drf/dune.inc
+@@ -5156,3 +5156,19 @@
+  (action
+   (with-accepted-exit-codes 1
+    (run %{exe:../../drf/bin/main.exe} "-b" "32" "racy-switch-fallthrough.cu"))))
++
++; Issue #64: loop guard (p_Np - m) with step 2 infers a structured For range.
++(rule
++ (alias runtest)
++ (deps "drf-for-sub-cond.cu")
++ (action
++  (with-accepted-exit-codes 0
++   (run %{exe:../../drf/bin/main.exe} "-b" "32" "drf-for-sub-cond.cu"))))
++
++; Issue #64 soundness: genuinely racy loop with (p_Np - m) guard still reports a race.
++(rule
++ (alias runtest)
++ (deps "racy-for-sub-cond.cu")
++ (action
++  (with-accepted-exit-codes 1
++   (run %{exe:../../drf/bin/main.exe} "-b" "32" "racy-for-sub-cond.cu"))))
+diff --git a/examples/drf/racy-for-sub-cond.cu b/examples/drf/racy-for-sub-cond.cu
+new file mode 100644
+index 0000000..155ad65
+--- /dev/null
++++ b/examples/drf/racy-for-sub-cond.cu
+@@ -0,0 +1,9 @@
++// Issue #64 soundness check: a genuinely racy loop with (N - m) guard must
++// still report a data race (step 2 with 4 threads collides at m + 2).
++__global__ void k(float *a, int p_Np) {
++  for (int m = 0; p_Np - m; m += 2) {
++    if (threadIdx.x < 4) {
++      a[m + threadIdx.x] = 1.0f;
++    }
++  }
++}
+diff --git a/imp/lib/for.ml b/imp/lib/for.ml
+index 788d9ce..a78021b 100644
+--- a/imp/lib/for.ml
++++ b/imp/lib/for.ml
+@@ -412,6 +412,10 @@ module Infer = struct
+       | Binary (Minus _, Var var, e) when Variable.equal var x ->
+           let* op = Comparator.parse o in
+           Some ({ var; op; arg = Exp.n_plus e arg }, accum)
++      (* e - x R arg ~~~> x (mirror R) e - arg *)
++      | Binary (Minus _, e, Var var) when Variable.equal var x ->
++          let* op = Comparator.parse (N_rel.mirror o) in
++          Some ({ var; op; arg = Exp.n_minus e arg }, accum)
+       (* e + x R arg ~~~> x R arg - e *)
+       | Binary (Plus _, e, Var var) when Variable.equal var x ->
+           let* op = Comparator.parse o in
+diff --git a/imp/test/test_for.ml b/imp/test/test_for.ml
+index 789e754..3449c18 100644
+--- a/imp/test/test_for.ml
++++ b/imp/test/test_for.ml
+@@ -317,6 +317,68 @@ let test_subtraction_shape_preserved () =
+ 
+ (* [for (int i = n; 0 <= i; i--)] is [for (int i = n; i >= 0; i--)], and
+    [for (int i = 0; n > i; i++)] is [for (int i = 0; i < n; i++)]. *)
++(* Issue #64: [for (int m = 0; p_Np - m; m += 2)] and [for (int m = 0; p_Np - m > 0; m += 2)]
++   must mirror [e - x R arg] to [x (mirror R) e - arg] instead of falling through to Star. *)
++let test_reversed_subtraction_truthiness_is_bounded () =
++  let m = var "m" in
++  let init = Stmt.decl_set m (Num 0) in
++  let cond = cast_bool (n_minus (Var (var "p_Np")) (Var m)) in
++  let inc = Stmt.assign Ty.int m (n_plus (Var m) (Num 2)) in
++  let body =
++    Stmt.Write
++      { addr = C_addr.of_name (var "A") [ Var m ]; payload = None; value = None;
++        guard = None; unresolved = None }
++  in
++  let out = For.to_stmt { init; cond; inc } body in
++  Alcotest.(check bool) "no Star fall-through" false (has_star out);
++  match find_for out with
++  | None -> Alcotest.failf "expected a For; got: %s" (Stmt.to_string out)
++  | Some (r, _) ->
++      Alcotest.(check string) "loop var" "m" (Variable.name r.var);
++      (match r.dir with
++      | Increase -> ()
++      | Decrease -> Alcotest.failf "expected Increase, got Decrease");
++      (match r.step with
++      | Plus (Num 2) -> ()
++      | s -> Alcotest.failf "expected step Plus(2), got %s" (Range.Step.to_string s));
++      (match r.lower_bound with
++      | Num 0 -> ()
++      | e -> Alcotest.failf "expected lower_bound = 0, got %s" (Exp.n_to_string e))
++
++let test_reversed_subtraction_gt_and_ge_mirror_bounds () =
++  let m = var "m" in
++  let body =
++    Stmt.Write
++      { addr = C_addr.of_name (var "A") [ Var m ]; payload = None; value = None;
++        guard = None; unresolved = None }
++  in
++  let inc = Stmt.assign Ty.int m (n_plus (Var m) (Num 1)) in
++  (* n - m > 0  ~~~>  m < n *)
++  let out_gt =
++    For.to_stmt
++      { init = Stmt.decl_set m (Num 0);
++        cond = n_gt (n_minus (Var (var "n")) (Var m)) (Num 0);
++        inc }
++      body
++  in
++  Alcotest.(check bool) "n - m > 0 no Star" false (has_star out_gt);
++  (match find_for out_gt with
++  | Some ({ dir = Increase; lower_bound = Num 0; _ }, _) -> ()
++  | _ -> Alcotest.failf "expected increasing For from 0; got %s" (Stmt.to_string out_gt));
++  (* n - m >= k  ~~~>  m <= n - k *)
++  let out_ge =
++    For.to_stmt
++      { init = Stmt.decl_set m (Num 0);
++        cond = n_ge (n_minus (Var (var "n")) (Var m)) (Var (var "k"));
++        inc }
++      body
++  in
++  Alcotest.(check bool) "n - m >= k no Star" false (has_star out_ge);
++  match find_for out_ge with
++  | Some ({ dir = Increase; upper_bound = Binary (Minus _, Var n, Var k); _ }, _)
++    when Variable.name n = "n" && Variable.name k = "k" -> ()
++  | _ -> Alcotest.failf "expected upper_bound = n - k; got %s" (Stmt.to_string out_ge)
++
+ let test_mirrored_comparison_is_bounded () =
+   let i = var "i" and n = Var (var "n") in
+   let range_of (init : nexp) (step : nexp -> nexp) (cond : bexp) : string =
+@@ -1009,6 +1071,12 @@ let truthiness_tests =
+     ( "the subtraction spelling keeps its bounds",
+       `Quick,
+       test_subtraction_shape_preserved );
++    ( "reversed subtraction truthiness (N - m) is bounded (issue #64)",
++      `Quick,
++      test_reversed_subtraction_truthiness_is_bounded );
++    ( "reversed subtraction relational guards (N - m > 0, N - m >= k) mirror cleanly",
++      `Quick,
++      test_reversed_subtraction_gt_and_ge_mirror_bounds );
+     ( "a comparison with the loop variable on the right is bounded",
+       `Quick,
+       test_mirrored_comparison_is_bounded );
+-- 
+2.56.1
+

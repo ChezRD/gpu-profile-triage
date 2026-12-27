@@ -1,0 +1,102 @@
+From 89032a558dcfe322dd9da2d3899ade4354e2cd19 Mon Sep 17 00:00:00 2001
+From: Evgeny ChezRD Rumiantcev <chezrd@gmail.com>
+Date: Sun, 27 Dec 2026 13:39:35 +0300
+Subject: [PATCH 3/6] rel_cost: expose --cu-to-json, --ignore-warp-ops, and
+ --opaque-calls in faial-cost
+
+Forward existing Protocol_parser front-end options from the faial-cost CLI
+so kernels using warp collectives (e.g. __shfl_xor_sync) or scalar device
+helpers can be analyzed for bank conflicts and uncoalesced accesses instead
+of being silently dropped.
+
+Adds examples/bc/warp-shfl-opaque.cu registered in examples/bc/test.ml.
+
+diff --git a/examples/bc/test.ml b/examples/bc/test.ml
+index a7b0cd7..9e54d36 100644
+--- a/examples/bc/test.ml
++++ b/examples/bc/test.ml
+@@ -46,6 +46,7 @@ let bc_tests =
+        simulator now declines the shift and the analysis falls back to the
+        whole warp, 31, which is above the true 15. *)
+     ("rsh-unsigned-wrap.cu", [], "31");
++    ("warp-shfl-opaque.cu", [ "--blockDim=32"; "--ignore-warp-ops"; "--opaque-calls=skip-without-arrays" ], "0");
+     ("assume.cu", [], "1");
+     ("tidx-tidy.cu", [ "--blockDim=[16,16]" ], "1");
+     ("tidx-tidy.cu", [ "--blockDim=[32,32]" ], "0");
+diff --git a/examples/bc/warp-shfl-opaque.cu b/examples/bc/warp-shfl-opaque.cu
+new file mode 100644
+index 0000000..635b265
+--- /dev/null
++++ b/examples/bc/warp-shfl-opaque.cu
+@@ -0,0 +1,10 @@
++// Kernel using a warp shuffle and a pure scalar helper; analyzed by faial-cost
++// when --ignore-warp-ops and --opaque-calls=skip-without-arrays are passed.
++__device__ int helper_scale(int v);
++__global__ void k(float *out) {
++  __shared__ float s[32];
++  int v = __shfl_xor_sync(0xffffffffu, (int)threadIdx.x, 1);
++  int w = helper_scale(v);
++  s[threadIdx.x] = (float)w;
++  out[threadIdx.x] = s[threadIdx.x];
++}
+diff --git a/rel_cost/bin/cost.ml b/rel_cost/bin/cost.ml
+index 042e9bc..51dd4c3 100644
+--- a/rel_cost/bin/cost.ml
++++ b/rel_cost/bin/cost.ml
+@@ -339,10 +339,13 @@ let pico (fname : string) (block_dim : Dim3.t option) (grid_dim : Dim3.t option)
+     (approx_ifs : bool) (strategy : Analysis_strategy.t) (metric : Metric.t)
+     (compact : bool) (ignore_parsing_errors : bool) (show_map : bool)
+     (bank_count : int) (threads_per_warp : int) (goal : Goal.t)
+-    (delin_bc : bool) =
++    (delin_bc : bool) (cu_to_json : string) (ignore_warp_ops : bool)
++    (opaque_calls : Opaque_call_policy.calls) =
+   let parsed =
+     Protocol_parser.Silent.to_proto
+       ~abort_on_parsing_failure:(not ignore_parsing_errors)
++      ~cu_to_json
++      ~opaque_calls:(Opaque_call_policy.make ~ignore_warp_ops opaque_calls)
+       ~block_dim ~grid_dim fname
+     |> Protocol_parser.or_exit
+   in
+@@ -566,6 +569,28 @@ let delin_bc =
+   in
+   Arg.(value & flag & info [ "bc-delin" ] ~doc)
+ 
++let cu_to_json =
++  let doc = "Sets the path to the cu-to-json executable." in
++  Arg.(value & opt string "cu-to-json" & info [ "cu-to-json" ] ~doc)
++
++let ignore_warp_ops =
++  let doc =
++    "Analyze a kernel that calls a warp primitive (a shuffle, a vote, or \
++     __activemask), reading each call's result as an unknown value rather \
++     than discarding the kernel."
++  in
++  Arg.(value & flag & info [ "ignore-warp-ops" ] ~doc)
++
++let opaque_calls =
++  let doc =
++    "How to treat a call whose callee is declared without a visible body \
++     (skip-all, skip-without-arrays, skip-none)."
++  in
++  Arg.(
++    last
++    & opt_all (enum Opaque_call_policy.enum) [ Opaque_call_policy.default.calls ]
++    & info [ "opaque-calls" ] ~docv:"POLICY" ~doc)
++
+ let pico_t =
+   Term.(
+     const pico $ get_fname $ block_dim $ grid_dim $ use_maxima $ use_absynth
+@@ -573,7 +598,8 @@ let pico_t =
+     $ koat_exe $ maxima_exe $ skip_simpl_ra $ skip_distinct_vars $ only_cost
+     $ ignore_absent $ asympt $ output_json $ only_reads $ only_writes $ params
+     $ approx_ifs $ strategy $ metric $ compact $ ignore_parsing_errors
+-    $ show_map $ bank_count $ warp_size $ goal $ delin_bc)
++    $ show_map $ bank_count $ warp_size $ goal $ delin_bc $ cu_to_json
++    $ ignore_warp_ops $ opaque_calls)
+ 
+ let info =
+   let doc = "Static analysis of performance cost of GPU programs" in
+-- 
+2.56.1
+
