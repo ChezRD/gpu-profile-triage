@@ -12,7 +12,7 @@ _FAIAL_QF_BV_NOTE_RE = re.compile(
     re.I,
 )
 _FAIAL_WARN_RE = re.compile(
-    r"WARNING:\s*(?:UA:|BC:|arithmetic solver|cannot|could not|ignoring|unsupported)[^\n\"]*"
+    r"WARNING:\s*(?:UA:|BC:|asm:\s*dropping|arithmetic solver|cannot|could not|ignoring|unsupported)[^\n\"]*"
     r"|Unsupported loop range[^\n\"]*"
     r"|Not_implemented\([^\n\"]*"
     r"|D_lang\.lower_switch[^\n\"]*",
@@ -22,7 +22,8 @@ _FAIAL_FATAL_RE = re.compile(
     r"ToolError[^\n]*|Parse error[^\n]*|fatal error:[^\n]*|cu-to-json[^\n]*(?:failed|error)[^\n]*"
     r"|is unsupported:[^\n]*|ERROR:\s*No kernels found[^\n]*|internal error,\s*uncaught exception(?::\s*\n\s*[^\n]+)?"
     r"|Failure\(\"Internal error:[^\n]*|Fatal error:[^\n]*|unknown option[^\n]*|kernel '[^']+' not found[^\n]*"
-    r"|\bDATA RACE\b[^\n]*|\bdata-race\b[^\n]*|\btimed?\s*out\b[^\n]*",
+    r"|(?:^|\n)\s*(?:ERROR|Error|FATAL|faial)[^\n]*(?:\bDATA RACE\b|\bdata-race\b|\btimed?\s*out\b)[^\n]*"
+    r"|Kernel\s+'[^']+'\s+has\s+data-race[^\n]*|\bDATA RACE\b\s*[:!][^\n]*|\bZ3\s+timed?\s*out\b[^\n]*",
     re.I,
 )
 _FAIAL_COST_UNDEF_VAR_RE = re.compile(
@@ -192,15 +193,20 @@ def _c_rem(a: int, b: int) -> int | None:
     return -r if a < 0 else r
 
 
+_INT_OR_BOOL_TYPE_RE = re.compile(
+    r"\b(?:int|bool|long|short|char|size_t|ptrdiff_t|intptr_t|uintptr_t|u?int(?:8|16|32|64)_t|unsigned|signed)\b"
+)
+
+
 def _is_int_or_bool_type(t_obj: Any) -> bool:
     if isinstance(t_obj, dict):
         qn = str(t_obj.get("qualType") or t_obj.get("name") or "")
     else:
         qn = str(t_obj or "")
-    qn = qn.replace("const", "").replace("constexpr", "").strip()
-    if any(bad in qn for bad in ("float", "double", "half", "*", "[", "struct", "class")):
+    qn = re.sub(r"\b(?:const|constexpr|volatile)\b", " ", qn).strip()
+    if any(bad in qn for bad in ("float", "double", "half", "*", "[", "&", "struct", "class")):
         return False
-    return any(tok in qn for tok in ("int", "bool", "long", "short", "char", "size_t", "uint", "unsigned"))
+    return bool(_INT_OR_BOOL_TYPE_RE.search(qn))
 
 
 def fold_cu_to_json_ast(
@@ -211,7 +217,13 @@ def fold_cu_to_json_ast(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Fold non-std:: integer/bool constexpr DeclRefExprs into literals and optionally prune non-matching __global__ kernels."""
     id_vals: dict[str, int] = {}
-    fqn_vals: dict[str, int] = {}
+    fqn_vals: dict[str, int | None] = {}
+
+    def _record_fqn(fqn: str, ev: int) -> None:
+        if fqn not in fqn_vals:
+            fqn_vals[fqn] = ev
+        elif fqn_vals[fqn] != ev:
+            fqn_vals[fqn] = None
 
     def _eval_node(node: Any) -> int | None:
         if not isinstance(node, dict):
@@ -246,16 +258,19 @@ def fold_cu_to_json_ast(
             return None
         if k == "DeclRefExpr":
             rd = node.get("referencedDecl") or {}
+            if rd.get("kind") == "ParmVarDecl":
+                return None
             rid = rd.get("id")
             if rid and rid in id_vals:
                 return id_vals[rid]
             nm = rd.get("name")
             quals = node.get("qualifier") or rd.get("qualifier") or []
-            if nm:
-                q_parts = [q.get("name", "") for q in quals if isinstance(q, dict) and q.get("name")]
+            q_parts = [q.get("name", "") for q in quals if isinstance(q, dict) and q.get("name")]
+            if nm and (q_parts or not rid):
                 fqn = "::".join([*q_parts, nm]) if q_parts else nm
-                if fqn in fqn_vals:
-                    return fqn_vals[fqn]
+                fv = fqn_vals.get(fqn)
+                if fv is not None:
+                    return fv
             return None
         if k == "UnaryOperator":
             inner = node.get("inner") or []
@@ -315,17 +330,21 @@ def fold_cu_to_json_ast(
             return _eval_node(inner[1] if c else inner[2])
         return None
 
-    def _collect(node: Any, scope: list[str]) -> None:
+    def _collect(node: Any, scope: list[str], in_function: bool = False) -> None:
         if not isinstance(node, dict):
             return
         k = node.get("kind")
+        if k in ("FunctionDecl", "CXXMethodDecl", "CXXConstructorDecl", "CXXDestructorDecl", "FunctionTemplateDecl"):
+            for ch in (node.get("inner") or []):
+                _collect(ch, scope, True)
+            return
         if k == "NamespaceDecl":
             nm = node.get("name") or ""
             if nm == "std" or nm.startswith("__"):
                 return
             nscope = [*scope, nm] if nm else scope
             for ch in (node.get("inner") or []):
-                _collect(ch, nscope)
+                _collect(ch, nscope, in_function)
             return
         if k in ("CXXRecordDecl", "ClassTemplateSpecializationDecl"):
             nm = node.get("name") or ""
@@ -340,7 +359,7 @@ def fold_cu_to_json_ast(
             elif nm:
                 nscope = [*scope, nm]
             for ch in (node.get("inner") or []):
-                _collect(ch, nscope)
+                _collect(ch, nscope, in_function)
             return
         if k in ("VarDecl", "VarTemplateSpecializationDecl"):
             nm = node.get("name") or ""
@@ -354,8 +373,10 @@ def fold_cu_to_json_ast(
                         nid = node.get("id")
                         if nid:
                             id_vals[nid] = ev
-                        fqn = "::".join([*scope, nm]) if scope else nm
-                        fqn_vals[fqn] = ev
+                        # Never publish function-local constants into global `fqn_vals` (prevents cross-function folding).
+                        if not in_function:
+                            fqn = "::".join([*scope, nm]) if scope else nm
+                            _record_fqn(fqn, ev)
                         break
             return
         if k == "EnumConstantDecl":
@@ -366,12 +387,13 @@ def fold_cu_to_json_ast(
                     nid = node.get("id")
                     if nid:
                         id_vals[nid] = ev
-                    fqn = "::".join([*scope, nm]) if scope else nm
-                    fqn_vals[fqn] = ev
+                    if not in_function:
+                        fqn = "::".join([*scope, nm]) if scope else nm
+                        _record_fqn(fqn, ev)
                     break
             return
         for ch in (node.get("inner") or []):
-            _collect(ch, scope)
+            _collect(ch, scope, in_function)
 
     folded_count = 0
     if fold_constexpr:
@@ -397,6 +419,22 @@ def fold_cu_to_json_ast(
                         _fold(ch) if (isinstance(ch, dict) and ch.get("kind") in ("CXXRecordDecl", "CompoundStmt")) else ch
                         for ch in node["inner"]
                     ]
+                return node
+            if kind == "UnaryOperator" and node.get("opcode") == "&":
+                # Never fold direct `&kVal` into `&4`, while still folding index expressions inside `&arr[kIdx]`.
+                inn_u = node.get("inner")
+                if isinstance(inn_u, list) and len(inn_u) == 1:
+                    tgt_u = inn_u[0]
+                    if isinstance(tgt_u, dict) and tgt_u.get("kind") == "DeclRefExpr":
+                        return node
+                    node["inner"] = [_fold(tgt_u)]
+                return node
+            if kind in ("BinaryOperator", "CompoundAssignOperator") and node.get("opcode") in ("=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="):
+                inn_b = node.get("inner")
+                if isinstance(inn_b, list) and len(inn_b) >= 2:
+                    lhs = inn_b[0]
+                    lhs_out = lhs if (isinstance(lhs, dict) and lhs.get("kind") == "DeclRefExpr") else _fold(lhs)
+                    node["inner"] = [lhs_out, *[_fold(ch) for ch in inn_b[1:]]]
                 return node
             if kind == "DeclRefExpr":
                 rd = node.get("referencedDecl") or {}
@@ -442,27 +480,43 @@ def fold_cu_to_json_ast(
     })
     _PURE_SCALAR_TERNARY_MATH = frozenset({"fmaf", "fma"})
 
-    shared_var_ids: set[str] = set()
+    def _type_strings(t_obj: Any) -> tuple[str, ...]:
+        if isinstance(t_obj, dict):
+            vals = [str(t_obj.get(k) or "") for k in ("qualType", "desugaredQualType", "name")]
+            return tuple(v for v in vals if v)
+        s = str(t_obj or "")
+        return (s,) if s else ()
 
-    def _collect_shared_ids(nd: Any) -> None:
+    non_local_or_ref_ids: set[str] = set()
+
+    def _collect_non_local_ids(nd: Any, in_function: bool = False) -> None:
         if isinstance(nd, dict):
-            if nd.get("kind") == "VarDecl":
-                if any(
-                    isinstance(c, dict) and c.get("kind") in ("CUDASharedAttr", "CUDADeviceAttr")
+            kind_nd = nd.get("kind")
+            if kind_nd in ("FunctionDecl", "CXXMethodDecl", "CXXConstructorDecl", "CXXDestructorDecl", "FunctionTemplateDecl"):
+                for ch in (nd.get("inner") or []):
+                    _collect_non_local_ids(ch, True)
+                return
+            if kind_nd in ("VarDecl", "ParmVarDecl"):
+                vid = str(nd.get("id") or "")
+                t_strs = _type_strings(nd.get("type"))
+                has_dev_attr = any(
+                    isinstance(c, dict) and c.get("kind") in ("CUDASharedAttr", "CUDADeviceAttr", "CUDAConstantAttr", "CUDAManagedAttr")
                     for c in (nd.get("inner") or [])
-                ):
-                    vid = str(nd.get("id") or "")
-                    if vid:
-                        shared_var_ids.add(vid)
+                )
+                is_static_or_extern = nd.get("storageClass") in ("static", "extern")
+                is_global_var = (kind_nd == "VarDecl" and not in_function)
+                has_indir_type = any(("&" in ts or "*" in ts or "[" in ts) for ts in t_strs)
+                if vid and (has_dev_attr or is_static_or_extern or is_global_var or has_indir_type):
+                    non_local_or_ref_ids.add(vid)
             for v in nd.values():
                 if isinstance(v, (dict, list)):
-                    _collect_shared_ids(v)
+                    _collect_non_local_ids(v, in_function)
         elif isinstance(nd, list):
             for x in nd:
                 if isinstance(x, (dict, list)):
-                    _collect_shared_ids(x)
+                    _collect_non_local_ids(x, in_function)
 
-    _collect_shared_ids(ast)
+    _collect_non_local_ids(ast, False)
 
     def _unwrap_casts(nd: Any) -> Any:
         while isinstance(nd, dict) and nd.get("kind") in (
@@ -498,11 +552,15 @@ def fold_cu_to_json_ast(
         if rd.get("kind") not in ("VarDecl", "ParmVarDecl"):
             return False
         rid = str(rd.get("id") or "")
-        if rid and rid in shared_var_ids:
+        if rid and rid in non_local_or_ref_ids:
             return False
-        t_raw = ref.get("type")
-        qt = str(t_raw.get("qualType") or t_raw.get("name") or "") if isinstance(t_raw, dict) else str(t_raw or "")
-        if not qt or "*" in qt or "[" in qt:
+        for t_cand in (ref.get("type"), rd.get("type")):
+            if t_cand is None:
+                continue
+            for qt_c in _type_strings(t_cand):
+                if "*" in qt_c or "[" in qt_c or "&" in qt_c:
+                    return False
+        if not _type_strings(ref.get("type")):
             return False
         return True
 
@@ -657,6 +715,13 @@ def fold_cu_to_json_ast(
     _src_lines_cache: dict[str, list[str]] = {}
 
     def _extract_launch_bounds(nd: dict[str, Any]) -> int | None:
+        # Prefer Clang JSON AST `CUDALaunchBoundsAttr` directly (handles macros & multi-line templates).
+        for ch in (nd.get("inner") or []):
+            if isinstance(ch, dict) and ch.get("kind") == "CUDALaunchBoundsAttr":
+                for sub in (ch.get("inner") or []):
+                    ev = _eval_node(sub)
+                    if ev is not None and ev > 0:
+                        return int(ev)
         loc = nd.get("loc") or {}
         fpath = str(loc.get("file") or "")
         line_no = loc.get("line")

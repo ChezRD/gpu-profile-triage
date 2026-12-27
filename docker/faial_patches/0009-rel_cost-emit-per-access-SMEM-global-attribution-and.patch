@@ -1,25 +1,21 @@
-From 14d4bc499824b61d20990a00601d50b4d69fb187 Mon Sep 17 00:00:00 2001
+From a53644820e34b18de602b185312f4d8d15a358ea Mon Sep 17 00:00:00 2001
 From: Evgeny ChezRD Rumiantcev <chezrd@gmail.com>
 Date: Sun, 27 Dec 2026 14:53:22 +0300
-Subject: [PATCH 9/9] rel_cost: emit per-access SMEM attribution and accuracy
- in faial-cost --json
+Subject: [PATCH 9/9] rel_cost: emit per-access SMEM/global attribution and
+ accuracy in faial-cost --json
 
-Record per-access array, file, line, mode (ro/rw/atomic), access_bytes,
-words_per_access, cost, exact, and data_dependent (ReadResult/AtomicResult
-dependency) in Ra_compiler.Stats and emit an accesses array per kernel in
-faial-cost --json.
-
-Also propagate Index_cost.exact into Ra_compiler.Stats.indices so
-approximate fallback accesses increment approximate_index accurately
-instead of always counting as exact.
+Record per-access array, space (shared/global), file, line, mode
+(ro/rw/atomic), access_bytes, words_per_access, static worst-case cost
+(handling Skip/Tick/constant Clamp/Seq/If/Choice), exact, and
+data_dependent in Ra_compiler.Stats and emit accesses[] in faial-cost --json.
 ---
- rel_cost/bin/cost.ml                  |  22 ++++++
- rel_cost/lib/ra_compiler.ml           | 107 ++++++++++++++++++++++++--
- rel_cost/test/test_metric_analysis.ml |  42 ++++++++++
- 3 files changed, 166 insertions(+), 5 deletions(-)
+ rel_cost/bin/cost.ml                  |  23 +++++
+ rel_cost/lib/ra_compiler.ml           | 127 +++++++++++++++++++++++++-
+ rel_cost/test/test_metric_analysis.ml |  61 +++++++++++++
+ 3 files changed, 206 insertions(+), 5 deletions(-)
 
 diff --git a/rel_cost/bin/cost.ml b/rel_cost/bin/cost.ml
-index 5eea539..a9f3329 100644
+index 5eea5399..dbc21fd4 100644
 --- a/rel_cost/bin/cost.ml
 +++ b/rel_cost/bin/cost.ml
 @@ -29,6 +29,7 @@ module Analysis_cost = struct
@@ -38,7 +34,7 @@ index 5eea539..a9f3329 100644
      }
  end
  
-@@ -293,6 +295,26 @@ module JUI = struct
+@@ -293,6 +295,27 @@ module JUI = struct
                ("total_index", `Int e.total_index);
                ("total_loop", `Int e.total_loop);
                ("total_condition", `Int e.total_condition);
@@ -49,6 +45,7 @@ index 5eea539..a9f3329 100644
 +                       `Assoc
 +                         [
 +                           ("array", `String a.array);
++                           ("space", `String a.space);
 +                           ("file", `String a.file);
 +                           ("line", `Int a.line);
 +                           ("mode", `String a.mode);
@@ -66,16 +63,17 @@ index 5eea539..a9f3329 100644
        | Error e ->
            `Assoc [ ("kernel_name", `String k.name); ("error", `String e) ]
 diff --git a/rel_cost/lib/ra_compiler.ml b/rel_cost/lib/ra_compiler.ml
-index d7a7c5b..23a9383 100644
+index d7a7c5b6..f5a547d8 100644
 --- a/rel_cost/lib/ra_compiler.ml
 +++ b/rel_cost/lib/ra_compiler.ml
-@@ -46,6 +46,20 @@ end = struct
+@@ -46,6 +46,36 @@ end = struct
      Printf.sprintf "{exact=%d, approximate=%d}" e.exact e.approximate
  end
  
 +module Access_entry = struct
 +  type t = {
 +    array : string;
++    space : string;
 +    file : string;
 +    line : int;
 +    mode : string;
@@ -85,12 +83,27 @@ index d7a7c5b..23a9383 100644
 +    exact : bool;
 +    data_dependent : bool;
 +  }
++
++  let rec eval_static_cost : Ra.Stmt.t -> int option = function
++    | Ra.Stmt.Skip -> Some 0
++    | Ra.Stmt.Tick n -> Some n
++    | Ra.Stmt.Clamp { value = Exp.Num n; upper_bound } ->
++        Some (min n upper_bound)
++    | Ra.Stmt.Clamp _ | Ra.Stmt.Loop _ -> None
++    | Ra.Stmt.Seq (p, q) -> (
++        match (eval_static_cost p, eval_static_cost q) with
++        | Some a, Some b -> Some (a + b)
++        | _ -> None)
++    | Ra.Stmt.If (_, p, q) | Ra.Stmt.Choice (p, q) -> (
++        match (eval_static_cost p, eval_static_cost q) with
++        | Some a, Some b -> Some (max a b)
++        | _ -> None)
 +end
 +
  module Stats : sig
    type t
  
-@@ -53,27 +67,40 @@ module Stats : sig
+@@ -53,27 +83,40 @@ module Stats : sig
    val add : t -> t -> t
  
    val make :
@@ -135,7 +148,7 @@ index d7a7c5b..23a9383 100644
      }
  
    let make_loop (d : Accuracy.t) =
-@@ -82,6 +109,9 @@ end = struct
+@@ -82,6 +125,9 @@ end = struct
    let make_index (d : Accuracy.t) =
      { empty with indices = Counter.from_accuracy d }
  
@@ -145,7 +158,7 @@ index d7a7c5b..23a9383 100644
    let make_condition (d : Accuracy.t) =
      { empty with conditions = Counter.from_accuracy d }
  
-@@ -90,11 +120,13 @@ end = struct
+@@ -90,11 +136,13 @@ end = struct
        indices = Counter.add l.indices r.indices;
        loops = Counter.add l.loops r.loops;
        conditions = Counter.add l.conditions r.conditions;
@@ -159,7 +172,7 @@ index d7a7c5b..23a9383 100644
  
    let to_string (a : t) : string =
      Printf.sprintf "{index=%s, loop=%s, cond=%s}"
-@@ -291,7 +323,72 @@ module Make (LOG : Logger.Logger) = struct
+@@ -291,7 +339,76 @@ module Make (LOG : Logger.Logger) = struct
              idx_analysis ~words_per_access ~locals:ctx.locals ~index
                ~divergence:ctx.divergence ~verbose:false
            in
@@ -180,9 +193,12 @@ index d7a7c5b..23a9383 100644
 +              ~default:(words_per_access * cfg.bytes_per_word)
 +              (Access.extent_bytes a)
 +          in
-+          let cost_val =
-+            match cost.code with Ra.Stmt.Tick n -> Some n | _ -> None
++          let space =
++            match Variable.Map.find_opt (Access.array a) k.arrays with
++            | Some arr when Array.is_shared arr -> "shared"
++            | _ -> "global"
 +          in
++          let cost_val = Access_entry.eval_static_cost cost.code in
 +          let rec has_read_dep (e : Exp.nexp) : bool =
 +            match e with
 +            | Exp.Var v ->
@@ -216,6 +232,7 @@ index d7a7c5b..23a9383 100644
 +          let entry : Access_entry.t =
 +            {
 +              array = Access.label a;
++              space;
 +              file;
 +              line;
 +              mode;
@@ -234,10 +251,10 @@ index d7a7c5b..23a9383 100644
        | Decl { body = p; var; _ } -> from_p (Context.add_local var ctx) p
        | If (b, p, q) ->
 diff --git a/rel_cost/test/test_metric_analysis.ml b/rel_cost/test/test_metric_analysis.ml
-index fc40ac3..5085481 100644
+index fc40ac3c..8bfda81c 100644
 --- a/rel_cost/test/test_metric_analysis.ml
 +++ b/rel_cost/test/test_metric_analysis.ml
-@@ -779,6 +779,48 @@ let tests : unit Alcotest.test_case list =
+@@ -779,6 +779,67 @@ let tests : unit Alcotest.test_case list =
             let lo_val = Constfold.n_opt r'.lower_bound in
             Alcotest.(check bool) "xor&7 min is 0" true (lo_val = Num 0)
         | None -> Alcotest.fail "expected uniform_range to solve (tid&7)^3");
@@ -247,6 +264,7 @@ index fc40ac3..5085481 100644
 +        let e1 : Ra_compiler.Access_entry.t =
 +          {
 +            array = "sm_bad";
++            space = "shared";
 +            file = "k.cu";
 +            line = 15;
 +            mode = "ro";
@@ -260,6 +278,7 @@ index fc40ac3..5085481 100644
 +        let e2 : Ra_compiler.Access_entry.t =
 +          {
 +            array = "lut";
++            space = "global";
 +            file = "k.cu";
 +            line = 16;
 +            mode = "ro";
@@ -281,8 +300,25 @@ index fc40ac3..5085481 100644
 +          (Ra_compiler.Counter.approximate (Ra_compiler.Stats.indices s));
 +        Alcotest.(check int) "access_count" 2
 +          (List.length (Ra_compiler.Stats.accesses s));
++        let a1 = List.nth (Ra_compiler.Stats.accesses s) 0 in
 +        let a2 = List.nth (Ra_compiler.Stats.accesses s) 1 in
-+        Alcotest.(check bool) "data_dependent preserved" true a2.data_dependent );
++        Alcotest.(check string) "a1 space shared" "shared" a1.space;
++        Alcotest.(check string) "a2 space global" "global" a2.space;
++        Alcotest.(check bool) "data_dependent preserved" true a2.data_dependent;
++        let eval = Ra_compiler.Access_entry.eval_static_cost in
++        Alcotest.(check (option int)) "Skip -> Some 0" (Some 0) (eval Ra.Stmt.Skip);
++        Alcotest.(check (option int)) "Tick 28" (Some 28) (eval (Ra.Stmt.Tick 28));
++        Alcotest.(check (option int)) "Clamp const" (Some 31)
++          (eval (Ra.Stmt.Clamp { value = Exp.Num 40; upper_bound = 31 }));
++        Alcotest.(check (option int)) "If max(14,0)" (Some 14)
++          (eval (Ra.Stmt.If (Exp.Bool true, Ra.Stmt.Tick 14, Ra.Stmt.Skip)));
++        Alcotest.(check (option int)) "Choice max(4,28)" (Some 28)
++          (eval (Ra.Stmt.Choice (Ra.Stmt.Tick 4, Ra.Stmt.Tick 28)));
++        Alcotest.(check (option int)) "Seq 4+14" (Some 18)
++          (eval (Ra.Stmt.Seq (Ra.Stmt.Tick 4, Ra.Stmt.Tick 14)));
++        Alcotest.(check (option int)) "Symbolic Clamp -> None" None
++          (eval
++             (Ra.Stmt.Clamp { value = Exp.Var Variable.tid_x; upper_bound = 31 })) );
    ]
  
  let () = Alcotest.run "Index Analysis" [ ("test_predicates", tests) ]

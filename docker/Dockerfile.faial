@@ -22,7 +22,7 @@ RUN set -eu && \
     git fetch --depth 1 origin "${FAIAL_UPSTREAM_COMMIT}" && \
     git checkout FETCH_HEAD && \
     for p in /tmp/faial-build/patches/*.patch; do \
-      [ -f "$p" ] && git apply "$p"; \
+      if [ -f "$p" ]; then echo "Applying $p" && git apply "$p" || exit 1; fi; \
     done && \
     opam exec -- dune build --release \
       rel_cost/bin/cost.exe \
@@ -42,6 +42,32 @@ RUN set -eu && \
     cp "$(opam var lib)/stublibs/libz3.so" /tmp/faial-build/dist/lib/libz3.so && \
     chmod 755 /tmp/faial-build/dist/bin/* /tmp/faial-build/dist/lib/libz3.so
 
+FROM registry.gitlab.com/umb-svl/faial/faial:ci AS ts-builder
+
+USER root
+ARG TREE_SITTER_VERSION=v0.25.10
+ARG TREE_SITTER_CUDA_COMMIT=d58080a327756e4d1d16ec329ba7cb2048f6c6cd
+ADD https://github.com/tree-sitter/tree-sitter/releases/download/${TREE_SITTER_VERSION}/tree-sitter-linux-x64.gz /tmp/ts.gz
+
+RUN set -eu && \
+    mkdir -p /opt/tree-sitter/lib /opt/tree-sitter/grammars/tree-sitter-cuda && \
+    gzip -dc /tmp/ts.gz > /opt/tree-sitter/tree-sitter && \
+    chmod 755 /opt/tree-sitter/tree-sitter && \
+    rm -f /tmp/ts.gz && \
+    git init /tmp/ts-cuda && \
+    cd /tmp/ts-cuda && \
+    git remote add origin https://github.com/tree-sitter-grammars/tree-sitter-cuda.git && \
+    git fetch --depth 1 origin "${TREE_SITTER_CUDA_COMMIT}" && \
+    git checkout FETCH_HEAD && \
+    /opt/tree-sitter/tree-sitter build -o /opt/tree-sitter/lib/cuda.so /tmp/ts-cuda && \
+    mkdir -p /opt/tree-sitter/grammars/tree-sitter-cuda/src && \
+    cp /tmp/ts-cuda/tree-sitter.json /opt/tree-sitter/grammars/tree-sitter-cuda/tree-sitter.json && \
+    cp /tmp/ts-cuda/src/grammar.json /opt/tree-sitter/grammars/tree-sitter-cuda/src/grammar.json && \
+    touch -t 202001010000 /opt/tree-sitter/grammars/tree-sitter-cuda/src/parser.c /opt/tree-sitter/grammars/tree-sitter-cuda/src/grammar.json && \
+    touch /opt/tree-sitter/lib/cuda.so && \
+    printf '{"parser-directories": ["/opt/tree-sitter/grammars"]}\n' > /opt/tree-sitter/config.json && \
+    rm -rf /tmp/ts-cuda
+
 FROM registry.gitlab.com/umb-svl/faial/faial-tools:latest
 
 ARG GPU_TRIAGE_CONTEXT_SHA=unknown
@@ -53,6 +79,7 @@ USER root
 
 COPY --from=faial-builder /tmp/faial-build/dist/bin/ /opt/faial/bin/
 COPY --from=faial-builder /tmp/faial-build/dist/lib/libz3.so /opt/faial/lib/libz3.so
+COPY --from=ts-builder /opt/tree-sitter/ /opt/tree-sitter/
 
 COPY faial_shims/fcntl.h /opt/faial/share/c-to-json/include/fcntl.h
 COPY faial_shims/sys_mman.h /opt/faial/share/c-to-json/include/sys/mman.h
@@ -72,6 +99,9 @@ for bin in faial-drf faial-bc faial-cost faial-sync faial-nbd; do
     > "/usr/local/bin/$bin"
   chmod +x "/usr/local/bin/$bin"
 done
+printf '#!/bin/sh\nexport TREE_SITTER_LIBDIR="/opt/tree-sitter/lib"\nexec /opt/tree-sitter/tree-sitter "$@"\n' \
+  > /usr/local/bin/tree-sitter
+chmod +x /usr/local/bin/tree-sitter
 
 # Extend cudaGraphNodeType and auto-include comprehensive CUDA shims from cuda.h and cuda_bf16.h
 sed -i 's/cudaGraphNodeTypeCount,/cudaGraphNodeTypeConditional = 0x0d,\ncudaGraphNodeTypeCount,/' \
@@ -126,6 +156,7 @@ test "$BC_OUT" = "0" || { echo "Expected 0 BC for stride-12 uint4 SMEM, got: $BC
 /usr/local/bin/faial-cost --metric ua -b 128 --ignore-warp-ops --opaque-calls=skip-without-arrays --allow-ro-indirect-ptrs --json /tmp/faial_shim_smoke.cu >/dev/null
 /usr/local/bin/faial-sync --help >/dev/null
 /usr/local/bin/faial-nbd --help >/dev/null
+/usr/local/bin/tree-sitter parse --config-path /opt/tree-sitter/config.json --scope source.cpp --xml /tmp/faial_shim_smoke.cu >/dev/null
 rm -f /tmp/faial_shim_smoke.cu
 SCRIPT
 

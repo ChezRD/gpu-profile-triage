@@ -443,19 +443,25 @@ def run_faial(
                 try:
                     proc = _exec_faial_bin(bin_name, tool_args, env=exec_env, timeout=timeout_secs)
                     timed_out = False
-                    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                    stdout_s = proc.stdout or ""
+                    stderr_s = proc.stderr or ""
+                    combined = stdout_s + "\n" + stderr_s
                     rc = proc.returncode
                 except Exception as exc:
                     timed_out = "Timeout" in type(exc).__name__ or "timed out" in str(exc).lower()
-                    combined = str(exc)
+                    stdout_s = ""
+                    stderr_s = str(exc)
+                    combined = stderr_s
                     rc = 124
 
                 elapsed_ms = int((time.monotonic() - t0) * 1000)
-                qfbv_notes = list(dict.fromkeys(nm.group(0).strip() for nm in _FAIAL_QF_BV_NOTE_RE.finditer(combined)))
-                raw_warns = list(dict.fromkeys(wm.group(0).strip() for wm in _FAIAL_WARN_RE.finditer(combined)))
-                fatals = list(dict.fromkeys(re.sub(r"\s+", " ", fm.group(0)).strip() for fm in _FAIAL_FATAL_RE.finditer(combined)))
-
                 objs = parse_mixed_json_objects(combined)
+                # Scan warnings/fatals on stderr (or combined only when no JSON parsed) so filenames like
+                # `check-data-race.cu` or JSON `"error"` strings never false-trigger `_FAIAL_FATAL_RE`/`_FAIAL_WARN_RE`.
+                diag_text = stderr_s if objs else combined
+                qfbv_notes = list(dict.fromkeys(nm.group(0).strip() for nm in _FAIAL_QF_BV_NOTE_RE.finditer(diag_text)))
+                raw_warns = list(dict.fromkeys(wm.group(0).strip() for wm in _FAIAL_WARN_RE.finditer(diag_text)))
+                fatals = list(dict.fromkeys(re.sub(r"\s+", " ", fm.group(0)).strip() for fm in _FAIAL_FATAL_RE.finditer(diag_text)))
                 parsed_kernels: list[dict[str, Any]] = []
                 parsed_rejected: list[dict[str, Any]] = []
                 for obj in objs:
@@ -469,7 +475,7 @@ def run_faial(
                     # and a kernel declaring `__launch_bounds__(32)` reported a race/error (e.g. impossible
                     # thread t1=(32,0,0)), re-verify that kernel at its real `-b 32` before reporting races.
                     eff_threads = _parse_block_dim_threads(eff_block_dim)
-                    if eff_threads is not None and lb_tbl and parsed_kernels and not timed_out and rc == 0:
+                    if eff_threads is not None and lb_tbl and parsed_kernels and not timed_out and rc in (0, 1):
                         reverify_by_lb: dict[int, set[str]] = {}
                         for k_ent in parsed_kernels:
                             kn_i = str(k_ent.get("kernel_name") or k_ent.get("name") or "")
@@ -497,7 +503,7 @@ def run_faial(
                                     sub_args[bi + 1] = str(k_lb)
                                     try:
                                         sub_p = _exec_faial_bin(bin_name, sub_args, env=sub_env, timeout=timeout_secs)
-                                        if sub_p.returncode == 0:
+                                        if sub_p.returncode in (0, 1):
                                             sub_comb = (sub_p.stdout or "") + "\n" + (sub_p.stderr or "")
                                             for sub_obj in parse_mixed_json_objects(sub_comb):
                                                 for sk in (sub_obj.get("kernels") or []):
@@ -528,6 +534,12 @@ def run_faial(
                                         else:
                                             new_parsed.append(k_ent)
                                     parsed_kernels = new_parsed
+                                    if all(
+                                        not (k.get("errors") or k.get("races") or k.get("unknowns"))
+                                        and (not str(k.get("status") or "").strip() or str(k.get("status")).lower() in ("drf", "ok", "pass"))
+                                        for k in parsed_kernels
+                                    ) and not parsed_rejected and not fatals:
+                                        rc = 0
 
                     races: list[str] = []
                     race_witnesses: list[dict[str, Any]] = []
@@ -645,7 +657,7 @@ def run_faial(
                     # (DRF or concrete RACE, without timeout, unknown, crash, rejection, or empty kernel list).
                     z3_decided = (
                         not timed_out
-                        and rc == 0
+                        and rc in (0, 1)
                         and not unknowns_found
                         and not fatals
                         and not empty_kernels
@@ -667,11 +679,16 @@ def run_faial(
                     if timed_out:
                         verdict = "TIMEOUT"
                         failures.append(f"FAIAL_DRF_TIMEOUT({timeout_secs}s)")
+                    elif rejected_summaries and not races and not unknowns_found and not fatals:
+                        verdict = "REJECTED"
+                        failures.extend(f"FAIAL_DRF_REJECTED: {rs}" for rs in rejected_summaries[:5])
                     elif rc != 0 or races or unknowns_found or fatals:
                         verdict = "RACE" if (races or re.search(r"DATA RACE", combined, re.I)) else ("UNKNOWN" if unknowns_found else "ERROR")
                         if races:
                             for r_desc in races[:4]:
                                 failures.append(f"FAIAL_DRF_{verdict}(rc={rc}): {r_desc}")
+                            if rejected_summaries:
+                                failures.extend(f"FAIAL_DRF_REJECTED: {rs}" for rs in rejected_summaries[:3])
                             if has_cidd_only_race:
                                 mut_tbl = (ast_meta or {}).get("kernel_mutable_loop_vars") or {}
                                 mut_hits: list[str] = []
@@ -805,7 +822,7 @@ def run_faial(
                             elif (not native_subwarp) and (16 in sbytes or 8 in sbytes) and (len(sbytes) > 1 or narrow_cast):
                                 ws_p = 8 if 16 in sbytes else 16
                                 mixed_probe.append((ws_p, kc))
-                            elif sbytes and (16 in wcasts or 8 in wcasts):
+                            elif (not native_subwarp) and sbytes and (16 in wcasts or 8 in wcasts):
                                 ws_p = 8 if 16 in wcasts else 16
                                 mixed_probe.append((ws_p, kc))
 
@@ -978,9 +995,15 @@ def run_faial(
                                     # Per-access breakdown proves at least one deterministic bank conflict
                                     # even when another access in the same kernel is data-dependent.
                                     exact_bc_nonzero_kernels.append(kc)
+                                elif accs:
+                                    # Patch 0009 per-access attribution is present: any nonzero total_cost without
+                                    # exact positive entries is purely unmodeled/data-dependent.
+                                    if approx_idx > 0 or data_dep_hits:
+                                        approx_only_bc_kernels.append(f"{kc['kernel']}={tc_int}(unmodeled={max(approx_idx, len(data_dep_hits))})")
+                                    else:
+                                        exact_bc_nonzero_kernels.append(kc)
                                 else:
-                                    # When faial-cost cannot simulate a data-dependent SMEM index (e.g. LUT read,
-                                    # __popc, or bitshift loop var), it substitutes worst-case 31 per unmodeled access.
+                                    # Legacy unpatched faial-cost fallback (no per-access JSON)
                                     is_sim_fallback = approx_idx > 0 and (
                                         (tot_loop == 0 and tc_int <= 31 * approx_idx)
                                         or (tot_loop > 0 and (tc_int % 31 == 0 or k_np > 0))
@@ -1071,7 +1094,7 @@ def run_faial(
                     elif k_errs:
                         verdict = "UNSUPPORTED"
                         failures.extend(f"FAIAL_COST_{m.upper()}_KERNEL_ERROR: {ke}" for ke in k_errs[:5])
-                    elif m == "bc" and exact_bc_nonzero_kernels and not warns:
+                    elif m == "bc" and exact_bc_nonzero_kernels:
                         for ek in exact_bc_nonzero_kernels[:6]:
                             exact_hits = ek.get("exact_bc_accesses") or []
                             loc_detail = ""
@@ -1106,7 +1129,7 @@ def run_faial(
                                 failures.append(f"FAIAL_COST_{m.upper()}_NONZERO(max={max_numeric_cost})")
                         else:
                             verdict = "WARN_NONZERO"
-                    elif m in ("ua", "ua-sat") and uncoalesced_kernels and not warns:
+                    elif m in ("ua", "ua-sat") and uncoalesced_kernels:
                         for uk in uncoalesced_kernels[:6]:
                             cw = (
                                 f"FAIAL_COST_UA_UNCOALESCED: {uk['kernel']} emits {uk['sectors_per_access']} sectors/access "

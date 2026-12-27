@@ -6,6 +6,14 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#if defined(__has_include)
+#if __has_include(<cuda_runtime.h>)
+#include <cuda_runtime.h>
+#endif
+#if __has_include(<cuda_fp16.h>)
+#include <cuda_fp16.h>
+#endif
+#endif
 #include <cuda_pipeline_primitives.h>
 
 /* 1. Cache-modifier load/store templates preserving real *ptr memory accesses for DRF.
@@ -75,6 +83,14 @@ __device__ __forceinline__ void *__cvta_shared_to_generic(size_t addr) {
   (void)addr;
   return nullptr;
 }
+__device__ __forceinline__ size_t __cvta_generic_to_global(const void *ptr) {
+  (void)ptr;
+  return 0;
+}
+__device__ __forceinline__ void *__cvta_global_to_generic(size_t addr) {
+  (void)addr;
+  return nullptr;
+}
 __device__ void __nanosleep(unsigned int ns);
 
 /* 4. Warp-level match and sm_80+ hardware reduction intrinsics. */
@@ -83,6 +99,7 @@ __device__ unsigned int __match_any_sync(unsigned int mask, int value);
 __device__ unsigned int __match_any_sync(unsigned int mask, unsigned long long value);
 __device__ unsigned int __match_any_sync(unsigned int mask, long long value);
 __device__ unsigned int __match_any_sync(unsigned int mask, float value);
+__device__ unsigned int __match_any_sync(unsigned int mask, double value);
 __device__ unsigned int __match_all_sync(unsigned int mask, unsigned int value, int *pred);
 __device__ unsigned int __match_all_sync(unsigned int mask, int value, int *pred);
 __device__ unsigned int __match_all_sync(unsigned int mask, unsigned long long value, int *pred);
@@ -106,8 +123,6 @@ __device__ float __exp10f(float x);
 __device__ float __tanf(float x);
 __device__ bool isfinite(float x);
 __device__ bool isfinite(double x);
-__host__ __device__ __forceinline__ float __gpu_triage_fmaxf(float a, float b) { return a > b ? a : b; }
-__host__ __device__ __forceinline__ float __gpu_triage_fminf(float a, float b) { return a < b ? a : b; }
 
 __host__ __device__ unsigned short __half_as_ushort(__half h);
 __host__ __device__ __half __ushort_as_half(unsigned short u);

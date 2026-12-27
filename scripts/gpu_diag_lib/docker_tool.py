@@ -28,19 +28,18 @@ from pathlib import Path
 from typing import Any
 
 from .common import (
-    AUTO_BUILD_DEFAULT,
     CUDA_LEGACY_IMAGE_DEFAULT,
     CUDA_MODERN_IMAGE_DEFAULT,
     DOCKER_DIR,
     DOCKER_REUSE_DEFAULT,
     DOCKER_TTL_DEFAULT,
     FAIAL_DOCKER_IMAGE_DEFAULT,
+    auto_build_default,
     SignalInterrupted,
     find_nvidia_bin_optional,
     get_work_tmp_root,
     named_lock,
     run_cmd,
-    terminate_active_children,
 )
 
 MANAGED_LABEL_KEY = "gpu_triage.managed"
@@ -64,7 +63,7 @@ MANAGED_IMAGES: dict[str, ManagedImageSpec] = {
         default_tag=FAIAL_DOCKER_IMAGE_DEFAULT,
         dockerfile="Dockerfile.faial",
         extra_hash_paths=("faial_shims", "faial_patches"),
-        description="Patched Faial static DRF/BC/UA/Sync analyzer with subwarp 8B/16B BC, bitwise ranges, RO indirect ptrs, and CUDA 12.x/13.x shims",
+        description="Patched Faial static DRF/BC/UA/Sync analyzer + official tree-sitter CLI (tree-sitter-cuda) with CUDA 12.x/13.x shims",
     ),
     "cuda-legacy": ManagedImageSpec(
         target="cuda-legacy",
@@ -268,8 +267,17 @@ def _inspect_containers_by_ids(cids: list[str]) -> list[dict[str, Any]]:
         cfg = obj.get("Config") or {}
         labels = cfg.get("Labels") or {}
         mounts_raw = [m.get("Source") for m in (obj.get("Mounts") or []) if isinstance(m, dict) and m.get("Source")]
+        rw_mounts_raw = [
+            m.get("Source")
+            for m in (obj.get("Mounts") or [])
+            if isinstance(m, dict) and m.get("Source") and m.get("RW", True)
+        ]
         if not mounts_raw and labels.get("gpu_triage.mounts"):
             mounts_raw = [ln for ln in str(labels["gpu_triage.mounts"]).splitlines() if ln.strip()]
+            if "gpu_triage.rw_mounts" in labels:
+                rw_mounts_raw = [ln for ln in str(labels["gpu_triage.rw_mounts"]).splitlines() if ln.strip()]
+            else:
+                rw_mounts_raw = []
         out.append({
             "id": str(obj.get("Id") or "")[:12],
             "full_id": str(obj.get("Id") or ""),
@@ -283,6 +291,7 @@ def _inspect_containers_by_ids(cids: list[str]) -> list[dict[str, Any]]:
             "context_sha256": labels.get("gpu_triage.context_sha256"),
             "uid_gid": labels.get("gpu_triage.uid_gid"),
             "mounts": mounts_raw,
+            "rw_mounts": rw_mounts_raw,
         })
     return out
 
@@ -329,7 +338,8 @@ def reap_stale_containers(
     """Remove dead/exited/stale managed containers without interrupting busy active `docker exec` pools."""
     containers = list_managed_containers(target=target)
     expected_shas: dict[str, str] = {}
-    for t in VALID_TARGETS:
+    scan_targets = (target,) if (target and target in VALID_TARGETS) else VALID_TARGETS
+    for t in scan_targets:
         try:
             # Compare running pool containers against the currently built image's context SHA
             # (fallback to local context SHA only when image label is missing) so editing a shim
@@ -456,7 +466,7 @@ def ensure_docker_image(
     spec = MANAGED_IMAGES[target]
     eff_image = image or spec.default_tag
     is_managed_tag = (eff_image == spec.default_tag)
-    eff_auto = AUTO_BUILD_DEFAULT if auto_build is None else bool(auto_build)
+    eff_auto = auto_build_default() if auto_build is None else bool(auto_build)
     ddir = (docker_dir or DOCKER_DIR).resolve()
     expected_sha = compute_context_sha(target, docker_dir=ddir) if is_managed_tag else None
 
@@ -547,6 +557,7 @@ def _start_detached_warm_container(
         if not any(r == rw or r.is_relative_to(rw) for rw in effective_rw)
     ]
     mounts_label = "\n".join(str(p) for p in all_roots)
+    rw_mounts_label = "\n".join(str(p) for p in effective_rw)
 
     ns = docker_namespace()
     cmd = [
@@ -560,6 +571,7 @@ def _start_detached_warm_container(
         "--label", f"gpu_triage.context_sha256={context_sha}",
         "--label", f"gpu_triage.uid_gid={uid_gid}",
         "--label", f"gpu_triage.mounts={mounts_label}",
+        "--label", f"gpu_triage.rw_mounts={rw_mounts_label}",
     ]
     if ns:
         cmd.extend(["--label", f"gpu_triage.namespace={ns}"])
@@ -628,8 +640,7 @@ class DockerExecSession:
                     self._prev_hup = signal.getsignal(signal.SIGHUP)
 
                 def _sig(signum: int, frame: Any) -> None:
-                    terminate_active_children(grace_secs=0.8)
-                    self.close()
+                    # Only raise inside signal context — __exit__ / run_cmd except BaseException handle cleanup safely without _ACTIVE_LOCK deadlocks.
                     raise SignalInterrupted(signum)
 
                 signal.signal(signal.SIGINT, _sig)
@@ -858,7 +869,10 @@ def acquire_docker_session(
         cinfo = inspect_single_container(env_cid)
         if cinfo and cinfo["running"]:
             cmounts = [Path(m) for m in (cinfo.get("mounts") or [])]
-            if not cmounts or paths_covered_by_roots(all_req, cmounts):
+            crw = [Path(m) for m in (cinfo.get("rw_mounts") if cinfo.get("rw_mounts") is not None else cmounts)]
+            if (not all_req or (bool(cmounts) and paths_covered_by_roots(all_req, cmounts))) and (
+                not rw_list or (bool(crw) and paths_covered_by_roots(rw_list, crw))
+            ):
                 return DockerExecSession(
                     target=target,
                     image=eff_image,
@@ -896,10 +910,18 @@ def acquire_docker_session(
             return False
         if cinfo.get("uid_gid") and cinfo["uid_gid"] != uid_gid:
             return False
-        if eff_sha != "custom" and cinfo.get("context_sha256") and cinfo["context_sha256"] != eff_sha:
+        if eff_sha != "custom" and (not cinfo.get("context_sha256") or cinfo["context_sha256"] != eff_sha):
             return False
         cmounts = [Path(m) for m in (cinfo.get("mounts") or [])]
-        return paths_covered_by_roots(all_req, cmounts)
+        if not paths_covered_by_roots(all_req, cmounts):
+            return False
+        rw_mounts = [Path(m) for m in (cinfo.get("rw_mounts") if cinfo.get("rw_mounts") is not None else (cinfo.get("mounts") or []))]
+        if rw_list and not paths_covered_by_roots(rw_list, rw_mounts):
+            return False
+        pure_ro = [r for r in ro_list if not paths_covered_by_roots([r], rw_list)]
+        if pure_ro and any(paths_covered_by_roots([pr], rw_mounts) for pr in pure_ro):
+            return False
+        return True
 
     # 3. Shared warm pool (`pool`, default): at most 1 named container per (namespace, target, uid)
     if eff_mode == "pool":
@@ -925,7 +947,7 @@ def acquire_docker_session(
                     lock_cm=sh_lock,
                     owns_container=False,
                 )
-        except Exception:
+        except BaseException:
             sh_lock.__exit__(None, None, None)
             raise
         sh_lock.__exit__(None, None, None)
@@ -972,7 +994,7 @@ def acquire_docker_session(
                         lock_cm=sh_lock2,
                         owns_container=False,
                     )
-            except Exception:
+            except BaseException:
                 sh_lock2.__exit__(None, None, None)
                 raise
             sh_lock2.__exit__(None, None, None)
@@ -1039,7 +1061,7 @@ def docker_status(targets: list[str] | None = None, *, docker_dir: Path | None =
         "daemon_error": daemon_err,
         "reuse_default": DOCKER_REUSE_DEFAULT,
         "ttl_default_secs": DOCKER_TTL_DEFAULT,
-        "auto_build_default": AUTO_BUILD_DEFAULT,
+        "auto_build_default": auto_build_default(),
         "images": images,
         "warm_containers": containers,
         "reaped_dead": reaped["removed"],
@@ -1142,7 +1164,7 @@ def run_cuobjdump(
 
     1. Host first: uses `find_nvidia_bin_optional("cuobjdump")` with zero Docker overhead.
     2. Docker fallback: if `cuobjdump` is absent on host, uses a warm `cuda-modern`
-       (or already-present `cuda-legacy` when auto-build is disabled) container.
+       container (`gpu-triage-cuda-modern:13.4`).
     """
     bin_resolved = Path(binary_path).resolve()
     host_bin = find_nvidia_bin_optional("cuobjdump")
@@ -1156,11 +1178,13 @@ def run_cuobjdump(
             f"and Docker fallback is unavailable: {daemon_err}"
         )
 
-    eff_auto_build = AUTO_BUILD_DEFAULT if auto_build is None else auto_build
+    eff_auto_build = auto_build_default() if auto_build is None else auto_build
     target = "cuda-modern"
     if not inspect_docker_image(CUDA_MODERN_IMAGE_DEFAULT)["present"] and not eff_auto_build:
-        if inspect_docker_image(CUDA_LEGACY_IMAGE_DEFAULT)["present"]:
-            target = "cuda-legacy"
+        raise RuntimeError(
+            f"Docker image `{CUDA_MODERN_IMAGE_DEFAULT}` is not built and `--no-auto-build` is set "
+            "(build with `gpu_diag.py docker build cuda-modern` or install host `cuobjdump`)."
+        )
 
     work_dir = Path(tempfile.mkdtemp(prefix="gd_cuobj_", dir=str(get_work_tmp_root())))
     try:

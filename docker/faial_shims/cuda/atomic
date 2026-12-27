@@ -3,6 +3,38 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Missing 64-bit / LP64 (uint64_t=unsigned long, int64_t=long) & atomicSub overloads for Faial AST lowering
+   without casting &ref_ (keeps Faial direct-atomic alias lowering intact and avoids clashing with cuda.h). */
+extern __device__ unsigned long atomicExch(unsigned long* address, unsigned long val);
+extern __device__ unsigned long atomicAdd(unsigned long* address, unsigned long val);
+extern __device__ unsigned long atomicSub(unsigned long* address, unsigned long val);
+extern __device__ unsigned long atomicAnd(unsigned long* address, unsigned long val);
+extern __device__ unsigned long atomicOr(unsigned long* address, unsigned long val);
+extern __device__ unsigned long atomicXor(unsigned long* address, unsigned long val);
+extern __device__ unsigned long atomicMin(unsigned long* address, unsigned long val);
+extern __device__ unsigned long atomicMax(unsigned long* address, unsigned long val);
+extern __device__ unsigned long atomicCAS(unsigned long* address, unsigned long compare, unsigned long val);
+
+extern __device__ long atomicExch(long* address, long val);
+extern __device__ long atomicAdd(long* address, long val);
+extern __device__ long atomicSub(long* address, long val);
+extern __device__ long atomicAnd(long* address, long val);
+extern __device__ long atomicOr(long* address, long val);
+extern __device__ long atomicXor(long* address, long val);
+extern __device__ long atomicMin(long* address, long val);
+extern __device__ long atomicMax(long* address, long val);
+
+extern __device__ unsigned int atomicSub(unsigned int* address, unsigned int val);
+extern __device__ unsigned long long atomicExch(unsigned long long* address, unsigned long long val);
+extern __device__ unsigned long long atomicAdd(unsigned long long* address, unsigned long long val);
+extern __device__ unsigned long long atomicSub(unsigned long long* address, unsigned long long val);
+extern __device__ long long atomicExch(long long* address, long long val);
+extern __device__ long long atomicAdd(long long* address, long long val);
+extern __device__ long long atomicSub(long long* address, long long val);
+extern __device__ long long atomicAnd(long long* address, long long val);
+extern __device__ long long atomicOr(long long* address, long long val);
+extern __device__ long long atomicXor(long long* address, long long val);
+
 namespace cuda {
 
 enum thread_scope {
@@ -40,43 +72,55 @@ __host__ __device__ __forceinline__ void atomic_thread_fence(
 template <typename T, thread_scope Scope = thread_scope_system>
 class atomic_ref {
  public:
-  __host__ __device__ __forceinline__ explicit atomic_ref(T& obj) : val_(obj) {}
+  __host__ __device__ __forceinline__ explicit atomic_ref(T& obj) : ref_(obj) {}
   __host__ __device__ __forceinline__ T load(memory_order order = memory_order_seq_cst) const {
     (void)order;
-    return val_;
+    return ref_;
   }
   __host__ __device__ __forceinline__ void store(T val, memory_order order = memory_order_seq_cst) {
     (void)order;
-    val_ = val;
+    atomicExch(&ref_, val);
   }
   __host__ __device__ __forceinline__ T exchange(T val, memory_order order = memory_order_seq_cst) {
     (void)order;
-    T old = val_;
-    val_ = val;
-    return old;
+    return atomicExch(&ref_, val);
   }
   __host__ __device__ __forceinline__ T fetch_add(T val, memory_order order = memory_order_seq_cst) {
     (void)order;
-    T old = val_;
-    val_ = old + val;
-    return old;
+    return atomicAdd(&ref_, val);
   }
   __host__ __device__ __forceinline__ T fetch_sub(T val, memory_order order = memory_order_seq_cst) {
     (void)order;
-    T old = val_;
-    val_ = old - val;
-    return old;
+    return atomicSub(&ref_, val);
+  }
+  __host__ __device__ __forceinline__ T fetch_and(T val, memory_order order = memory_order_seq_cst) {
+    (void)order;
+    return atomicAnd(&ref_, val);
+  }
+  __host__ __device__ __forceinline__ T fetch_or(T val, memory_order order = memory_order_seq_cst) {
+    (void)order;
+    return atomicOr(&ref_, val);
+  }
+  __host__ __device__ __forceinline__ T fetch_xor(T val, memory_order order = memory_order_seq_cst) {
+    (void)order;
+    return atomicXor(&ref_, val);
+  }
+  __host__ __device__ __forceinline__ T fetch_min(T val, memory_order order = memory_order_seq_cst) {
+    (void)order;
+    return atomicMin(&ref_, val);
+  }
+  __host__ __device__ __forceinline__ T fetch_max(T val, memory_order order = memory_order_seq_cst) {
+    (void)order;
+    return atomicMax(&ref_, val);
   }
   __host__ __device__ __forceinline__ bool compare_exchange_strong(
       T& expected, T desired, memory_order succ = memory_order_seq_cst,
       memory_order fail = memory_order_seq_cst) {
     (void)succ;
     (void)fail;
-    if (val_ == expected) {
-      val_ = desired;
-      return true;
-    }
-    expected = val_;
+    T old = atomicCAS(&ref_, expected, desired);
+    if (old == expected) return true;
+    expected = old;
     return false;
   }
   __host__ __device__ __forceinline__ bool compare_exchange_weak(
@@ -85,7 +129,7 @@ class atomic_ref {
     return compare_exchange_strong(expected, desired, succ, fail);
   }
  private:
-  T val_;
+  T& ref_;
 };
 
 template <typename T, thread_scope Scope = thread_scope_system>
@@ -99,19 +143,54 @@ class atomic {
   }
   __host__ __device__ __forceinline__ void store(T v, memory_order order = memory_order_seq_cst) {
     (void)order;
-    val_ = v;
+    atomicExch(&val_, v);
+  }
+  __host__ __device__ __forceinline__ T exchange(T v, memory_order order = memory_order_seq_cst) {
+    (void)order;
+    return atomicExch(&val_, v);
   }
   __host__ __device__ __forceinline__ T fetch_add(T v, memory_order order = memory_order_seq_cst) {
     (void)order;
-    T old = val_;
-    val_ = old + v;
-    return old;
+    return atomicAdd(&val_, v);
   }
   __host__ __device__ __forceinline__ T fetch_sub(T v, memory_order order = memory_order_seq_cst) {
     (void)order;
-    T old = val_;
-    val_ = old - v;
-    return old;
+    return atomicSub(&val_, v);
+  }
+  __host__ __device__ __forceinline__ T fetch_and(T v, memory_order order = memory_order_seq_cst) {
+    (void)order;
+    return atomicAnd(&val_, v);
+  }
+  __host__ __device__ __forceinline__ T fetch_or(T v, memory_order order = memory_order_seq_cst) {
+    (void)order;
+    return atomicOr(&val_, v);
+  }
+  __host__ __device__ __forceinline__ T fetch_xor(T v, memory_order order = memory_order_seq_cst) {
+    (void)order;
+    return atomicXor(&val_, v);
+  }
+  __host__ __device__ __forceinline__ T fetch_min(T v, memory_order order = memory_order_seq_cst) {
+    (void)order;
+    return atomicMin(&val_, v);
+  }
+  __host__ __device__ __forceinline__ T fetch_max(T v, memory_order order = memory_order_seq_cst) {
+    (void)order;
+    return atomicMax(&val_, v);
+  }
+  __host__ __device__ __forceinline__ bool compare_exchange_strong(
+      T& expected, T desired, memory_order succ = memory_order_seq_cst,
+      memory_order fail = memory_order_seq_cst) {
+    (void)succ;
+    (void)fail;
+    T old = atomicCAS(&val_, expected, desired);
+    if (old == expected) return true;
+    expected = old;
+    return false;
+  }
+  __host__ __device__ __forceinline__ bool compare_exchange_weak(
+      T& expected, T desired, memory_order succ = memory_order_seq_cst,
+      memory_order fail = memory_order_seq_cst) {
+    return compare_exchange_strong(expected, desired, succ, fail);
   }
  private:
   T val_;
