@@ -345,7 +345,7 @@ def detect_kb_duplicates(
     indexed: list[dict[str, Any]],
     *,
     hard_cosine: float = 0.50,
-    warn_cosine: float = 0.38,
+    warn_cosine: float = 0.42,
     hard_shingle: float = 0.25,
     candidate_path: Path | None = None,
 ) -> dict[str, Any]:
@@ -412,7 +412,11 @@ def detect_kb_duplicates(
             or shingle_cont >= hard_shingle
             or (cos >= 0.38 and len(shared_nh) >= 3)
         )
-        is_near = (not is_hard) and (cos >= warn_cosine or (same_op and cos >= 0.30))
+        is_near = (not is_hard) and (
+            cos >= warn_cosine
+            or shingle_cont >= 0.08
+            or (cos >= 0.34 and len(shared_nh) >= 2)
+        )
         return {
             "a": da["id"],
             "b": db["id"],
@@ -474,7 +478,7 @@ def lint_kb(
     check_dupes: bool = True,
     candidate_card: Path | None = None,
     hard_dupe_cosine: float = 0.50,
-    warn_dupe_cosine: float = 0.38,
+    warn_dupe_cosine: float = 0.42,
 ) -> dict[str, Any]:
     """Fail-closed KB integrity gate across recipes-index.md, all recipe cards, cross-links, leaks, and doc counts."""
     ref_dir = skill_dir / "references"

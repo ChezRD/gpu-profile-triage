@@ -384,7 +384,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_kbl.add_argument("--no-dupe-check", action="store_true", help="Skip pure-stdlib 3-signal duplicate recipe detection.")
     p_kbl.add_argument("--check-card", type=Path, default=None, help="Check a draft/new recipe `.md` against all indexed KB cards for duplicates/overlap.")
     p_kbl.add_argument("--hard-dupe-cosine", type=float, default=0.50, help="Hard fail-closed TF-IDF cosine threshold (default: 0.50).")
-    p_kbl.add_argument("--warn-dupe-cosine", type=float, default=0.38, help="Advisory near-duplicate TF-IDF cosine threshold (default: 0.38).")
+    p_kbl.add_argument("--warn-dupe-cosine", type=float, default=0.42, help="Advisory near-duplicate TF-IDF cosine threshold (default: 0.42).")
     p_kbl.add_argument("--out", "--json-out", dest="out", type=Path, default=None)
     p_kbl.add_argument("--full", action="store_true")
 
