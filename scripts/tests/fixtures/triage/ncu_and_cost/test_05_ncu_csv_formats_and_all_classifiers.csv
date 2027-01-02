@@ -1,0 +1,9 @@
+"ID","Kernel Name","Grid Size","Block Size","CC","Metric Name","Metric Unit","Metric Value","Rule Name","Rule Type","Rule Description","Estimated Speedup"
+"0","void k_bw_clean(int*)","(128, 1, 1)","(256, 1, 1)","8.9","Duration","us","250,0","","","",
+"0","void k_bw_clean(int*)","(128, 1, 1)","(256, 1, 1)","8.9","DRAM Throughput","%","85,5","","","",
+"0","void k_bw_clean(int*)","(128, 1, 1)","(256, 1, 1)","8.9","Memory Throughput","Gbyte/s","240,0","","","",
+"0","void k_bw_clean(int*)","(128, 1, 1)","(256, 1, 1)","8.9","L2 Hit Rate","%","70,0","","","",
+"0","void k_bw_clean(int*)","(128, 1, 1)","(256, 1, 1)","8.9","Achieved Occupancy","%","62,5","","","",
+"0","void k_bw_clean(int*)","(128, 1, 1)","(256, 1, 1)","8.9","Theoretical Occupancy","%","75,0","","","",
+"0","void k_bw_clean(int*)","(128, 1, 1)","(256, 1, 1)","8.9","Registers Per Thread","register/thread","48","","","",
+"0","void k_bw_clean(int*)","(128, 1, 1)","(256, 1, 1)","8.9","","","","SOLBottleneck","OPT","Memory bound kernel","15,2"

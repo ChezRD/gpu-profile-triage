@@ -1,0 +1,17 @@
+
+            CREATE TABLE TARGET_INFO_GPU (id INTEGER, name TEXT, smCount INTEGER, maxWarpsPerSm INTEGER, totalMemory INTEGER, memoryBandwidth INTEGER);
+            INSERT INTO TARGET_INFO_GPU VALUES (0, 'MockGPU', 64, 48, 16000000000, 288000000000);
+            CREATE TABLE StringIds (id INTEGER, value TEXT);
+            INSERT INTO StringIds VALUES
+              (1, 'k_small_rms'),
+              (2, 'k_fwht_128'),
+              (3, 'k_gemm_gate_up'),
+              (4, 'k_swiglu_mul');
+            CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (
+              start INTEGER, end INTEGER, shortName INTEGER, demangledName INTEGER,
+              correlationId INTEGER, gridX INTEGER, gridY INTEGER, gridZ INTEGER,
+              blockX INTEGER, blockY INTEGER, blockZ INTEGER,
+              registersPerThread INTEGER, staticSharedMemory INTEGER, dynamicSharedMemory INTEGER,
+              localMemoryPerThread INTEGER, graphId INTEGER, graphNodeId INTEGER
+            );
+            

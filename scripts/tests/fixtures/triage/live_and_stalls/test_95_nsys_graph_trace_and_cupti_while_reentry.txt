@@ -1,0 +1,14 @@
+
+            CREATE TABLE TARGET_INFO_GPU (name TEXT, smCount INT, maxWarpsPerSm INT, totalMemory INT, memoryBandwidth REAL);
+            CREATE TABLE StringIds (id INT, value TEXT);
+            CREATE TABLE CUPTI_ACTIVITY_KIND_GRAPH_TRACE (
+                start INT, end INT, deviceId INT, contextId INT, greenContextId INT,
+                streamId INT, correlationId INT, globalPid INT, graphId INT, graphExecId INT
+            );
+            CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME (start INT, end INT, nameId INT, correlationId INT);
+            INSERT INTO TARGET_INFO_GPU VALUES ('Test GPU', 34, 48, 16000000000, 288000000000.0);
+            INSERT INTO StringIds VALUES (1, 'cudaGraphLaunch_v10000'), (2, 'cudaStreamSynchronize');
+            -- Single autonomous 64ms conditional WHILE graph launch (CPU launch API precedes GPU start)
+            INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (900000, 950000, 1, 307), (65000000, 65050000, 2, 308);
+            INSERT INTO CUPTI_ACTIVITY_KIND_GRAPH_TRACE VALUES (1000000, 65000000, 0, 1, 0, 7, 307, 1, 1, 1);
+            

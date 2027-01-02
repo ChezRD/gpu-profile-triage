@@ -1,0 +1,31 @@
+
+        Function : k_hoisted_shfl_thunk
+        /*05e0*/ WARPSYNC 0xffffffff ;
+        /*06b0*/ CALL.REL.NOINC 0xab0 ;
+        /*0820*/ EXIT ;
+        /*0ab0*/ IMAD.MOV.U32 R5, RZ, RZ, 0x0 ;
+        /*0ac0*/ SHFL.BFLY PT, R6, R7, 0x10, 0x1f ;
+        /*0ad0*/ RET.REL.NODEC R4 0x0 ;
+
+        Function : k_real_outlined_and_abs
+        /*0100*/ CALL.REL.NOINC 0x300 ;
+        /*0110*/ CALL.ABS.NOINC R4 ;
+        /*0120*/ EXIT ;
+        /*0300*/ FADD R4, R4, R5 ;
+        /*0310*/ MUFU.RCP R4, R4 ;
+        /*0320*/ RET.REL.NODEC R6 0x0 ;
+
+        Function : k_bra_conv_stub
+        /*05e0*/ BRA.CONV ~URZ, 0x610 ;
+        /*05f0*/ MOV R4, 0x610 ;
+        /*0600*/ CALL.REL.NOINC 0x6f0 ;
+        /*06e0*/ EXIT ;
+        /*06f0*/ IMAD.MOV.U32 R5, RZ, RZ, 0x0 ;
+        /*0700*/ RET.REL.NODEC R4 0x0 ;
+
+        Function : k_bare_mov_ret_not_collective
+        /*0100*/ CALL.REL.NOINC 0x200 ;
+        /*0110*/ EXIT ;
+        /*0200*/ IMAD.MOV.U32 R4, RZ, RZ, 0x1 ;
+        /*0210*/ RET.REL.NODEC R6 0x0 ;
+        

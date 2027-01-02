@@ -1,0 +1,29 @@
+{
+  "bad": [
+    "if constexpr (A)\nfor (;;) { f(); }\n#pragma unroll\nfor (;;) g();",
+    "if constexpr (A) { f(); } else\n#pragma unroll\nfor (;;) { f(); }\n#pragma unroll\nfor (;;) g();",
+    "if constexpr (A) { } else if constexpr (B)\nfor (;;) { f(); }",
+    "if constexpr (A) for (;;)\nfor (;;) { f(); }",
+    "if constexpr (A) if (x) for (;;) { f(); }",
+    "if constexpr (A) switch (x) { default: f(); }",
+    "if constexpr (A) if (x) f(); else for (;;) { f(); }",
+    "if constexpr (A) do { f(); } while (0);\n#pragma unroll\nfor (;;) g();",
+    "if constexpr (A)\n#ifdef FOO\nfor (;;) { f(); }\n#endif\n",
+    "#if X\nif constexpr (A) { f(); } else\n#endif\n#pragma unroll 1\nfor (;;) { f(); }",
+    "char q = '\"'; if constexpr (A)\nfor (;;) { f(); }",
+    "int n = 1'000; if constexpr (A)\nfor (;;) { f(); } // don't"
+  ],
+  "good": [
+    "if constexpr (A) { for (;;) { f(); } }\n#pragma unroll\nfor (;;) g();",
+    "if constexpr (A) f();\n#pragma unroll\nfor (;;) g();",
+    "if constexpr (A) for (;;) f();",
+    "if constexpr (A) { f(); } else { for (;;) { f(); } }",
+    "if (x) for (;;) { f(); }\n#pragma unroll\nfor (;;) g();",
+    "// if constexpr (A)\nfor (;;) { f(); }",
+    "if constexpr (A) { } else if constexpr (B) { for (;;) { f(); } }",
+    "if constexpr (A) do f(); while (0);",
+    "if constexpr (A) { f(); }\n#else\nfor (;;) { f(); }\n#endif\n",
+    "const char* s = R\"(if constexpr (A) for (;;) { f(); })\";",
+    "char b = '{'; if constexpr (A) { for (;;) { f(); } }"
+  ]
+}

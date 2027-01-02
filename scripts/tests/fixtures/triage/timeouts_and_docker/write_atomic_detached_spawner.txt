@@ -1,0 +1,8 @@
+import os, pathlib, subprocess, sys, time
+pf = pathlib.Path(sys.argv[1])
+gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)
+tmp = pf.with_suffix('.tmp')
+tmp.write_text(f'{os.getpid()} {gc.pid}\n', encoding='utf-8')
+os.replace(tmp, pf)
+print('DETACHED_READY', flush=True)
+time.sleep(60)

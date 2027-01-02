@@ -1,0 +1,9 @@
+Resource usage:
+ Common:
+  GLOBAL:0
+code for sm_80
+ Function _Z6k_testPi:
+  REG:64 STACK:128 SHARED:0 LOCAL:0
+code for sm_89
+ Function _Z6k_testPi:
+  REG:48 STACK:0 SHARED:0 LOCAL:0

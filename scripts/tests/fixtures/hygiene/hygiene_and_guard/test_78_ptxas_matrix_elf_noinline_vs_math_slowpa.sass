@@ -1,0 +1,13 @@
+
+        Function : _Z9k_vote_okPi
+        /*0000*/                   CALL.REL.NOINC 0x0020 ;
+        /*0010*/                   EXIT ;
+        /*0020*/                   ISETP.NE.U32.AND P0, PT, R4, 0x1, PT ;
+        /*0030*/                   WARPSYNC R3 ;
+        /*0040*/                   IMAD.MOV.U32 R5, RZ, RZ, 0x0 ;
+        /*0050*/                   VOTE.ANY R4, PT, !P0 ;
+        /*0060*/                   LOP3.LUT P0, RZ, R4, R3, RZ, 0xc0, !PT ;
+        /*0070*/                   IMAD.MOV.U32 R4, RZ, RZ, R2 ;
+        /*0080*/                   SEL R3, RZ, 0x1, !P0 ;
+        /*0090*/                   RET.REL.NODEC R4 0x0 ;
+        

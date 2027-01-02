@@ -1,0 +1,33 @@
+Function : _Z18k_ballot_and_syncv
+    /*0010*/                   CALL.REL.NOINC 0x0040 ;
+    /*0020*/                   CALL.REL.NOINC 0x00c0 ;
+    /*0030*/                   EXIT ;
+    /*0040*/                   ISETP.NE.U32.AND P1, PT, R8, 0x1, PT ;
+    /*0050*/                   WARPSYNC R9 ;
+    /*0060*/                   VOTE.ANY R8, PT, !P1 ;
+    /*0070*/                   LOP3.LUT R10, R8, R9, RZ, 0xc0, !PT ;
+    /*0080*/                   IMAD.MOV.U32 R8, RZ, RZ, R11 ;
+    /*0090*/                   IMAD.MOV.U32 R9, RZ, RZ, 0x0 ;
+    /*00a0*/                   RET.REL.NODEC R8 0x0 ;
+    /*00b0*/                   NOP ;
+    /*00c0*/                   IMAD.MOV.U32 R15, RZ, RZ, 0x0 ;
+    /*00d0*/                   WARPSYNC R21 ;
+    /*00e0*/                   RET.REL.NODEC R14 0x0 ;
+Function : _Z15k_real_frcp_rnv
+    /*0010*/                   CALL.REL.NOINC 0x0040 ;
+    /*0020*/                   CALL.ABS.NOINC R2 ;
+    /*0030*/                   EXIT ;
+    /*0040*/                   IADD3 R11, R12, 0x1800000, RZ ;
+    /*0050*/                   BSSY B3, 0x00c0 ;
+    /*0060*/                   LOP3.LUT R15, R11, 0x7f800000, RZ, 0xc0, !PT ;
+    /*0070*/                   ISETP.NE.U32.AND P2, PT, R15, 0x1800000, PT ;
+    /*0080*/              @!P2 MUFU.RCP R11, R12 ;
+    /*0090*/              @!P2 BRA 0x00b0 ;
+    /*00a0*/                   FFMA R11, R12, R11, R11 ;
+    /*00b0*/                   RET.REL.NODEC R14 0x0 ;
+Function : _Z17k_fake_ws_mathfnv
+    /*0010*/                   CALL.REL.NOINC 0x0030 ;
+    /*0020*/                   EXIT ;
+    /*0030*/                   WARPSYNC R9 ;
+    /*0040*/                   FFMA R10, R11, R12, R13 ;
+    /*0050*/                   RET.REL.NODEC R8 0x0 ;

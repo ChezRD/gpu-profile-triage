@@ -1,0 +1,23 @@
+
+            CREATE TABLE TARGET_INFO_GPU (name TEXT, smCount INT, maxWarpsPerSm INT, totalMemory INT, memoryBandwidth REAL);
+            CREATE TABLE StringIds (id INT, value TEXT);
+            CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (
+                start INT, end INT, shortName INT, demangledName INT, correlationId INT,
+                gridX INT, gridY INT, gridZ INT, blockX INT, blockY INT, blockZ INT,
+                registersPerThread INT, staticSharedMemory INT, dynamicSharedMemory INT,
+                localMemoryPerThread INT, graphId INT, graphNodeId INT
+            );
+            CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY (
+                start INT, end INT, copyKind INT, bytes INT, correlationId INT, srcKind INT, dstKind INT
+            );
+            CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME (start INT, end INT, nameId INT, correlationId INT);
+            INSERT INTO TARGET_INFO_GPU VALUES ('Test GPU', 34, 48, 16000000000, 288000000000.0);
+            INSERT INTO StringIds VALUES (1, 'k_attn_sparse'), (2, 'k_scatter_pages'), (3, 'cudaMemcpyAsync');
+            -- Warmup kernel [0, 1ms], startup gap [1ms, 4ms] (3ms), then steady concurrent window [4ms, 54ms]
+            INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES
+                (0, 1000000, 1, 1, 1, 112, 1, 1, 128, 1, 1, 122, 544, 0, 0, 0, 0),
+                (4000000, 54000000, 1, 1, 2, 112, 1, 1, 128, 1, 1, 122, 544, 0, 0, 0, 0),
+                (10000000, 20000000, 2, 2, 3, 64, 1, 1, 128, 1, 1, 18, 0, 0, 0, 0, 0);
+            -- 40 overlapped pinned H2D copies (100% hidden inside [4ms, 54ms], 400KB each -> ~10 GB/s)
+            INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (990000, 4000000, 3, 10);
+            

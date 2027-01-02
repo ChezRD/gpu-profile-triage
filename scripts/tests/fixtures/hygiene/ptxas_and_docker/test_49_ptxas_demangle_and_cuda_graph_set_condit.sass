@@ -1,0 +1,13 @@
+Function : _Z21k_graph_cond_approvedy
+    /*0010*/                   MOV R9, 0x8 ;
+    /*0020*/                   LDC.64 R10, c[0x4][R9] ;
+    /*0030*/                   CALL.ABS.NOINC R10 ;
+    /*0040*/                   EXIT ;
+Function : _Z22k_other_c4_fn_rejectedv
+    /*0010*/                   MOV R9, 0x10 ;
+    /*0020*/                   LDC.64 R10, c[0x4][R9] ;
+    /*0030*/                   CALL.ABS.NOINC R10 ;
+    /*0040*/                   EXIT ;
+Function : _Z21k_raw_indirect_call_fv
+    /*0010*/                   CALL.ABS.NOINC R2 ;
+    /*0020*/                   EXIT ;

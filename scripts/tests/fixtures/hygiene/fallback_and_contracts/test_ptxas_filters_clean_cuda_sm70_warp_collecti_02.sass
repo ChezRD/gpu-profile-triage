@@ -1,0 +1,8 @@
+	Function : k_spill
+	/*0010*/ CALL.REL.NOINC 0x100 ;
+	/*0020*/ EXIT ;
+	/*0100*/ STL [R1+0x0], R4 ;
+	/*0110*/ WARPSYNC R5 ;
+	/*0120*/ SHFL.BFLY PT, R4, R4, 0x10, 0x1f ;
+	/*0130*/ LDL R4, [R1+0x0] ;
+	/*0140*/ RET.REL.NODEC R6 0x0 ;

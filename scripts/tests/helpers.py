@@ -30,6 +30,7 @@ def _detect_local_gpu_arch() -> str | None:
         res = subprocess.run(
             [smi, "--query-gpu=compute_cap", "--format=csv,noheader"],
             capture_output=True, text=True, timeout=5,
+            check=False,
         )
         if res.returncode != 0:
             return None
@@ -47,7 +48,7 @@ def _docker_daemon_ok() -> bool:
     if not shutil.which("docker"):
         return False
     try:
-        res = subprocess.run(["docker", "info"], capture_output=True, text=True, timeout=5)
+        res = subprocess.run(["docker", "info"], capture_output=True, text=True, timeout=5, check=False)
         return res.returncode == 0
     except Exception:
         return False
@@ -61,7 +62,7 @@ def _nvcc_supports_arch(arch: str) -> bool:
     base = arch[:-1] if (len(arch) > 4 and arch[-1] in ("a", "f")) else arch
     for flag, prefix in (("--list-gpu-code", "sm_"), ("--list-gpu-arch", "compute_")):
         try:
-            res = subprocess.run([nvcc, flag], capture_output=True, text=True, timeout=5)
+            res = subprocess.run([nvcc, flag], capture_output=True, text=True, timeout=5, check=False)
             if res.returncode == 0 and res.stdout.strip():
                 supported = {
                     "sm_" + ln.strip()[len(prefix):]
@@ -75,18 +76,45 @@ def _nvcc_supports_arch(arch: str) -> bool:
     return arch in ("sm_80", "sm_86", "sm_89", "sm_90a")
 
 
+@functools.lru_cache(maxsize=8)
+def _docker_image_present(tag: str) -> bool:
+    """Return True iff `tag` is already present locally in Docker (never triggers auto-build)."""
+    if not _docker_daemon_ok():
+        return False
+    try:
+        res = subprocess.run(["docker", "image", "inspect", tag], capture_output=True, text=True, timeout=5, check=False)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
 @functools.lru_cache(maxsize=16)
 def _has_ptxas_backend(arch: str = "sm_89") -> bool:
-    """Return True if `ptxas-matrix` can compile `arch` via host `nvcc`+`cuobjdump` OR Docker fallback."""
+    """Return True if `ptxas-matrix` can compile `arch` via host `nvcc`+`cuobjdump` OR pre-built Docker image."""
     if shutil.which("nvcc") and shutil.which("cuobjdump") and _nvcc_supports_arch(arch):
         return True
-    return _docker_daemon_ok()
+    from gpu_diag_lib.common import CUDA_LEGACY_IMAGE_DEFAULT, CUDA_MODERN_IMAGE_DEFAULT
+    if arch in ("sm_61", "sm_70"):
+        return _docker_image_present(CUDA_LEGACY_IMAGE_DEFAULT)
+    return _docker_image_present(CUDA_MODERN_IMAGE_DEFAULT)
 
 
 @functools.lru_cache(maxsize=1)
 def _has_cuobjdump_backend() -> bool:
-    """Return True if `cuobjdump` is available on host OR via Docker fallback."""
-    return bool(shutil.which("cuobjdump") or _docker_daemon_ok())
+    """Return True if `cuobjdump` is available on host OR via a pre-built Docker CUDA image."""
+    if shutil.which("cuobjdump"):
+        return True
+    from gpu_diag_lib.common import CUDA_LEGACY_IMAGE_DEFAULT, CUDA_MODERN_IMAGE_DEFAULT
+    return _docker_image_present(CUDA_MODERN_IMAGE_DEFAULT) or _docker_image_present(CUDA_LEGACY_IMAGE_DEFAULT)
+
+
+@functools.lru_cache(maxsize=1)
+def _has_faial_backend() -> bool:
+    """Return True if native `faial-drf` OR pre-built `gpu-triage-faial` Docker image is available."""
+    if shutil.which("faial-drf"):
+        return True
+    from gpu_diag_lib.common import FAIAL_DOCKER_IMAGE_DEFAULT
+    return _docker_image_present(FAIAL_DOCKER_IMAGE_DEFAULT)
 
 
 @functools.lru_cache(maxsize=1)
@@ -98,7 +126,7 @@ def _jscpd_available() -> bool:
 
 def run_diag(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     cmd = [sys.executable, str(DIAG), *args]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if check and res.returncode != 0:
         raise AssertionError(
             f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n"

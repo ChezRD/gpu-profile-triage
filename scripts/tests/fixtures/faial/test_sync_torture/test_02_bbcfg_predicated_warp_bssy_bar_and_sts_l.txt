@@ -1,0 +1,27 @@
+digraph G {
+subgraph "cluster_k_haz" {
+"BB0"
+[label="{<entry>  BSSY B0, `(.L_1)\l  STS [R4], R5 ;\l|<exit0>  @P0 BRA `(.L_2) ;\l}"]
+"BB0":exit0:e -> "BB1":entry:n [style=solid];
+"BB0":exit0:s -> "BB2":entry:n [style=solid];
+"BB1"
+[label="{<entry>  @P1 SHFL.IDX PT, R2, R3, RZ, 0x1f ;\l  BAR.SYNC.DEFER_BLOCKING 0x0 ;\l}"]
+"BB1":entry:s -> "BB2":entry:n [style=solid];
+"BB2"
+[label="{<entry>  BSYNC B0 ;\l  LDS R6, [R4] ;\l}"]
+}
+subgraph "cluster_k_no_sync" {
+"E0"
+[label="{<entry>  STS [R0], R1 ;\l  SHFL.IDX PT, R2, R1, RZ, 0x1f ;\l  LDS R3, [R4] ;\l}"]
+}
+subgraph "cluster_k_synced" {
+"S0"
+[label="{<entry>  STS [R0], R1 ;\l}"]
+"S0":entry:s -> "S1":entry:n [style=solid];
+"S1"
+[label="{<entry>  BAR.SYNC.DEFER_BLOCKING 0x0 ;\l}"]
+"S1":entry:s -> "S2":entry:n [style=solid];
+"S2"
+[label="{<entry>  LDS R3, [R4] ;\l}"]
+}
+}

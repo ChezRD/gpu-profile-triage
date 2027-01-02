@@ -1,0 +1,23 @@
+	Function : k_bsync_only
+	/*2f70*/ @P0 CALL.REL.NOINC 0x2f90 ;
+	/*2f80*/ BRA 0x2330 ;
+	/*2f90*/ BSYNC B2 ;
+	/*2fa0*/ ISETP.NE.AND P5, PT, R58, RZ, PT ;
+	/*2fb0*/ EXIT ;
+	Function : k_loop_exit_jump_over_bra
+	/*2820*/ @P0 CALL.REL.NOINC 0x2840 ;
+	/*2830*/ BRA 0x2100 ;
+	/*2840*/ S2R R2, SR_CTAID.X ;
+	/*2850*/ LOP3.LUT R4, R0, 0x1f, RZ, 0xc0, !PT ;
+	/*2860*/ EXIT ;
+	Function : k_real_outlined
+	/*30b0*/ @P5 CALL.REL.NOINC 0x30d0 ;
+	/*30c0*/ BRA 0x2cc0 ;
+	/*30d0*/ BSYNC B2 ;
+	/*30e0*/ ISETP.NE.AND P5, PT, R58, RZ, PT ;
+	/*3100*/ CALL.REL.NOINC 0x36a0 ;
+	/*3160*/ CALL.REL.NOINC 0x36a0 ;
+	/*36a0*/ IMAD.SHL.U32 R25, R24, 0x2, RZ ;
+	/*36b0*/ BSSY B0, 0x37f0 ;
+	/*36c0*/ FFMA R100, R24, 1.84467440737095516160e+19, RZ ;
+	/*36d0*/ RET.REL.NODEC R4 0x0 ;

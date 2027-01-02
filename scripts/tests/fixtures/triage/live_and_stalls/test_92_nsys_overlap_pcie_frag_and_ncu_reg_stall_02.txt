@@ -1,0 +1,18 @@
+
+            CREATE TABLE TARGET_INFO_GPU (name TEXT, smCount INT, maxWarpsPerSm INT, totalMemory INT, memoryBandwidth REAL);
+            CREATE TABLE StringIds (id INT, value TEXT);
+            CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (
+                start INT, end INT, shortName INT, demangledName INT, correlationId INT,
+                gridX INT, gridY INT, gridZ INT, blockX INT, blockY INT, blockZ INT,
+                registersPerThread INT, staticSharedMemory INT, dynamicSharedMemory INT,
+                localMemoryPerThread INT, graphId INT, graphNodeId INT
+            );
+            CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY (
+                start INT, end INT, copyKind INT, bytes INT, correlationId INT, srcKind INT, dstKind INT
+            );
+            INSERT INTO TARGET_INFO_GPU VALUES ('Test GPU', 34, 48, 16000000000, 288000000000.0);
+            INSERT INTO StringIds VALUES (1, 'k_dummy');
+            INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES
+                (0, 5000000, 1, 1, 1, 64, 1, 1, 128, 1, 1, 32, 0, 0, 0, 0, 0),
+                (6000000, 7000000, 1, 1, 2, 64, 1, 1, 128, 1, 1, 32, 0, 0, 0, 0, 0);
+            

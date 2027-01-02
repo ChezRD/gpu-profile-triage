@@ -1,0 +1,22 @@
+	code for sm_89
+		Function : _Z11k_test_immaPKaPa
+	.headerflags	@"EF_CUDA_TEXMODE_UNIFIED"
+	/*0000*/                   LDG.E.128 R4, [R2.64] ;
+	/*0010*/                   STS.128 [R8], R4 ;
+	/*0020*/                   BAR.SYNC 0x0 ;
+	/*0030*/                   LDSM.16.M88.4 R12, [R8] ;
+	/*0040*/                   IMMA.16832.S8.S8 R16, R12, R20, R16 ;
+	/*0050*/                   IMMA.16832.S8.S8 R20, R12, R24, R20 ;
+	/*0060*/                   MUFU.EX2 R28, R28 ;
+	/*0070*/                   STG.E.128 [R6.64], R16 ;
+	/*0080*/                   EXIT ;
+		..........
+
+		Function : _Z13k_test_helperPf
+	.headerflags	@"EF_CUDA_TEXMODE_UNIFIED"
+	/*0000*/                   STL [R1], R4 ;
+	/*0010*/                   SHFL.BFLY PT, R4, R4, 0x10, 0x1f ;
+	/*0020*/                   LDL R4, [R1] ;
+	/*0030*/                   CCTL.IVALL ;
+	/*0040*/                   EXIT ;
+		..........

@@ -1,0 +1,34 @@
+	Function : k_spin_l1_wipe
+	/*0100*/ LDG.E.STRONG.GPU R2, [R4.64] ;
+	/*0110*/ MEMBAR.ALL.GPU ;
+	/*0120*/ CCTL.IVALL ;
+	/*0130*/ ISETP.EQ.AND P0, PT, R2, RZ, PT ;
+	/*0140*/ @P0 BRA 0x0100 ;
+	/*0150*/ EXIT ;
+	Function : k_spin_relaxed_ok
+	/*0100*/ LDG.E.CG R2, [R4.64] ;
+	/*0110*/ ISETP.EQ.AND P0, PT, R2, RZ, PT ;
+	/*0120*/ @P0 BRA 0x0100 ;
+	/*0130*/ MEMBAR.ALL.GPU ;
+	/*0140*/ CCTL.IVALL ;
+	/*0150*/ EXIT ;
+	Function : k_cp_async_no_wait
+	/*0100*/ LDGSTS.E.BYPASS.128 [R6], [R4.64] ;
+	/*0110*/ BAR.SYNC 0x0 ;
+	/*0120*/ LDS.128 R8, [R6] ;
+	/*0130*/ EXIT ;
+	Function : k_cp_async_missing_depbar_le
+	/*0100*/ LDGSTS.E.BYPASS.128 [R6], [R4.64] ;
+	/*0110*/ LDGDEPBAR ;
+	/*0120*/ BAR.SYNC 0x0 ;
+	/*0130*/ LDSM.16.M88.4 R8, [R6] ;
+	/*0140*/ EXIT ;
+	Function : k_cp_async_valid_and_named_bars
+	/*0100*/ LDGSTS.E.BYPASS.128 [R6], [R4.64] ;
+	/*0110*/ LDGDEPBAR ;
+	/*0120*/ DEPBAR.LE SB0, 0x0 ;
+	/*0130*/ BAR.SYNC 0x0 ;
+	/*0140*/ LDSM.16.M88.4 R8, [R6] ;
+	/*0150*/ BAR.ARV 0x1, 0x40 ;
+	/*0160*/ BAR.SYNC 0x2, 0x40 ;
+	/*0170*/ EXIT ;

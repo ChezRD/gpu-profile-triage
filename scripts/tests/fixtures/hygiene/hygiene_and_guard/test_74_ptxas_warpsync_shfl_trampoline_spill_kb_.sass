@@ -1,0 +1,25 @@
+
+        Function : _Z18k_div_shfl_spilledPv
+        /*0000*/                   IMAD.MOV.U32 R1, RZ, RZ, c[0x0][0x28] ;
+        /*0010*/                   CALL.REL.NOINC 0x0040 ;
+        /*0020*/                   CALL.REL.NOINC 0x0040 ;
+        /*0030*/                   EXIT ;
+        /*0040*/                   STL [R1+0x10], R2 ;
+        /*0050*/                   STL [R1+0xc], R0 ;
+        /*0060*/                   WARPSYNC R17 ;
+        /*0070*/                   IMAD.MOV.U32 R2, RZ, RZ, 0x1f ;
+        /*0080*/                   LDL.LU R0, [R1+0x8] ;
+        /*0090*/                   SHFL.IDX PT, R21, R0, R21, R2 ;
+        /*00a0*/                   LDL.LU R2, [R1+0x10] ;
+        /*00b0*/                   LDL.LU R0, [R1+0xc] ;
+        /*00c0*/                   IMAD.MOV.U32 R17, RZ, RZ, 0x0 ;
+        /*00d0*/                   RET.REL.NODEC R16 0x0 ;
+
+        Function : _Z16k_clean_shfl_thkPv
+        /*0000*/                   CALL.REL.NOINC 0x0020 ;
+        /*0010*/                   EXIT ;
+        /*0020*/                   IMAD.MOV.U32 R7, RZ, RZ, 0x0 ;
+        /*0030*/                   WARPSYNC R5 ;
+        /*0040*/                   SHFL.IDX PT, R5, R11, R10, 0x1f ;
+        /*0050*/                   RET.REL.NODEC R6 0x0 ;
+        
