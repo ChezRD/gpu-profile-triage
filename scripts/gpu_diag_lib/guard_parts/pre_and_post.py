@@ -6,7 +6,11 @@ from pathlib import Path
 from typing import Any
 
 from .ledger_and_scope import (
+    _FAIAL_BLOCKED_ALL_SUBCMDS,
+    _FAIAL_BLOCKED_SOFT_SUBCMDS,
+    _GIT_COMMIT_RE,
     _GPU_DIAG_INSPECT_SUBCMDS,
+    _NATIVE_FAIAL_CMD_RE,
     _NATIVE_INSPECT_CMD_RE,
     _NATIVE_VERIFY_CMD_RE,
     _PY_INLINE_CODE_RE,
@@ -14,36 +18,93 @@ from .ledger_and_scope import (
     AUDIT_WARN_RE,
     FAIAL_FAIL_RE,
     FAIAL_REAL_RACE_RE,
-    FAIAL_WARN_RE,
     MAX_BLIND_EDITS,
     PURE_INT_BAN_PATTERNS,
     PURE_INT_GUARD,
     SKILL_MD,
+    _active_faial_records,
     _apply_sanitize_exemptions,
+    _check_faial_silencing,
     _extract_faial_target_from_tokens,
+    _extract_faial_warnings,
     _extract_tool_call,
+    _faial_followup_sig,
     _file_has_shared_and_sync,
     _file_sha16,
+    _format_faial_followup_message,
+    _has_hard_faial_failure,
     _has_shell_bypass,
     _is_cuda_path,
+    _is_gpu_kernel_path,
+    _is_opencl_path,
     _is_valid_manifest,
     _latest_compaction_step,
     _manifest_covers_audit,
     _parse_gpu_diag_invocations,
+    _prune_deleted,
     _read_recent_cmd_output,
     _resolve_base_dir,
     _save_ledger,
+    _scan_bg_faial_results,
     _sync_faial_warnings_flat,
 )
 
 
-def _handle_pre_tool_use(payload: dict[str, Any], ledger: dict[str, Any]) -> dict[str, Any]:
+def _handle_pre_tool_use(
+    payload: dict[str, Any],
+    ledger: dict[str, Any],
+    art_dir: Path | None = None,
+) -> dict[str, Any]:
     tname, args = _extract_tool_call(payload)
+    ws_pre = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else []
+
+    if tname == "run_command":
+        cmd = str(args.get("CommandLine") or "")
+        sil_err = _check_faial_silencing(cmd)
+        if sil_err:
+            return {"decision": "deny", "reason": sil_err}
+
+        bg_ch = _scan_bg_faial_results(str(payload.get("transcriptPath") or ""), ledger, ws_pre)
+        _prune_deleted(ledger)
+        if bg_ch and art_dir is not None:
+            _save_ledger(art_dir, ledger)
+
+        recs = _active_faial_records(ledger, ws_pre)
+        has_fallback_fail = bool(
+            not recs
+            and ledger.get("faial_parse_failed")
+            and not ledger.get("sanitize_ok")
+            and not (ledger.get("faial_warnings_by_key") or {})
+        )
+        if recs or has_fallback_fail:
+            if _GIT_COMMIT_RE.search(cmd):
+                return {
+                    "decision": "deny",
+                    "reason": _format_faial_followup_message(
+                        recs,
+                        fallback=has_fallback_fail,
+                        heading="GPU Profile Triage Gate (unresolved faial failure — `git commit` blocked):",
+                    ),
+                }
+            invs = _parse_gpu_diag_invocations(cmd)
+            blocked_set = _FAIAL_BLOCKED_ALL_SUBCMDS if (has_fallback_fail or _has_hard_faial_failure(recs)) else _FAIAL_BLOCKED_SOFT_SUBCMDS
+            for sc, *_ in invs:
+                if sc in blocked_set:
+                    return {
+                        "decision": "deny",
+                        "reason": _format_faial_followup_message(
+                            recs,
+                            fallback=has_fallback_fail,
+                            heading=f"GPU Profile Triage Gate (unresolved faial failure — `{sc}` blocked):",
+                        ),
+                    }
+        return {"decision": "allow"}
+
     if tname not in ("edit_file", "write_file"):
         return {"decision": "allow"}
 
     path_str = str(args.get("Path") or "")
-    if not _is_cuda_path(path_str):
+    if not _is_gpu_kernel_path(path_str):
         return {"decision": "allow"}
 
     # 1. SKILL.md full-read gate (post-compaction OR after a sliced partial read)
@@ -59,7 +120,7 @@ def _handle_pre_tool_use(payload: dict[str, Any], ledger: dict[str, Any]) -> dic
                 ),
             }
 
-    # 2. 100% check-coverage gate before editing CUDA code after triage/manifest
+    # 2. 100% check-coverage gate before editing GPU kernel code after triage/manifest
     pending_mf = str(ledger.get("pending_manifest") or "").strip()
     if pending_mf and _is_valid_manifest(pending_mf):
         return {
@@ -81,13 +142,13 @@ def _handle_pre_tool_use(payload: dict[str, Any], ledger: dict[str, Any]) -> dic
                 "decision": "deny",
                 "reason": (
                     f"2-Edit Stop-Loss Gate: `{path_str}` was edited {cnt} times in a row without "
-                    "profiler/SASS/DRF inspection. Run `gpu_diag.py` (`audit`, `ptxas-matrix`, `faial`, "
-                    "`ncu-capture`, `sanitize`) or `cuobjdump`/`nvdisasm` before editing again."
+                    "profiler/ISA/DRF inspection. Run `gpu_diag.py` (`audit`/`xe-audit`, `ptxas-matrix`/`xe-ocloc-matrix`, "
+                    "`faial`/`xe-faial`, `ncu-capture`/`xe-hotspots`, `sanitize`/`xe-sanitize`) before editing again."
                 ),
             }
 
-    # 4. Optional Pure-INT Materialization Gate
-    if PURE_INT_GUARD:
+    # 4. Optional Pure-INT Materialization Gate (CUDA kernels)
+    if PURE_INT_GUARD and _is_cuda_path(path_str):
         chunks: list[str] = []
         if tname == "write_file":
             chunks.append(str(args.get("Content") or ""))
@@ -147,7 +208,7 @@ def _handle_post_tool_use(payload: dict[str, Any], art_dir: Path, ledger: dict[s
 
     if tname in ("edit_file", "write_file") and not err_str:
         path_str = str(args.get("Path") or "")
-        if _is_cuda_path(path_str):
+        if _is_gpu_kernel_path(path_str):
             p_ed = Path(path_str).expanduser()
             if not p_ed.is_absolute():
                 p_ed = _resolve_base_dir(None, payload) / p_ed
@@ -162,7 +223,11 @@ def _handle_post_tool_use(payload: dict[str, Any], art_dir: Path, ledger: dict[s
             if norm not in ed_cu:
                 ed_cu.append(norm)
             ledger["edited_cuda_files"] = ed_cu
-            ledger["sanitize_ok"] = False
+            if _is_opencl_path(norm):
+                ledger["xe_sanitize_ok"] = False
+                ledger["xe_sync_check_ok"] = False
+            else:
+                ledger["sanitize_ok"] = False
             streaks = dict(ledger.get("cuda_edit_streak") or {})
             streaks[norm] = int(streaks.get(norm, 0)) + 1
             ledger["cuda_edit_streak"] = streaks
@@ -193,6 +258,7 @@ def _handle_post_tool_use(payload: dict[str, Any], art_dir: Path, ledger: dict[s
             ledger["dirty_after_edit"] = False
             ledger["dirty_files"] = []
 
+        handled_faial = False
         for subcmd, out_file, out_dir, sub_toks, inv_dir, trailing_op in invocations:
             base_d = _resolve_base_dir(inv_dir, payload)
             if subcmd == "triage" and (out_dir or out_file) and not failed:
@@ -251,29 +317,29 @@ def _handle_post_tool_use(payload: dict[str, Any], art_dir: Path, ledger: dict[s
                         ledger["pending_manifest"] = ""
                         if checked_mf_resolved and _manifest_covers_audit(checked_mf_resolved):
                             ledger["audit_warnings"] = []
-            elif subcmd == "audit":
+            elif subcmd in ("audit", "xe-audit", "xe-cpu-audit"):
                 if AUDIT_WARN_RE.search(out_text) or "exit status 2" in err_str.lower():
                     m_aw = AUDIT_WARN_RE.search(out_text)
                     ledger["audit_warnings"] = [m_aw.group(0).strip() if m_aw else "EXIT 2 [AUDIT_WARNINGS]"]
                 elif not failed and not _has_shell_bypass(cmd, trailing_op, sub_toks) and "--allow-warnings" not in sub_toks:
                     ledger["audit_warnings"] = []
-            elif subcmd == "faial":
-                warns = [m.group(0).strip() for m in FAIAL_WARN_RE.finditer(out_text)]
-                has_specific_cost = any(
-                    re.search(r"FAIAL_COST_(?:BC_NONZERO|UA_UNCOALESCED|(?:BC|UA)_WARNING)", w)
-                    for w in warns
-                )
-                if has_specific_cost:
-                    warns = [w for w in warns if not re.match(r"EXIT\s+2\s+\[FAIAL_COST_WARNINGS\]", w)]
+            elif subcmd in ("faial", "xe-faial"):
+                handled_faial = True
+                warns = _extract_faial_warnings(out_text)
                 if "--allow-cost-warnings" in sub_toks and not failed:
                     warns = [w for w in warns if not re.search(r"FAIAL_COST_(?:BC_NONZERO|UA_UNCOALESCED)|FAIAL_COST_WARNINGS", w)]
                 faial_bad = failed or _has_shell_bypass(cmd, trailing_op, sub_toks) or bool(FAIAL_FAIL_RE.search(out_text)) or bool(warns)
                 tgt_file = _extract_faial_target_from_tokens(sub_toks, base_d)
+                is_ocl = (subcmd == "xe-faial") or _is_opencl_path(tgt_file)
                 by_key = dict(ledger.get("faial_warnings_by_key") or {})
-                wkey = tgt_file or "default"
+                wkey = tgt_file or ("xe_default" if is_ocl else "default")
                 if faial_bad:
                     ledger["faial_parse_failed"] = True
-                    by_key[wkey] = {"file": tgt_file, "warnings": warns[:5] if warns else ["FAIAL_COMMAND_FAILED"]}
+                    by_key[wkey] = {
+                        "file": tgt_file,
+                        "platform": "opencl" if is_ocl else "cuda",
+                        "warnings": warns[:5] if warns else ["FAIAL_COMMAND_FAILED"],
+                    }
                     ledger["faial_warnings_by_key"] = by_key
                     _sync_faial_warnings_flat(ledger)
                     _apply_sanitize_exemptions(ledger)
@@ -311,6 +377,7 @@ def _handle_post_tool_use(payload: dict[str, Any], art_dir: Path, ledger: dict[s
                     _sync_faial_warnings_flat(ledger)
                     if not remaining and not ledger.get("faial_warnings"):
                         ledger["faial_parse_failed"] = False
+                        ledger["faial_followup_notified_sig"] = ""
             elif subcmd == "sanitize" and not failed:
                 # Require all-4 tools (no `--tools memcheck` subset) before granting runtime DRF exemption.
                 is_partial_tools = False
@@ -329,27 +396,86 @@ def _handle_post_tool_use(payload: dict[str, Any], art_dir: Path, ledger: dict[s
                 if not is_partial_tools and not _has_shell_bypass(cmd, trailing_op, sub_toks) and not san_failed_out and san_has_pass:
                     ledger["sanitize_ok"] = True
                     _apply_sanitize_exemptions(ledger)
+            elif subcmd in ("xe-sync-check", "sync-check") and not failed:
+                tgt_sc = _extract_faial_target_from_tokens(sub_toks, base_d)
+                if subcmd == "xe-sync-check" or _is_opencl_path(tgt_sc):
+                    sc_failed = bool(re.search(r'"passed"\s*:\s*false|\bFAIL\b', out_text))
+                    sc_pass = (not out_text.strip()) or bool(re.search(r'"passed"\s*:\s*true|\bPASS\b', out_text))
+                    if not _has_shell_bypass(cmd, trailing_op, sub_toks) and not sc_failed and sc_pass:
+                        ledger["xe_sync_check_ok"] = True
+                        _apply_sanitize_exemptions(ledger)
+            elif subcmd == "xe-sanitize" and not failed:
+                xs_failed = bool(re.search(r'"passed"\s*:\s*false|\bFAIL\b', out_text))
+                xs_pass = (not out_text.strip()) or bool(re.search(r'"passed"\s*:\s*true|\bPASS\b', out_text))
+                if not _has_shell_bypass(cmd, trailing_op, sub_toks) and not xs_failed and xs_pass:
+                    ledger["xe_sanitize_ok"] = True
+                    _apply_sanitize_exemptions(ledger)
+
+        if not handled_faial and not is_py_inline and _NATIVE_FAIAL_CMD_RE.search(cmd):
+            n_warns = _extract_faial_warnings(out_text)
+            if failed or bool(FAIAL_FAIL_RE.search(out_text)) or bool(n_warns):
+                by_key = dict(ledger.get("faial_warnings_by_key") or {})
+                by_key["native_faial"] = {
+                    "file": "",
+                    "platform": "cuda",
+                    "warnings": n_warns[:5] if n_warns else ["FAIAL_COMMAND_FAILED"],
+                }
+                ledger["faial_parse_failed"] = True
+                ledger["faial_warnings_by_key"] = by_key
+                _sync_faial_warnings_flat(ledger)
+                _apply_sanitize_exemptions(ledger)
 
         _save_ledger(art_dir, ledger)
     return {}
 
 
 def _handle_pre_invocation(payload: dict[str, Any], art_dir: Path, ledger: dict[str, Any]) -> dict[str, Any]:
-    cp_step = _latest_compaction_step(str(payload.get("transcriptPath") or ""))
+    tp = str(payload.get("transcriptPath") or "")
+    ws_pi = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else []
+    cp_step = _latest_compaction_step(tp)
+    notices: list[str] = []
+    dirty = False
+
+    if _scan_bg_faial_results(tp, ledger, ws_pi):
+        dirty = True
+    _prune_deleted(ledger)
+
     if ledger.get("triage_active") and cp_step >= 0 and cp_step != int(ledger.get("last_notified_cp", -1)):
         ledger["last_notified_cp"] = cp_step
+        dirty = True
+        notices.append(
+            f"[GPU-PROFILE-TRIAGE COMPACTION RECOVERY] Re-read `{SKILL_MD}` before editing CUDA/OpenCL code. "
+            "Do not skip check-coverage, faial/xe-faial DRF, ptxas-matrix/xe-ocloc-matrix, or EXIT 2 [AUDIT_WARNINGS]."
+        )
+
+    faial_sig = _faial_followup_sig(ledger, ws_pi)
+    if faial_sig:
+        if faial_sig != str(ledger.get("faial_followup_notified_sig") or ""):
+            ledger["faial_followup_notified_sig"] = faial_sig
+            dirty = True
+            recs = _active_faial_records(ledger, ws_pi)
+            notices.append(
+                _format_faial_followup_message(
+                    recs,
+                    fallback=(not recs),
+                )
+            )
+    elif ledger.get("faial_followup_notified_sig"):
+        ledger["faial_followup_notified_sig"] = ""
+        dirty = True
+
+    if dirty:
         _save_ledger(art_dir, ledger)
+    if notices:
         return {
             "injectSteps": [
                 {
                     "systemMessage": {
-                        "systemMessage": (
-                            f"[GPU-PROFILE-TRIAGE COMPACTION RECOVERY] Re-read `{SKILL_MD}` before editing CUDA code. "
-                            "Do not skip check-coverage, faial DRF, ptxas-matrix, or EXIT 2 [AUDIT_WARNINGS]."
-                        )
+                        "systemMessage": "\n\n".join(notices)
                     }
                 }
-            ]
+            ],
+            "terminationBehavior": "",
         }
     return {}
 

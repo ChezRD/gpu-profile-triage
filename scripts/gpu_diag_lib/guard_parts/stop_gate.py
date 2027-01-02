@@ -10,8 +10,10 @@ from .ledger_and_scope import (
     MAX_STOP_BLOCKS,
     _active_faial_warnings,
     _is_in_scope_faial_file,
+    _is_opencl_path,
     _prune_deleted,
     _save_ledger,
+    _scan_bg_faial_results,
 )
 
 
@@ -29,6 +31,8 @@ def _handle_stop(payload: dict[str, Any], art_dir: Path, ledger: dict[str, Any])
     elif int(ledger.get("stop_blocks_this_turn", 0)) >= MAX_STOP_BLOCKS:
         return {}
 
+    ws_stop = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else []
+    bg_ch = _scan_bg_faial_results(str(payload.get("transcriptPath") or ""), ledger, ws_stop)
     _prune_deleted(ledger)
     reasons: list[str] = []
     scratch_reasons: list[str] = []
@@ -45,10 +49,16 @@ def _handle_stop(payload: dict[str, Any], art_dir: Path, ledger: dict[str, Any])
         chk = dfiles or ([last_p] if last_p else [])
         ns_d = [p for p in chk if not _is_scratch_path(p)]
         sc_d = [p for p in chk if _is_scratch_path(p)]
-        d_msg = (
-            f"Unverified CUDA edit: `{last_p}` was modified after the last passing "
-            f"verification command. Run `python3 {GPU_DIAG_PY}` (`hygiene`/`audit`/`ptxas-matrix`/`sanitize`) or tests before stopping."
-        )
+        if last_p and _is_opencl_path(last_p):
+            d_msg = (
+                f"Unverified OpenCL/Xe edit: `{last_p}` was modified after the last passing "
+                f"verification command. Run `python3 {GPU_DIAG_PY}` (`hygiene`/`xe-faial`/`xe-sync-check`/`xe-ocloc-matrix`/`xe-sanitize`) or tests before stopping."
+            )
+        else:
+            d_msg = (
+                f"Unverified CUDA edit: `{last_p}` was modified after the last passing "
+                f"verification command. Run `python3 {GPU_DIAG_PY}` (`hygiene`/`audit`/`ptxas-matrix`/`sanitize`) or tests before stopping."
+            )
         if ns_d or not sc_d:
             reasons.append(d_msg)
         else:
@@ -60,25 +70,35 @@ def _handle_stop(payload: dict[str, Any], art_dir: Path, ledger: dict[str, Any])
 
     unv_faial = ledger.get("unverified_faial_cuda") or []
     if unv_faial:
+        def _fmt_unv_faial(paths: list[str]) -> list[str]:
+            out_msgs: list[str] = []
+            cu_p = [p for p in paths if not _is_opencl_path(p)]
+            cl_p = [p for p in paths if _is_opencl_path(p)]
+            if cu_p:
+                out_msgs.append(
+                    f"Unverified __shared__ + __syncthreads() CUDA file(s): {', '.join(cu_p[:3])}. "
+                    f"Run `python3 {GPU_DIAG_PY} faial {cu_p[0]} --mode all -b 128` (or 4/4 `sanitize` if faial cannot parse)."
+                )
+            if cl_p:
+                out_msgs.append(
+                    f"Unverified __local + barrier() OpenCL/Xe file(s): {', '.join(cl_p[:3])}. "
+                    f"Run `python3 {GPU_DIAG_PY} xe-faial {cl_p[0]} --mode all` (or `xe-sync-check` + `xe-sanitize` if xe-faial cannot parse)."
+                )
+            return out_msgs
+
         ns_unv = [str(p) for p in unv_faial if not _is_scratch_path(str(p))]
         sc_unv = [str(p) for p in unv_faial if _is_scratch_path(str(p))]
         if ns_unv:
-            reasons.append(
-                f"Unverified __shared__ + __syncthreads() CUDA file(s): {', '.join(ns_unv[:3])}. "
-                f"Run `python3 {GPU_DIAG_PY} faial {ns_unv[0]} --mode all -b 128` (or 4/4 `sanitize` if faial cannot parse)."
-            )
+            reasons.extend(_fmt_unv_faial(ns_unv))
         if sc_unv:
             for sp in sc_unv:
                 if sp not in scratch_open:
                     scratch_open.append(sp)
             unrem_sc = [sp for sp in sc_unv if sp not in reminded_scratch]
             if unrem_sc:
-                scratch_reasons.append(
-                    f"Unverified __shared__ + __syncthreads() CUDA file(s): {', '.join(unrem_sc[:3])}. "
-                    f"Run `python3 {GPU_DIAG_PY} faial {unrem_sc[0]} --mode all -b 128` (or 4/4 `sanitize` if faial cannot parse)."
-                )
+                scratch_reasons.extend(_fmt_unv_faial(unrem_sc))
 
-    def _fmt_faial_stop_warn(fws: list[str]) -> str:
+    def _fmt_faial_stop_warn(fws: list[str], *, is_opencl: bool = False) -> str:
         undef_all = list(dict.fromkeys(
             m.group(1)
             for w in fws
@@ -89,23 +109,29 @@ def _handle_stop(payload: dict[str, Any], art_dir: Path, ledger: dict[str, Any])
         has_bc = any(re.search(r"FAIAL_COST_BC_WARNING|WARNING:\s*BC:", str(w), re.IGNORECASE) for w in fws)
         has_ua = any(re.search(r"FAIAL_COST_UA_WARNING|WARNING:\s*UA:", str(w), re.IGNORECASE) for w in fws)
         cmode = "cost" if (has_bc and has_ua) else ("bc" if has_bc else "ua")
+        sub_lbl = "xe-faial" if is_opencl else "faial"
+        tgt_ph = "<file.cl>" if is_opencl else "<file.cu>"
         param_hint = ""
         if scalar_u:
             p_flags = " ".join(
                 f"-p {v}={'4096' if v.lower() in ('n', 'k', 'l', 'seq_len', 'ctx_len', 'kv_len') else '128'}"
                 for v in scalar_u[:6]
             )
-            param_hint += f" (for undefined parameter(s) {', '.join(scalar_u[:6])}, re-run `python3 {GPU_DIAG_PY} faial <file.cu> --mode {cmode} -b 128 [--kernel <name>] {p_flags}`)"
+            param_hint += f" (for undefined parameter(s) {', '.join(scalar_u[:6])}, re-run `python3 {GPU_DIAG_PY} {sub_lbl} {tgt_ph} --mode {cmode} -b 128 [--kernel <name>] {p_flags}`)"
         if struct_u:
-            param_hint += f" (struct field(s) {', '.join(struct_u[:6])} cannot be passed via `-p`; verify via `ncu` or flatten param)"
+            param_hint += f" (struct field(s) {', '.join(struct_u[:6])} cannot be passed via `-p`; verify via `{'xe-hotspots' if is_opencl else 'ncu'}` or flatten param)"
+        fb_hint = (
+            "or verify with `xe-sync-check` + `xe-sanitize` / `xe-hotspots`"
+            if is_opencl
+            else "or verify with 4/4 `sanitize` + `sass-conflicts`"
+        )
         return (
-            "Unresolved `faial` WARNING(s) — fix root cause"
+            f"Unresolved `{sub_lbl}` WARNING(s) — fix root cause"
             + param_hint
-            + " (or verify with 4/4 `sanitize` + `sass-conflicts`): "
+            + f" ({fb_hint}): "
             + " | ".join(fws[:3])
         )
 
-    ws_stop = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else []
     faial_warns = _active_faial_warnings(ledger, ws_stop)
     if faial_warns:
         by_key_s = ledger.get("faial_warnings_by_key")
@@ -113,7 +139,9 @@ def _handle_stop(payload: dict[str, Any], art_dir: Path, ledger: dict[str, Any])
             edited_s = ledger.get("edited_cuda_files") or []
             ns_fw: list[str] = []
             sc_fw: list[str] = []
-            for rec in by_key_s.values():
+            ns_ocl = False
+            sc_ocl = False
+            for k_s, rec in by_key_s.items():
                 if not isinstance(rec, dict):
                     continue
                 rf = str(rec.get("file") or "")
@@ -122,31 +150,34 @@ def _handle_stop(payload: dict[str, Any], art_dir: Path, ledger: dict[str, Any])
                 rws = [str(w) for w in (rec.get("warnings") or []) if w]
                 if not rws:
                     continue
+                rec_ocl = (rec.get("platform") == "opencl") or _is_opencl_path(rf or str(k_s))
                 if rf and _is_scratch_path(rf):
                     if rf not in scratch_open:
                         scratch_open.append(rf)
                     if rf not in reminded_scratch:
                         sc_fw.extend(rws)
+                        sc_ocl = sc_ocl or rec_ocl
                 else:
                     ns_fw.extend(rws)
+                    ns_ocl = ns_ocl or rec_ocl
             if ns_fw:
-                reasons.append(_fmt_faial_stop_warn(list(dict.fromkeys(ns_fw))))
+                reasons.append(_fmt_faial_stop_warn(list(dict.fromkeys(ns_fw)), is_opencl=ns_ocl))
             if sc_fw:
-                scratch_reasons.append(_fmt_faial_stop_warn(list(dict.fromkeys(sc_fw))))
+                scratch_reasons.append(_fmt_faial_stop_warn(list(dict.fromkeys(sc_fw)), is_opencl=sc_ocl))
         else:
             reasons.append(_fmt_faial_stop_warn(faial_warns))
     elif ledger.get("faial_parse_failed") and not ledger.get("sanitize_ok") and not (ledger.get("faial_warnings_by_key") or {}):
         reasons.append(
-            "Unresolved `faial` failure — last `faial` command failed without passing; fix and re-run `faial` "
-            "(or verify with all-4 `sanitize` if Faial hit a parser limitation)."
+            "Unresolved `faial` failure — last `faial` / `xe-faial` command failed without passing; fix and re-run `faial` / `xe-faial` "
+            "(or verify with all-4 `sanitize` [CUDA] / `xe-sync-check` + `xe-sanitize` [OpenCL/Xe] if Faial hit a parser limitation)."
         )
 
     audit_warns = ledger.get("audit_warnings") or []
     if audit_warns:
         ed_all = [str(p) for p in (ledger.get("edited_cuda_files") or []) if p]
         a_msg = (
-            "Unresolved `EXIT 2 [AUDIT_WARNINGS]` — inspect with `audit --full` and fix SASS, OR wire into "
-            "`triage` + pass `check-coverage` with NCU/ablation proof: " + " | ".join(audit_warns[:2])
+            "Unresolved `EXIT 2 [AUDIT_WARNINGS]` — inspect with `audit --full` / `xe-audit --full` and fix ISA, OR wire into "
+            "`triage` + pass `check-coverage` with profiler/ablation proof: " + " | ".join(audit_warns[:2])
         )
         if ed_all and all(_is_scratch_path(p) for p in ed_all):
             for sp in ed_all:
@@ -161,7 +192,7 @@ def _handle_stop(payload: dict[str, Any], art_dir: Path, ledger: dict[str, Any])
     if scratch_reasons:
         reasons.extend(scratch_reasons)
         reasons.append(
-            "[Scratch CUDA Reminder (1/1): ephemeral `scratch/` CUDA probe reminded once; "
+            "[Scratch Kernel Reminder (1/1): ephemeral `scratch/` kernel probe reminded once; "
             "subsequent Stop will not block for this scratch file.]"
         )
     if unrem_all:
@@ -172,7 +203,7 @@ def _handle_stop(payload: dict[str, Any], art_dir: Path, ledger: dict[str, Any])
         ledger["scratch_stop_reminded"] = sr_list
 
     if not reasons:
-        if unrem_all:
+        if unrem_all or bg_ch:
             _save_ledger(art_dir, ledger)
         return {}
 

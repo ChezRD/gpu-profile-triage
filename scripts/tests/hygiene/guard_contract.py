@@ -318,3 +318,355 @@ class TestAgyTriageGuardPublicContractMixin:
         _invoke_guard({"hookEventName": "PostToolUse", "artifactDirectoryPath": str(art), "transcriptPath": str(tr), "stepIdx": 6, "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} check-coverage {mf_a} {self.td}/resp_a.json"}}, "error": ""})
         pre_ok = _invoke_guard({"hookEventName": "PreToolUse", "artifactDirectoryPath": str(art), "toolCall": {"name": "edit_file", "args": {"Path": str(cu), "Replacement": "__global__ void km() {}"}}})
         self.assertEqual(pre_ok.get("decision"), "allow")
+
+    def test_faial_failure_triggers_preinvocation_notice_and_blocks_premature_advance(self) -> None:
+        """Contract: failed `faial` immediately triggers PreInvocation notice (debounced) + blocks commit/profiling until verified."""
+        art = self.td / "art_faial_trigger"
+        art.mkdir()
+        tr = self.td / "tr_faial_trigger.jsonl"
+        cu = self.td / "race_trigger.cu"
+        cu.write_text("__global__ void k_race(int* a) { __shared__ int s[32]; s[threadIdx.x] = a[0]; __syncthreads(); }\n", encoding="utf-8")
+
+        # 1. Failed faial (real DRF race) -> immediate PreInvocation systemMessage trigger
+        _write_transcript_cmd_output(
+            tr, 40,
+            f"Faial (all): {cu} | FAIL (1 failure(s)) | kernels=1\n"
+            "  [FAIL] FAIAL_DRF_RACE(rc=0): k_race [EXACT] race_trigger.cu:1\n",
+        )
+        post = _invoke_guard({
+            "hookEventName": "PostToolUse",
+            "artifactDirectoryPath": str(art),
+            "transcriptPath": str(tr),
+            "stepIdx": 40,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} faial {cu} --mode all -b 128"}},
+            "error": "exit status 1",
+        })
+        self.assertEqual(post, {})
+
+        pi_1 = _invoke_guard({
+            "hookEventName": "PreInvocation",
+            "artifactDirectoryPath": str(art),
+            "transcriptPath": str(tr),
+            "invocationNum": 1,
+        })
+        steps = pi_1.get("injectSteps") or []
+        self.assertTrue(steps, f"Expected immediate PreInvocation trigger after faial fail, got: {pi_1}")
+        msg = str((steps[0].get("systemMessage") or {}).get("systemMessage") or "")
+        self.assertIn("FAIAL FAILURE TRIGGER", msg)
+        self.assertIn("FAIAL_DRF_RACE", msg)
+        self.assertIn("race_trigger.cu", msg)
+
+        # Debounce: same unresolved failure must NOT spam on the very next PreInvocation
+        pi_2 = _invoke_guard({
+            "hookEventName": "PreInvocation",
+            "artifactDirectoryPath": str(art),
+            "transcriptPath": str(tr),
+            "invocationNum": 2,
+        })
+        self.assertEqual(pi_2, {}, f"Expected debounced PreInvocation on identical failure, got: {pi_2}")
+
+        # 2. PreToolUse MUST block git commit and profiling/benchmarking while real race is unresolved,
+        #    while STILL allowing edit_file and re-running faial!
+        for blocked_cmd in (
+            "git commit -m 'wip'",
+            f"python3 {DIAG} nsys-capture --out out.json -- ./bench",
+            f"python3 {DIAG} ncu-capture --out out.json -- ./bench",
+            f"python3 {DIAG} ablate base.json cand.json",
+        ):
+            d_blk = _invoke_guard({
+                "hookEventName": "PreToolUse",
+                "artifactDirectoryPath": str(art),
+                "transcriptPath": str(tr),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": blocked_cmd}},
+            })
+            self.assertEqual(d_blk.get("decision"), "deny", f"Expected deny for `{blocked_cmd}`, got {d_blk}")
+
+        for allowed_tc in (
+            {"name": "edit_file", "args": {"Path": str(cu), "Replacement": "// fix race"}},
+            {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} faial {cu} --mode all -b 128"}},
+            {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} sanitize -- ./bench"}},
+        ):
+            d_ok = _invoke_guard({
+                "hookEventName": "PreToolUse",
+                "artifactDirectoryPath": str(art),
+                "transcriptPath": str(tr),
+                "toolCall": allowed_tc,
+            })
+            self.assertEqual(d_ok.get("decision"), "allow", f"Expected allow for {allowed_tc}, got {d_ok}")
+
+        # 3. Silencing/weakening faial MUST be denied in PreToolUse
+        for bad_faial_cmd in (
+            f"python3 {DIAG} faial {cu} --mode all 2>/dev/null",
+            f"python3 {DIAG} faial {cu} --mode all || true",
+            f"python3 {DIAG} faial {cu} --mode all | tail -n 5",
+            f"faial-drf --assume-in-bounds {cu}",
+        ):
+            d_sil = _invoke_guard({
+                "hookEventName": "PreToolUse",
+                "artifactDirectoryPath": str(art),
+                "transcriptPath": str(tr),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": bad_faial_cmd}},
+            })
+            self.assertEqual(d_sil.get("decision"), "deny", f"Expected deny for silencing `{bad_faial_cmd}`, got {d_sil}")
+
+        # 4. Passing faial clears trigger, unblocks git commit / profiling, and allows Stop
+        _write_transcript_cmd_output(tr, 41, f"Faial (all): {cu} | PASS | kernels=1\n")
+        _invoke_guard({
+            "hookEventName": "PostToolUse",
+            "artifactDirectoryPath": str(art),
+            "transcriptPath": str(tr),
+            "stepIdx": 41,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} faial {cu} --mode all -b 128"}},
+            "error": "",
+        })
+        self.assertEqual(
+            _invoke_guard({
+                "hookEventName": "PreToolUse",
+                "artifactDirectoryPath": str(art),
+                "transcriptPath": str(tr),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "git commit -m 'verified'"}},
+            }).get("decision"),
+            "allow",
+        )
+        self.assertEqual(
+            _invoke_guard({
+                "hookEventName": "Stop",
+                "artifactDirectoryPath": str(art),
+                "transcriptPath": str(tr),
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": True,
+            }),
+            {},
+        )
+
+    def test_xe_faial_opencl_trigger_cost_warn_and_dual_fallback_exemption(self) -> None:
+        """Contract: OpenCL `.cl` edits + `xe-faial` failures trigger PreInvocation/Stop and require `xe-sync-check` + `xe-sanitize` for parse limits, never waiving races."""
+        art = self.td / "art_xe_faial"
+        art.mkdir()
+        tr = self.td / "tr_xe_faial.jsonl"
+        cl = self.td / "xe_slm_kernel.cl"
+        cl.write_text(
+            "__kernel void k_xe(__global float* a) {\n"
+            "  __local float sm[64];\n"
+            "  sm[get_local_id(0)] = a[get_global_id(0)];\n"
+            "  barrier(CLK_LOCAL_MEM_FENCE);\n"
+            "  a[get_global_id(0)] = sm[get_local_id(0)];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        # 1. Editing OpenCL `.cl` with __local + barrier arms unverified faial tracking -> Stop requires `xe-faial`
+        _invoke_guard({
+            "hookEventName": "PostToolUse",
+            "artifactDirectoryPath": str(art),
+            "transcriptPath": str(tr),
+            "stepIdx": 50,
+            "toolCall": {"name": "edit_file", "args": {"Path": str(cl)}},
+            "error": "",
+        })
+        st_unv = _invoke_guard({
+            "hookEventName": "Stop",
+            "artifactDirectoryPath": str(art),
+            "transcriptPath": str(tr),
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+        })
+        self.assertEqual(st_unv.get("decision"), "continue", st_unv)
+        self.assertIn("xe-faial", str(st_unv.get("reason")), st_unv)
+
+        # 2. `xe-faial` FAIL with parse error -> immediate PreInvocation trigger recommending `xe-sync-check` + `xe-sanitize`
+        _write_transcript_cmd_output(
+            tr, 51,
+            "Intel Xe Faial (xe1/acm-g10, warp=8, banks=16): FAIL | cost_warnings=0 | kernels=0\n"
+            "  [FAIL] FAIAL_DRF_PARSE_ERROR: unsupported OpenCL construct\n",
+        )
+        _invoke_guard({
+            "hookEventName": "PostToolUse",
+            "artifactDirectoryPath": str(art),
+            "transcriptPath": str(tr),
+            "stepIdx": 51,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} xe-faial --local-size 128 {cl} --mode all"}},
+            "error": "exit status 1",
+        })
+        pi_xe = _invoke_guard({
+            "hookEventName": "PreInvocation",
+            "artifactDirectoryPath": str(art),
+            "transcriptPath": str(tr),
+            "invocationNum": 1,
+        })
+        xe_steps = pi_xe.get("injectSteps") or []
+        self.assertTrue(xe_steps, f"Expected PreInvocation trigger after xe-faial parse error, got: {pi_xe}")
+        xe_msg = str((xe_steps[0].get("systemMessage") or {}).get("systemMessage") or "")
+        self.assertIn("xe-sync-check", xe_msg)
+        self.assertIn("xe-sanitize", xe_msg)
+
+        # 3. `xe-sync-check` alone MUST NOT exempt parse error; BOTH `xe-sync-check` + `xe-sanitize` PASS exempt it
+        _write_transcript_cmd_output(tr, 52, "Intel Xe Sync Check (host): PASS | kernels=1 | wg_div=0\n")
+        _invoke_guard({
+            "hookEventName": "PostToolUse",
+            "artifactDirectoryPath": str(art),
+            "transcriptPath": str(tr),
+            "stepIdx": 52,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} xe-sync-check {cl}"}},
+            "error": "",
+        })
+        st_half = _invoke_guard({
+            "hookEventName": "Stop",
+            "artifactDirectoryPath": str(art),
+            "transcriptPath": str(tr),
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+        })
+        self.assertEqual(st_half.get("decision"), "continue", "xe-sync-check alone must not waive xe-faial parse failure")
+
+        _write_transcript_cmd_output(tr, 53, "Intel Xe Sanitize: PASS | rc=0 | errors=0\n")
+        _invoke_guard({
+            "hookEventName": "PostToolUse",
+            "artifactDirectoryPath": str(art),
+            "transcriptPath": str(tr),
+            "stepIdx": 53,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} xe-sanitize --backend oclgrind -- ./xe_test"}},
+            "error": "",
+        })
+        self.assertEqual(
+            _invoke_guard({
+                "hookEventName": "Stop",
+                "artifactDirectoryPath": str(art),
+                "transcriptPath": str(tr),
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": True,
+            }),
+            {},
+        )
+
+        # 4. `xe-faial` [COST_WARN] (exit 2) blocks `ablate`/`git commit`, allows `xe-hotspots`, and clears on PASS
+        _write_transcript_cmd_output(
+            tr, 54,
+            "Intel Xe Faial (xe1/acm-g10, warp=8, banks=16): PASS | cost_warnings=1 | kernels=1\n"
+            "  [COST_WARN] FAIAL_COST_BC_NONZERO: k_xe: 4-way SLM bank conflict\n",
+        )
+        _invoke_guard({
+            "hookEventName": "PostToolUse",
+            "artifactDirectoryPath": str(art),
+            "transcriptPath": str(tr),
+            "stepIdx": 54,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} xe-faial --local-size 128 {cl} --mode all"}},
+            "error": "exit status 2",
+        })
+        self.assertEqual(
+            _invoke_guard({
+                "hookEventName": "PreToolUse",
+                "artifactDirectoryPath": str(art),
+                "transcriptPath": str(tr),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} xe-hotspots -- ./xe_test"}},
+            }).get("decision"),
+            "allow",
+        )
+        self.assertEqual(
+            _invoke_guard({
+                "hookEventName": "PreToolUse",
+                "artifactDirectoryPath": str(art),
+                "transcriptPath": str(tr),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "git commit -m 'skip bc'"}},
+            }).get("decision"),
+            "deny",
+        )
+        # Real `FAIAL_DRF_RACE` on `.cl` MUST NEVER be exempted even when xe_sync_check_ok + xe_sanitize_ok are True
+        _write_transcript_cmd_output(
+            tr, 55,
+            "Intel Xe Faial (xe1/acm-g10, warp=8, banks=16): FAIL | cost_warnings=0 | kernels=1\n"
+            "  [FAIL] FAIAL_DRF_RACE(rc=0): k_xe [EXACT] xe_slm_kernel.cl:3\n",
+        )
+        _invoke_guard({
+            "hookEventName": "PostToolUse",
+            "artifactDirectoryPath": str(art),
+            "transcriptPath": str(tr),
+            "stepIdx": 55,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} xe-faial --local-size 128 {cl} --mode all"}},
+            "error": "exit status 1",
+        })
+        st_xe_race = _invoke_guard({
+            "hookEventName": "Stop",
+            "artifactDirectoryPath": str(art),
+            "transcriptPath": str(tr),
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+        })
+        self.assertEqual(st_xe_race.get("decision"), "continue", st_xe_race)
+        self.assertIn("FAIAL_DRF_RACE", str(st_xe_race.get("reason")), st_xe_race)
+
+        # Clean xe-faial PASS clears everything
+        _write_transcript_cmd_output(
+            tr, 56,
+            "Intel Xe Faial (xe1/acm-g10, warp=8, banks=16): PASS | cost_warnings=0 | kernels=1\n",
+        )
+        _invoke_guard({
+            "hookEventName": "PostToolUse",
+            "artifactDirectoryPath": str(art),
+            "transcriptPath": str(tr),
+            "stepIdx": 56,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 {DIAG} xe-faial --local-size 128 {cl} --mode all"}},
+            "error": "",
+        })
+        self.assertEqual(
+            _invoke_guard({
+                "hookEventName": "Stop",
+                "artifactDirectoryPath": str(art),
+                "transcriptPath": str(tr),
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": True,
+            }),
+            {},
+        )
+
+    def test_background_faial_failure_in_transcript_triggers_preinvocation_and_stop(self) -> None:
+        """Contract: backgrounded `faial` / `xe-faial` failures in transcript.jsonl trigger PreInvocation & Stop (ignoring unittest tracebacks)."""
+        art = self.td / "art_bg_faial"
+        art.mkdir()
+        tr = self.td / "tr_bg_faial.jsonl"
+        cu = self.td / "bg_k.cu"
+        cu.write_text("__global__ void k_bg() {}\n", encoding="utf-8")
+
+        # 1. Python unittest output containing Faial text MUST be ignored
+        with tr.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 60,
+                "type": "SYSTEM_MESSAGE",
+                "content": f"Ran 12 tests in 0.42s\nOK\nFaial (all): {cu} | FAIL (1 failure(s))\n  [FAIL] FAIAL_DRF_RACE(rc=0): k_bg\n",
+            }) + "\n")
+        self.assertEqual(
+            _invoke_guard({
+                "hookEventName": "PreInvocation",
+                "artifactDirectoryPath": str(art),
+                "transcriptPath": str(tr),
+                "invocationNum": 1,
+            }),
+            {},
+        )
+
+        # 2. Real background task completion with Faial FAIL MUST trigger PreInvocation AND block Stop
+        with tr.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 61,
+                "type": "SYSTEM_MESSAGE",
+                "content": f"Background task completed (exit 1):\nFaial (all): {cu} | FAIL (1 failure(s)) | kernels=1\n  [FAIL] FAIAL_DRF_RACE(rc=0): k_bg [EXACT] bg_k.cu:1\n",
+            }) + "\n")
+        pi_bg = _invoke_guard({
+            "hookEventName": "PreInvocation",
+            "artifactDirectoryPath": str(art),
+            "transcriptPath": str(tr),
+            "invocationNum": 2,
+        })
+        bg_steps = pi_bg.get("injectSteps") or []
+        self.assertTrue(bg_steps, f"Expected background faial fail to trigger PreInvocation, got: {pi_bg}")
+        self.assertIn("FAIAL_DRF_RACE", str((bg_steps[0].get("systemMessage") or {}).get("systemMessage") or ""))
+
+        st_bg = _invoke_guard({
+            "hookEventName": "Stop",
+            "artifactDirectoryPath": str(art),
+            "transcriptPath": str(tr),
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+        })
+        self.assertEqual(st_bg.get("decision"), "continue", st_bg)
+        self.assertIn("FAIAL_DRF_RACE", str(st_bg.get("reason")), st_bg)
