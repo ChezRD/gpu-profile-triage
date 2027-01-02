@@ -1,12 +1,12 @@
 ---
 name: gpu-profile-triage
-description: Exhaustive, zero-guessing GPU performance diagnosis and regression-gated optimization using NVIDIA Nsight Systems (nsys), Nsight Compute (ncu), cuobjdump, Faial formal DRF/BC/UA, cross-rung ptxas, and compute-sanitizer via the unified `gpu_diag.py` toolchain. Use before optimizing any CUDA pipeline or kernel, whenever analyzing .nsys-rep/.sqlite/.ncu-rep/.csv profiles, hunting GPU idle gaps or memory/compute bottlenecks, or auditing why throughput is below roofline. Do not use for non-GPU CPU-only code or pure Rust/C++ logic without GPU traces.
+description: Exhaustive, zero-guessing GPU & SIMD kernel performance diagnosis and regression-gated optimization across NVIDIA CUDA (nsys, ncu, cuobjdump, ptxas-matrix, Faial DRF/BC/UA, compute-sanitizer), Intel Arc/Xe (OpenCL/SYCL/Vulkan via unitrace, VTune, ocloc-matrix, xe-faial, xe-sync-check, GTPin, Oclgrind/DeviceSanitizer), and Intel/AMD x86_64 CPU SIMD (AVX2, double-pumped/native AVX-512, VNNI, BF16 via opencl-aot, clang++/g++, objdump, llvm-mca) through the unified TOML-driven `gpu_diag.py` toolchain. Use before optimizing any CUDA, OpenCL/SYCL/Xe, or x86 SIMD kernel, analyzing profiler traces, hunting idle gaps or memory/compute bottlenecks, or auditing ISA/spills/coherence. Do not use for plain business logic, HTTP/GUI code, or non-SIMD general Rust/C++ code.
 ---
 
-# GPU Profile Triage & Unified CUDA Verification Toolchain
+# GPU & SIMD Profile Triage — Unified Verification Toolchain (CUDA · Intel Xe · x86_64)
 
-**Invariant:** Never guess from partial profiler tables, never hand-roll fragile `ncu`/`nsys`/`faial`/`ptxas`/`sanitizer` bash loops when a first-class `gpu_diag.py` command exists, and never edit `.cu`/`.cuh` before **100%** of findings (`F001..F0NN`) pass `check-coverage`.
-All `gpu_diag.py` commands print a **compact digest by default**; pass `--full` (or `show <file> --full [--kernel <re>]`) when drilling into details.
+**Invariant:** Never guess from partial profiler tables, never hand-roll fragile `ncu`/`nsys`/`ocloc`/`faial`/`ptxas`/`sanitizer`/`llvm-mca` bash loops when a first-class `gpu_diag.py` command exists, and never edit hot kernel sources (`.cu`/`.cuh`/`.cl`/`.sycl`/`.cpp`) before **100%** of findings (`F001..F0NN`) pass `check-coverage`.
+All `gpu_diag.py` commands print a **compact digest by default** and keep every platform/rule/path/threshold in `config/*.toml` (100% TOML SSoT); pass `--full` (or `show <file> --full [--kernel <re>]`) when drilling into details.
 
 ```bash
 DIAG="<path-to-gpu-profile-triage>/scripts/gpu_diag.py"

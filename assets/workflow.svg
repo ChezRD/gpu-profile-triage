@@ -33,10 +33,10 @@
   <!-- Top-right telemetry pills -->
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700">
     <rect x="754" y="20" width="126" height="22" rx="11" fill="#132117" stroke="#2f5a38" stroke-width="1"/>
-    <text x="817" y="35" text-anchor="middle" fill="#9bd88b">BM25 RECIPE KB</text>
+    <text x="817" y="35" text-anchor="middle" fill="#9bd88b">11-DOMAIN KB</text>
 
     <rect x="888" y="20" width="136" height="22" rx="11" fill="#132117" stroke="#2f5a38" stroke-width="1"/>
-    <text x="956" y="35" text-anchor="middle" fill="#9bd88b">ZERO-DEP CLI</text>
+    <text x="956" y="35" text-anchor="middle" fill="#9bd88b">TOML SSoT CLI</text>
 
     <rect x="1032" y="20" width="140" height="22" rx="11" fill="#101f27" stroke="#225770" stroke-width="1"/>
     <text x="1102" y="35" text-anchor="middle" fill="#7dd3fc">HOST → DOCKER</text>
@@ -76,12 +76,12 @@
     <text x="44" y="27" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="13.5" font-weight="700" fill="#f3f7f4">CAPTURE</text>
     <line x1="12" y1="42" x2="192" y2="42" stroke="#212f25" stroke-width="1"/>
     <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">
-      <text x="14" y="63" fill="#9bd88b">nsys-capture</text>
-      <text x="14" y="79" font-size="10" fill="#8ca193">best-of-N · DMA overlap</text>
-      <text x="14" y="102" fill="#9bd88b">ncu-capture</text>
-      <text x="14" y="118" font-size="10" fill="#8ca193">stalls % · L1/L2 · sectors</text>
-      <text x="14" y="141" fill="#9bd88b">audit · sass-conflicts</text>
-      <text x="14" y="157" font-size="10" fill="#8ca193">0B spill · Pure-INT · MUFU</text>
+      <text x="14" y="63" fill="#9bd88b">nsys · xe-trace</text>
+      <text x="14" y="79" font-size="10" fill="#8ca193">best-of-N · DMA · unitrace</text>
+      <text x="14" y="102" fill="#9bd88b">ncu · xe-hotspots</text>
+      <text x="14" y="118" font-size="10" fill="#8ca193">stalls % · EU/XMX · gtpin</text>
+      <text x="14" y="141" fill="#9bd88b">audit · xe/cpu-audit</text>
+      <text x="14" y="157" font-size="10" fill="#8ca193">SASS · IGC · Zen/AVX ISA</text>
     </g>
   </g>
 
@@ -144,12 +144,12 @@
     <text x="44" y="27" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="13.5" font-weight="700" fill="#f3f7f4">EDIT &amp; PROVE</text>
     <line x1="12" y1="42" x2="196" y2="42" stroke="#223b27" stroke-width="1"/>
     <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">
-      <text x="14" y="63" fill="#9bd88b">edit .cu</text>
-      <text x="76" y="63" font-size="10" fill="#8ca193">(top-down ms)</text>
+      <text x="14" y="63" fill="#9bd88b">edit .cu/.cl/.cpp</text>
+      <text x="136" y="63" font-size="10" fill="#8ca193">(top ms)</text>
       <text x="14" y="84" fill="#9bd88b">sync-check · faial</text>
-      <text x="14" y="100" font-size="10" fill="#8ca193">LLVM uniformity · DRF/BC/UA</text>
-      <text x="14" y="121" fill="#9bd88b">ptxas-matrix · sanitize</text>
-      <text x="14" y="137" font-size="10" fill="#8ca193">sm_61..121a · 4/4 tools</text>
+      <text x="14" y="100" font-size="10" fill="#8ca193">CUDA + OpenCL DRF/BC/UA</text>
+      <text x="14" y="121" fill="#9bd88b">ptxas/ocloc/cpu-mat</text>
+      <text x="14" y="137" font-size="10" fill="#8ca193">sm · Xe · Zen/AVX + san</text>
       <text x="14" y="158" font-size="10.2" fill="#73e649">diff · ablate · proof-packet</text>
     </g>
   </g>
@@ -183,25 +183,25 @@
     <rect x="16" y="48" width="526" height="32" rx="6" fill="#13232c" stroke="#295f7a" stroke-width="1"/>
     <rect x="24" y="55" width="78" height="18" rx="4" fill="#183847" stroke="#38bdf8" stroke-width="0.8"/>
     <text x="63" y="67.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#7dd3fc">HOST-FIRST</text>
-    <text x="112" y="68" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#d9eef8">nvcc · cuobjdump · nsys · ncu · sanitize · clang/opt</text>
+    <text x="112" y="68" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#d9eef8">nvcc · ocloc · clang/g++ · llvm-mca · nsys/ncu · unitrace</text>
 
     <!-- Connector line + label (aligned under HOST-FIRST so text stays comfortably inside card) -->
     <line x1="63" y1="80" x2="63" y2="99" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arrowCyan)"/>
-    <text x="80" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#7eb4cc">unsupported SM or missing binary ▸ warm TTL Docker pool</text>
+    <text x="80" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#7eb4cc">missing host tool or target arch ▸ warm TTL Docker pool</text>
 
-    <!-- 3 Docker container chips -->
+    <!-- 3 Docker container groups -->
     <g transform="translate(16, 106)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
       <rect x="0" y="0" width="166" height="42" rx="6" fill="#0f1e26" stroke="#24536b" stroke-width="1"/>
-      <text x="83" y="17" text-anchor="middle" font-size="10.5" font-weight="700" fill="#7dd3fc">cuda-legacy:12.4</text>
-      <text x="83" y="33" text-anchor="middle" font-size="10" fill="#89a8b8">sm_61 · sm_70 ptxas</text>
+      <text x="83" y="17" text-anchor="middle" font-size="10.5" font-weight="700" fill="#7dd3fc">cuda-12.4 / 13.4</text>
+      <text x="83" y="33" text-anchor="middle" font-size="10" fill="#89a8b8">sm_61..sm_121a ptxas</text>
 
       <rect x="180" y="0" width="166" height="42" rx="6" fill="#0f1e26" stroke="#24536b" stroke-width="1"/>
-      <text x="263" y="17" text-anchor="middle" font-size="10.5" font-weight="700" fill="#7dd3fc">cuda-modern:13.4</text>
-      <text x="263" y="33" text-anchor="middle" font-size="10" fill="#89a8b8">sm_75..sm_121a ptxas</text>
+      <text x="263" y="17" text-anchor="middle" font-size="10.5" font-weight="700" fill="#7dd3fc">faial:2024.08</text>
+      <text x="263" y="33" text-anchor="middle" font-size="10" fill="#89a8b8">CUDA + OpenCL DRF/BC</text>
 
       <rect x="360" y="0" width="166" height="42" rx="6" fill="#0f1e26" stroke="#24536b" stroke-width="1"/>
-      <text x="443" y="17" text-anchor="middle" font-size="10.5" font-weight="700" fill="#7dd3fc">faial:2024.08</text>
-      <text x="443" y="33" text-anchor="middle" font-size="10" fill="#89a8b8">DRF · BC · UA proof</text>
+      <text x="443" y="17" text-anchor="middle" font-size="10.5" font-weight="700" fill="#7dd3fc">xe-ocl / cpu / san</text>
+      <text x="443" y="33" text-anchor="middle" font-size="10" fill="#89a8b8">ocloc · aot · oclgrind</text>
     </g>
   </g>
 
