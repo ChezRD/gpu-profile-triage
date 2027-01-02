@@ -130,6 +130,9 @@ def run_faial(
     reuse_mode: str | None = None,
     jobs: int | None = None,
     fail_fast: bool | None = None,
+    warp_size: int | None = None,
+    bank_count: int | None = None,
+    modes_override: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run Faial (`drf`, `bc`, `ua`, `ua-sat`, `active`, `cost`, or `all`) over a reusable warm Docker session."""
     if not target.exists():
@@ -147,7 +150,9 @@ def run_faial(
             inc_dirs.append(anc)
             break
 
-    if mode == "all":
+    if modes_override is not None:
+        modes_to_run = list(modes_override)
+    elif mode == "all":
         modes_to_run = ["drf", "bc", "ua"]
     elif mode == "cost":
         modes_to_run = ["bc", "ua"]
@@ -193,6 +198,9 @@ def run_faial(
                     "include_header_kernels": bool(include_header_kernels),
                     "logic": logic,
                     "array_name": array_name,
+                    "warp_size": warp_size,
+                    "bank_count": bank_count,
+                    "modes_override": list(modes_override) if modes_override is not None else None,
                 },
             )
             hit = read_verify_cache(faial_cache_key)
@@ -284,6 +292,12 @@ def run_faial(
             eff_fail_fast = resolve_fail_fast(fail_fast)
             cancel_event: threading.Event | None = threading.Event() if eff_fail_fast else None
 
+            from .file_routing import docker_paths_cfg, host_paths_cfg
+            _d_faial_bin = str(docker_paths_cfg()["faial_bin_dir"])
+            _d_faial_lib = str(docker_paths_cfg()["faial_lib_dir"])
+            _d_faial_path_tail = str(docker_paths_cfg()["faial_path_tail"])
+            _h_faial_lib = str(host_paths_cfg()["faial_lib_dir"])
+
             def _exec_faial_bin(
                 bin_name: str,
                 args: list[str],
@@ -295,7 +309,7 @@ def run_faial(
                 if session is not None:
                     return run_in_docker_session(
                         session,
-                        f"/opt/faial/bin/{bin_name}",
+                        f"{_d_faial_bin}/{bin_name}",
                         args,
                         timeout=timeout,
                         env=env,
@@ -304,9 +318,9 @@ def run_faial(
                 host_env = {**os.environ, **{k: v for k, v in env.items() if k != "LD_LIBRARY_PATH"}}
                 if "PATH" in env:
                     host_env["PATH"] = f"{work_dir}:{os.environ.get('PATH', '')}"
-                if Path("/opt/faial/lib").is_dir():
+                if Path(_h_faial_lib).is_dir():
                     prev_ld = os.environ.get("LD_LIBRARY_PATH", "")
-                    host_env["LD_LIBRARY_PATH"] = f"/opt/faial/lib:{prev_ld}" if prev_ld else "/opt/faial/lib"
+                    host_env["LD_LIBRARY_PATH"] = f"{_h_faial_lib}:{prev_ld}" if prev_ld else _h_faial_lib
                 with acquire_cpu_slot(cancel_event=cancel_event):
                     return run_cmd([host_faial_bins[bin_name], *args], timeout=timeout, env=host_env, **cancel_kw)
 
@@ -340,7 +354,7 @@ def run_faial(
                     "cu-to-json",
                     [str(actual_target), *clang_flags],
                     env={
-                        "LD_LIBRARY_PATH": "/opt/faial/lib",
+                        "LD_LIBRARY_PATH": _d_faial_lib,
                         "TMPDIR": str(exec_tmp),
                     },
                     timeout=timeout_secs,
@@ -422,6 +436,10 @@ def run_faial(
             ) -> dict[str, dict[str, Any]]:
                 """Run a fast auxiliary `faial-cost` pass (e.g. --warp-size 8/16 or --metric count) on the cached AST."""
                 h_args = ["--metric", metric_name, "-b", str(eff_block_dim_in or block_dim), "--json", *extra_flags]
+                if warp_size is not None and "--warp-size" not in extra_flags:
+                    h_args.extend(["--warp-size", str(warp_size)])
+                if bank_count is not None and metric_name == "bc" and "--bank-count" not in extra_flags:
+                    h_args.extend(["--bank-count", str(bank_count)])
                 if patched_faial:
                     h_args.extend([
                         f"--cu-to-json={cat_shim}",
@@ -572,8 +590,8 @@ def run_faial(
                             all_notes.append(note_lb)
 
                 exec_env = {
-                    "LD_LIBRARY_PATH": "/opt/faial/lib",
-                    "PATH": f"{work_dir}:/opt/faial/bin:/usr/local/bin:/usr/bin:/bin",
+                    "LD_LIBRARY_PATH": _d_faial_lib,
+                    "PATH": f"{work_dir}:{_d_faial_path_tail}",
                     "GD_PRECOMPUTED_JSON": str(json_path),
                     "TMPDIR": str(exec_tmp_m),
                 }
@@ -638,6 +656,10 @@ def run_faial(
                         ])
                     if m == "bc":
                         tool_args.append("--bc-delin")
+                    if warp_size is not None:
+                        tool_args.extend(["--warp-size", str(warp_size)])
+                    if bank_count is not None and m == "bc":
+                        tool_args.extend(["--bank-count", str(bank_count)])
                     if grid_dim:
                         tool_args.extend(["-g", str(grid_dim)])
                     for p in (params or []):

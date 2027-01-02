@@ -10,6 +10,7 @@ from .sync_tool_parts.cfg_uniformity import (
     _propagate_divergence,
 )
 from .sync_tool_parts.ir_parse import (
+    _CTA_BARRIER_IR_RE,
     _NAMED_BAR_SOURCE_RE,
     _classify_warp_collective,
     _demangle_list,
@@ -21,6 +22,7 @@ from .sync_tool_parts.ir_parse import (
 )
 
 __all__ = [
+    "_CTA_BARRIER_IR_RE",
     "_NAMED_BAR_SOURCE_RE",
     "_build_warp_uniform_sets",
     "_classify_warp_collective",

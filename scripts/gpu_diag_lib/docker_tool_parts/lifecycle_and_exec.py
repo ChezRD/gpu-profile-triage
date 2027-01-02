@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -158,6 +159,11 @@ def prune_docker_resources(*, remove_images: bool = False) -> dict[str, Any]:
     }
 
 
+def _facade(name: str, default: Any) -> Any:
+    mod = sys.modules.get("gpu_diag_lib.docker_tool")
+    return getattr(mod, name, default) if mod is not None else default
+
+
 def run_cuobjdump(
     binary_path: Path,
     flags: list[str],
@@ -173,11 +179,11 @@ def run_cuobjdump(
        container (`gpu-triage-cuda-modern:13.4`).
     """
     bin_resolved = Path(binary_path).resolve()
-    host_bin = find_nvidia_bin_optional("cuobjdump")
+    host_bin = _facade("find_nvidia_bin_optional", find_nvidia_bin_optional)("cuobjdump")
     target = "cuda-modern"
     host_legacy_err: subprocess.CompletedProcess[str] | None = None
     if host_bin:
-        host_res = run_cmd([host_bin, *flags, str(binary_path)], timeout=timeout)
+        host_res = _facade("run_cmd", run_cmd)([host_bin, *flags, str(binary_path)], timeout=timeout)
         if host_res.returncode == 0:
             return host_res
         combined = f"{host_res.stderr or ''}\n{host_res.stdout or ''}"
@@ -187,7 +193,7 @@ def run_cuobjdump(
         else:
             return host_res
 
-    daemon_ok, daemon_err = docker_daemon_ready()
+    daemon_ok, daemon_err = _facade("docker_daemon_ready", docker_daemon_ready)()
     if not daemon_ok:
         if host_legacy_err is not None:
             return host_legacy_err
@@ -198,7 +204,7 @@ def run_cuobjdump(
 
     eff_auto_build = auto_build_default() if auto_build is None else auto_build
     img_default = CUDA_LEGACY_IMAGE_DEFAULT if target == "cuda-legacy" else CUDA_MODERN_IMAGE_DEFAULT
-    if not inspect_docker_image(img_default)["present"] and not eff_auto_build:
+    if not _facade("inspect_docker_image", inspect_docker_image)(img_default)["present"] and not eff_auto_build:
         if host_legacy_err is not None:
             return host_legacy_err
         raise RuntimeError(
@@ -208,7 +214,7 @@ def run_cuobjdump(
 
     work_dir = Path(tempfile.mkdtemp(prefix="gd_cuobj_", dir=str(get_work_tmp_root())))
     try:
-        with acquire_docker_session(
+        with _facade("acquire_docker_session", acquire_docker_session)(
             target,
             required_paths=[bin_resolved, work_dir],
             rw_paths=[work_dir],
@@ -216,9 +222,11 @@ def run_cuobjdump(
             reuse_mode=reuse_mode,
             auto_build=auto_build,
         ) as sess:
+            from ..file_routing import docker_paths_cfg
+            cuda_bin = str(docker_paths_cfg()["cuda_bin_dir"])
             return run_in_docker_session(
                 sess,
-                "/usr/local/cuda/bin/cuobjdump",
+                f"{cuda_bin}/cuobjdump",
                 [*flags, str(bin_resolved)],
                 timeout=timeout,
                 env={"TMPDIR": str(work_dir)},
@@ -250,4 +258,4 @@ def run_in_docker_session(
             return sess.run(program, args, timeout=timeout, env=env, workdir=workdir, cancel_event=cancel_event)
         return sess.run(program, args, timeout=timeout, env=env, workdir=workdir)
     cmd = sess.exec_argv(program, args, env=env, workdir=workdir)
-    return run_cmd(cmd, timeout=timeout, cancel_event=cancel_event)
+    return _facade("run_cmd", run_cmd)(cmd, timeout=timeout, cancel_event=cancel_event)

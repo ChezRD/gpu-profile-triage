@@ -32,7 +32,7 @@ from .sysfs_env import _detect_intel_card, _find_intel_bin, _intel_gpu_meta, loc
 
 _PROF_CFG = load_xe_profiler_rules_cfg()
 _TRACE_TH = _PROF_CFG.get("trace_thresholds") or {}
-_ONEAPI_LIB_DIR = Path(str((_PROF_CFG.get("sysfs") or {}).get("oneapi_lib_dir") or "/opt/intel/oneapi/compiler/latest/lib"))
+_ONEAPI_LIB_DIR = Path(str((_PROF_CFG.get("sysfs") or {})["oneapi_lib_dir"]))
 
 
 def _with_oneapi_ld_path(base_env: dict[str, str]) -> dict[str, str]:

@@ -3,11 +3,12 @@
 
 schema_version = 1
 default_backend = "cuda"
-backend_order = ["cuda", "xe"]
+backend_order = ["cuda", "xe", "intel_cpu"]
 
 [shared]
 config_files = [
     "backends.toml",
+    "file_routing.toml",
     "bundle_roles.toml",
     "pipeline_graph.toml",
     "domains_and_naming.toml",
@@ -52,7 +53,7 @@ config_root = "config/xe"
 target_prefix = "xe_"
 artifact_ext = ".bin"
 compiler = "ocloc"
-verifiers = ["ocloc", "xe_isa_audit"]
+verifiers = ["ocloc", "xe_isa_audit", "xe_faial", "xe_sync_check", "xe_sanitize"]
 runtime_loader = "cg_l0_loader.c.tmpl"
 
 [backends.xe.config_files]
@@ -67,4 +68,26 @@ isa_gates = "isa_gates.toml"
 kernels = "templates/backends/xe"
 runtime = "templates/backends/xe/runtime"
 bench = "templates/backends/xe/bench"
+bindings = "templates/common/bindings"
+
+[backends.intel_cpu]
+display_name = "Intel OpenCL CPU (x86_64 AVX2 / AVX-512 / AMX)"
+enabled = false
+status = "triage_only"
+module = "gpu_diag_lib.intel_cpu_matrix"
+config_root = "config/intel_cpu"
+target_prefix = "x86_"
+artifact_ext = ".o"
+compiler = "opencl-aot"
+verifiers = ["xe_cpu_matrix", "xe_cpu_audit", "xe_faial", "xe_sync_check", "xe_sanitize"]
+runtime_loader = "cg_ocl_cpu_loader.c.tmpl"
+
+[backends.intel_cpu.config_files]
+rungs = "rungs.toml"
+isa_gates = "isa_gates.toml"
+
+[backends.intel_cpu.template_dirs]
+kernels = "templates/backends/intel_cpu"
+runtime = "templates/backends/intel_cpu/runtime"
+bench = "templates/backends/intel_cpu/bench"
 bindings = "templates/common/bindings"

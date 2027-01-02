@@ -12,6 +12,7 @@ CONFIG_DIR = SKILL_ROOT / "config"
 
 REQUIRED_CONFIG_FILES: tuple[str, ...] = (
     "backends.toml",
+    "file_routing.toml",
     "bundle_roles.toml",
     "pipeline_graph.toml",
     "domains_and_naming.toml",
@@ -27,6 +28,13 @@ REQUIRED_CONFIG_FILES: tuple[str, ...] = (
     "xe/isa_gates.toml",
     "xe/audit_checks.toml",
     "xe/profiler_rules.toml",
+    "xe/faial_opencl.toml",
+    "xe/sync_rules.toml",
+    "xe/sanitize_backends.toml",
+    "xe/gtpin_rules.toml",
+    "xe/hygiene_rules.toml",
+    "intel_cpu/rungs.toml",
+    "intel_cpu/isa_gates.toml",
     "kb_signal_pairs.toml",
     "docker_images.toml",
     "triage_xe_rules.toml",
@@ -51,6 +59,10 @@ def load_config(filename: str, config_dir: Path | None = None) -> dict[str, Any]
 
 def load_backends_cfg(config_dir: Path | None = None) -> dict[str, Any]:
     return load_config("backends.toml", config_dir)
+
+
+def load_file_routing_cfg(config_dir: Path | None = None) -> dict[str, Any]:
+    return load_config("file_routing.toml", config_dir)
 
 
 def load_bundle_roles_cfg(config_dir: Path | None = None) -> dict[str, Any]:
@@ -111,6 +123,34 @@ def load_xe_audit_checks_cfg(config_dir: Path | None = None) -> dict[str, Any]:
 
 def load_xe_profiler_rules_cfg(config_dir: Path | None = None) -> dict[str, Any]:
     return load_config("xe/profiler_rules.toml", config_dir)
+
+
+def load_xe_faial_opencl_cfg(config_dir: Path | None = None) -> dict[str, Any]:
+    return load_config("xe/faial_opencl.toml", config_dir)
+
+
+def load_xe_sync_rules_cfg(config_dir: Path | None = None) -> dict[str, Any]:
+    return load_config("xe/sync_rules.toml", config_dir)
+
+
+def load_xe_sanitize_backends_cfg(config_dir: Path | None = None) -> dict[str, Any]:
+    return load_config("xe/sanitize_backends.toml", config_dir)
+
+
+def load_xe_gtpin_rules_cfg(config_dir: Path | None = None) -> dict[str, Any]:
+    return load_config("xe/gtpin_rules.toml", config_dir)
+
+
+def load_xe_hygiene_rules_cfg(config_dir: Path | None = None) -> dict[str, Any]:
+    return load_config("xe/hygiene_rules.toml", config_dir)
+
+
+def load_intel_cpu_rungs_cfg(config_dir: Path | None = None) -> dict[str, Any]:
+    return load_config("intel_cpu/rungs.toml", config_dir)
+
+
+def load_intel_cpu_isa_gates_cfg(config_dir: Path | None = None) -> dict[str, Any]:
+    return load_config("intel_cpu/isa_gates.toml", config_dir)
 
 
 def load_kb_signal_pairs_cfg(config_dir: Path | None = None) -> dict[str, Any]:
@@ -456,6 +496,9 @@ def _validate_extra_skill_configs(
         docker_dir = skill_dir / "docker"
         for tname, ispec in dk_imgs.items():
             df = str((ispec or {}).get("dockerfile") or "").strip()
+            dtag = str((ispec or {}).get("default_tag") or "").strip()
+            if not dtag:
+                errs.append(f"CONFIG_SSOT_INVALID: `docker_images.toml` `images.{tname}` missing `default_tag`.")
             if not df:
                 errs.append(f"CONFIG_SSOT_INVALID: `docker_images.toml` `images.{tname}` missing `dockerfile`.")
             elif docker_dir.is_dir() and not (docker_dir / df).is_file():
@@ -529,6 +572,172 @@ def _validate_extra_skill_configs(
     for req_sec in ("sysfs", "trace_thresholds", "hotspot_diagnoses"):
         if not isinstance(xp.get(req_sec), dict) or not xp.get(req_sec):
             errs.append(f"CONFIG_SSOT_INVALID: `xe/profiler_rules.toml` missing or empty `[{req_sec}]`.")
+
+    # 6) file_routing.toml
+    fr = loaded["file_routing.toml"]
+    if int(fr.get("schema_version") or 0) != 1:
+        errs.append(f"CONFIG_SSOT_INVALID: `file_routing.toml` `schema_version` must be 1 (got {fr.get('schema_version')!r}).")
+    valid_plats = {str(p) for p in ((fr.get("platforms") or {}).get("valid") or ())}
+    if not valid_plats:
+        errs.append("CONFIG_SSOT_INVALID: `file_routing.toml` missing or empty `[platforms].valid`.")
+    exts = fr.get("extensions") or {}
+    if not isinstance(exts, dict) or not exts:
+        errs.append("CONFIG_SSOT_INVALID: `file_routing.toml` missing or empty `[extensions]`.")
+    else:
+        for ext_k, spec in exts.items():
+            if not str(ext_k).startswith(".") or not isinstance(spec, dict):
+                errs.append(f"CONFIG_SSOT_INVALID: `file_routing.toml` invalid extension key `{ext_k}`.")
+                continue
+            dp = str(spec.get("default_platform") or "")
+            sp = [str(x) for x in (spec.get("supported_platforms") or ())]
+            dv = [str(x) for x in (spec.get("default_verifiers") or ())]
+            if not str(spec.get("language") or ""):
+                errs.append(f"CONFIG_SSOT_INVALID: `file_routing.toml` `extensions.{ext_k}` missing `language`.")
+            if dp not in valid_plats or dp not in sp:
+                errs.append(f"CONFIG_SSOT_INVALID: `file_routing.toml` `extensions.{ext_k}` invalid `default_platform` `{dp}`.")
+            for p_item in sp:
+                if p_item not in valid_plats:
+                    errs.append(f"CONFIG_SSOT_INVALID: `file_routing.toml` `extensions.{ext_k}` unknown platform `{p_item}`.")
+            if not dv:
+                errs.append(f"CONFIG_SSOT_INVALID: `file_routing.toml` `extensions.{ext_k}` empty `default_verifiers`.")
+    tools_tbl = fr.get("tools") or {}
+    if not isinstance(tools_tbl, dict) or not tools_tbl:
+        errs.append("CONFIG_SSOT_INVALID: `file_routing.toml` missing or empty `[tools]`.")
+    else:
+        for t_id, t_spec in tools_tbl.items():
+            if not isinstance(t_spec, dict) or not (t_spec.get("host_bins") or ()):
+                errs.append(f"CONFIG_SSOT_INVALID: `file_routing.toml` `tools.{t_id}` missing non-empty `host_bins`.")
+            dt = str((t_spec or {}).get("docker_target") or "").strip()
+            if not dt:
+                errs.append(f"CONFIG_SSOT_INVALID: `file_routing.toml` `tools.{t_id}` missing `docker_target`.")
+            elif isinstance(dk_imgs, dict) and dt not in dk_imgs:
+                errs.append(
+                    f"CONFIG_SSOT_INVALID: `file_routing.toml` `tools.{t_id}.docker_target` `{dt}` not found in `docker_images.toml`."
+                )
+
+    # 7) xe/faial_opencl.toml
+    xf = loaded["xe/faial_opencl.toml"]
+    if int(xf.get("schema_version") or 0) != 1:
+        errs.append(f"CONFIG_SSOT_INVALID: `xe/faial_opencl.toml` `schema_version` must be 1 (got {xf.get('schema_version')!r}).")
+    xf_def = xf.get("defaults") or {}
+    shim_rel = str(xf_def.get("shim_relpath") or "").strip()
+    if not shim_rel:
+        errs.append("CONFIG_SSOT_INVALID: `xe/faial_opencl.toml` missing `[defaults].shim_relpath`.")
+    elif (skill_dir / "docker").is_dir() and not (skill_dir / shim_rel).is_file():
+        errs.append(f"CONFIG_SSOT_INVALID: `xe/faial_opencl.toml` missing shim file `{shim_rel}`.")
+    xf_profs = xf.get("arch_profiles") or {}
+    if not isinstance(xf_profs, dict) or not xf_profs:
+        errs.append("CONFIG_SSOT_INVALID: `xe/faial_opencl.toml` missing or empty `[arch_profiles]`.")
+    else:
+        for pid, pspec in xf_profs.items():
+            if not isinstance(pspec, dict) or not (pspec.get("archs") or ()):
+                errs.append(f"CONFIG_SSOT_INVALID: `xe/faial_opencl.toml` `arch_profiles.{pid}` missing `archs`.")
+                continue
+            if int(pspec.get("warp_size") or 0) <= 0:
+                errs.append(f"CONFIG_SSOT_INVALID: `xe/faial_opencl.toml` `arch_profiles.{pid}` invalid `warp_size`.")
+            if int(pspec.get("bank_count", -1)) < 0:
+                errs.append(f"CONFIG_SSOT_INVALID: `xe/faial_opencl.toml` `arch_profiles.{pid}` invalid `bank_count`.")
+    for idx, prule in enumerate(xf.get("preprocess_rules") or ()):
+        try:
+            re.compile(str((prule or {}).get("pattern") or ""))
+        except re.error as exc:
+            errs.append(f"CONFIG_SSOT_INVALID: `xe/faial_opencl.toml` `preprocess_rules[{idx}]` invalid regex: {exc}")
+
+    # 8) xe/sync_rules.toml
+    xs = loaded["xe/sync_rules.toml"]
+    if int(xs.get("schema_version") or 0) != 1:
+        errs.append(f"CONFIG_SSOT_INVALID: `xe/sync_rules.toml` `schema_version` must be 1 (got {xs.get('schema_version')!r}).")
+    xs_comp = xs.get("compiler") or {}
+    stub_rel = str(xs_comp.get("stub_header_relpath") or "").strip()
+    if not stub_rel:
+        errs.append("CONFIG_SSOT_INVALID: `xe/sync_rules.toml` missing `[compiler].stub_header_relpath`.")
+    elif (skill_dir / "docker").is_dir() and not (skill_dir / stub_rel).is_file():
+        errs.append(f"CONFIG_SSOT_INVALID: `xe/sync_rules.toml` missing stub header `{stub_rel}`.")
+    xs_ir = xs.get("ir_patterns") or {}
+    for rk in ("kernel_calling_convs", "thread_id_divergent_calls", "wg_barrier_calls", "split_barrier_arrive_calls", "split_barrier_wait_calls", "subgroup_collective_calls"):
+        if not list(xs_ir.get(rk) or ()):
+            errs.append(f"CONFIG_SSOT_INVALID: `xe/sync_rules.toml` `[ir_patterns].{rk}` must be non-empty.")
+
+    # 9) intel_cpu/rungs.toml
+    icr = loaded["intel_cpu/rungs.toml"]
+    if int(icr.get("schema_version") or 0) != 1:
+        errs.append(f"CONFIG_SSOT_INVALID: `intel_cpu/rungs.toml` `schema_version` must be 1 (got {icr.get('schema_version')!r}).")
+    ic_rungs = icr.get("rungs") or {}
+    ic_profs = icr.get("profiles") or {}
+    if not isinstance(ic_rungs, dict) or not ic_rungs:
+        errs.append("CONFIG_SSOT_INVALID: `intel_cpu/rungs.toml` missing or empty `[rungs]`.")
+    for p_name, p_list in (ic_profs.items() if isinstance(ic_profs, dict) else ()):
+        for a_name in p_list or ():
+            if str(a_name) not in ic_rungs:
+                errs.append(f"CONFIG_SSOT_INVALID: `intel_cpu/rungs.toml` profile `{p_name}` references unknown rung `{a_name}`.")
+    for r_name, r_spec in (ic_rungs.items() if isinstance(ic_rungs, dict) else ()):
+        if not str((r_spec or {}).get("opencl_aot_march") or "").strip() or not str((r_spec or {}).get("llvm_mca_mcpu") or "").strip():
+            errs.append(f"CONFIG_SSOT_INVALID: `intel_cpu/rungs.toml` rung `{r_name}` missing `opencl_aot_march` or `llvm_mca_mcpu`.")
+    for pk, pv in (icr.get("disasm_patterns") or {}).items():
+        try:
+            re.compile(str(pv))
+        except re.error as exc:
+            errs.append(f"CONFIG_SSOT_INVALID: `intel_cpu/rungs.toml` `disasm_patterns.{pk}` invalid regex: {exc}")
+
+    # 10) intel_cpu/isa_gates.toml
+    icg = loaded["intel_cpu/isa_gates.toml"]
+    if int(icg.get("schema_version") or 0) != 1:
+        errs.append(f"CONFIG_SSOT_INVALID: `intel_cpu/isa_gates.toml` `schema_version` must be 1 (got {icg.get('schema_version')!r}).")
+    icg_rules = icg.get("rules") or {}
+    valid_ops = {"eq", "ne", "le", "lt", "ge", "gt"}
+    if not isinstance(icg_rules, dict) or not icg_rules:
+        errs.append("CONFIG_SSOT_INVALID: `intel_cpu/isa_gates.toml` missing or empty `[rules]`.")
+    else:
+        for rname, rspec in icg_rules.items():
+            if not isinstance(rspec, dict) or not str(rspec.get("field") or "").strip():
+                errs.append(f"CONFIG_SSOT_INVALID: `intel_cpu/isa_gates.toml` `rules.{rname}` missing `field`.")
+            if str((rspec or {}).get("op") or "") not in valid_ops:
+                errs.append(f"CONFIG_SSOT_INVALID: `intel_cpu/isa_gates.toml` `rules.{rname}` invalid `op`.")
+            if "threshold" not in (rspec or {}):
+                errs.append(f"CONFIG_SSOT_INVALID: `intel_cpu/isa_gates.toml` `rules.{rname}` missing `threshold`.")
+
+    # 11) xe/sanitize_backends.toml
+    xsb = loaded["xe/sanitize_backends.toml"]
+    if int(xsb.get("schema_version") or 0) != 1:
+        errs.append(f"CONFIG_SSOT_INVALID: `xe/sanitize_backends.toml` `schema_version` must be 1 (got {xsb.get('schema_version')!r}).")
+    if not isinstance(xsb.get("backends"), dict) or not xsb.get("backends"):
+        errs.append("CONFIG_SSOT_INVALID: `xe/sanitize_backends.toml` missing or empty `[backends]`.")
+    fpats = xsb.get("finding_patterns") or {}
+    if not isinstance(fpats, dict) or not fpats:
+        errs.append("CONFIG_SSOT_INVALID: `xe/sanitize_backends.toml` missing or empty `[finding_patterns]`.")
+    else:
+        for fk, fv in fpats.items():
+            try:
+                re.compile(str(fv))
+            except re.error as exc:
+                errs.append(f"CONFIG_SSOT_INVALID: `xe/sanitize_backends.toml` `finding_patterns.{fk}` invalid regex: {exc}")
+
+    # 12) xe/gtpin_rules.toml
+    xgt = loaded["xe/gtpin_rules.toml"]
+    if int(xgt.get("schema_version") or 0) != 1:
+        errs.append(f"CONFIG_SSOT_INVALID: `xe/gtpin_rules.toml` `schema_version` must be 1 (got {xgt.get('schema_version')!r}).")
+    xgt_th = xgt.get("thresholds") or {}
+    min_eff = float(xgt_th.get("min_simd_efficiency_pct", -1.0))
+    if not (0.0 < min_eff <= 100.0):
+        errs.append(f"CONFIG_SSOT_INVALID: `xe/gtpin_rules.toml` `thresholds.min_simd_efficiency_pct` must be in (0, 100] (got {min_eff!r}).")
+    for pk, pv in (xgt.get("patterns") or {}).items():
+        try:
+            re.compile(str(pv))
+        except re.error as exc:
+            errs.append(f"CONFIG_SSOT_INVALID: `xe/gtpin_rules.toml` `patterns.{pk}` invalid regex: {exc}")
+
+    # 13) xe/hygiene_rules.toml
+    xh = loaded["xe/hygiene_rules.toml"]
+    if int(xh.get("schema_version") or 0) != 1:
+        errs.append(f"CONFIG_SSOT_INVALID: `xe/hygiene_rules.toml` `schema_version` must be 1 (got {xh.get('schema_version')!r}).")
+    xh_rules = xh.get("rules") or []
+    if not isinstance(xh_rules, list) or not xh_rules:
+        errs.append("CONFIG_SSOT_INVALID: `xe/hygiene_rules.toml` missing or empty `[[rules]]`.")
+    for idx, rspec in enumerate(xh_rules):
+        try:
+            re.compile(str((rspec or {}).get("pattern") or ""))
+        except re.error as exc:
+            errs.append(f"CONFIG_SSOT_INVALID: `xe/hygiene_rules.toml` `rules[{idx}]` invalid regex: {exc}")
 
 
 def resolve_prim_tag(tag: str, sm_num: int, wiring_cfg: dict[str, Any] | None = None) -> str:

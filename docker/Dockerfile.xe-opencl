@@ -1,0 +1,38 @@
+# Minimal Intel Xe AOT compiler/disassembler (ocloc, iga64), SPIRV-Tools (spirv-val), and Clang/LLVM 18 OpenCL front-end.
+ARG BASE_IMAGE=ubuntu:24.04
+FROM ${BASE_IMAGE}
+
+ARG GPU_TRIAGE_CONTEXT_SHA=unknown
+LABEL gpu_triage.managed="1" \
+      gpu_triage.target="xe-opencl" \
+      gpu_triage.context_sha256="${GPU_TRIAGE_CONTEXT_SHA}"
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    gnupg \
+    software-properties-common \
+    clang-18 \
+    llvm-18 \
+    libclc-18-dev \
+    spirv-tools \
+    && add-apt-repository -y ppa:kobuk-team/intel-graphics \
+    && apt-get update && apt-get install -y --no-install-recommends \
+    intel-ocloc \
+    libigc2 \
+    libze1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /usr/bin/clang-18 /usr/local/bin/clang \
+    && ln -sf /usr/bin/opt-18 /usr/local/bin/opt \
+    && ln -sf /usr/bin/llvm-mca-18 /usr/local/bin/llvm-mca \
+    && ocloc --help >/dev/null 2>&1 || true \
+    && spirv-val --version \
+    && printf '__kernel void k_smoke(__global int* o){ o[get_global_id(0)] = (int)get_global_id(0); }\n' > /tmp/smoke.cl \
+    && ocloc compile -device acm-g10 -file /tmp/smoke.cl -output_no_suffix -out_dir /tmp/smoke_out \
+    && clang -x cl -cl-std=CL3.0 -target spir64-unknown-unknown -O1 -emit-llvm -S /tmp/smoke.cl -o /tmp/smoke.ll \
+    && rm -rf /tmp/smoke.cl /tmp/smoke.ll /tmp/smoke_out
+
+WORKDIR /workspace
+CMD ["bash"]

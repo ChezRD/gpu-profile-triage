@@ -26,16 +26,18 @@ from .common import (
 from .hygiene_tool import _find_jscpd_bin
 from .xe_profiler import _detect_intel_card, _find_intel_bin
 
-PLATFORMS: tuple[str, ...] = ("common", "cuda", "xe", "docker")
+PLATFORMS: tuple[str, ...] = ("common", "cuda", "xe", "intel_cpu", "docker")
 PLATFORM_ALIASES: dict[str, str] = {
     "cpu": "common",
     "nvidia": "cuda",
     "intel-xe": "xe",
     "intel": "xe",
     "sycl": "xe",
+    "intel-cpu": "intel_cpu",
+    "ocl-cpu": "intel_cpu",
 }
 PLATFORM_CHOICES: tuple[str, ...] = (
-    "auto", "common", "cpu", "cuda", "nvidia", "xe", "intel-xe", "docker", "all",
+    "auto", "common", "cpu", "cuda", "nvidia", "xe", "intel-xe", "intel_cpu", "intel-cpu", "docker", "all",
 )
 
 ALL_CAPABILITIES: tuple[str, ...] = (
@@ -52,6 +54,13 @@ ALL_CAPABILITIES: tuple[str, ...] = (
     "xe_gpu",
     "xe_toolchain",
     "xe_profilers",
+    "opencl_aot",
+    "llvm_mca",
+    "spirv_val",
+    "oclgrind",
+    "cliloader",
+    "icpx_device_san",
+    "gtpin",
     "cc_cmake",
     "clang",
     "rustc",
@@ -62,7 +71,8 @@ ALL_CAPABILITIES: tuple[str, ...] = (
 _CAP_GROUPS: dict[str, tuple[str, ...]] = {
     "cuda": ("cuda_gpu", "cuda_host_nvcc", "cuda_ptxas", "cuda_legacy_ptxas", "cuda_sanitizer", "cuda_profilers"),
     "docker": ("docker_daemon", "docker_faial", "docker_cuda_legacy", "docker_cuda_modern"),
-    "xe": ("xe_gpu", "xe_toolchain", "xe_profilers"),
+    "xe": ("xe_gpu", "xe_toolchain", "xe_profilers", "spirv_val", "oclgrind", "cliloader", "icpx_device_san", "gtpin"),
+    "intel_cpu": ("opencl_aot", "llvm_mca", "spirv_val", "oclgrind", "cliloader"),
 }
 
 # Patterns identifying platform & concrete tool/hardware requirements in test IDs / sources.
@@ -255,6 +265,13 @@ def probe_host_capabilities() -> dict[str, bool]:
     xe_gpu = _detect_intel_card() is not None
     xe_toolchain = bool(_find_intel_bin("ocloc") or _find_intel_bin("icpx"))
     xe_profilers = bool(xe_gpu and (_find_intel_bin("unitrace") or _find_intel_bin("vtune") or _find_intel_bin("intel_gpu_top")))
+    opencl_aot_ok = bool(_find_intel_bin("opencl-aot"))
+    llvm_mca_ok = bool(shutil.which("llvm-mca") or shutil.which("llvm-mca-18") or shutil.which("llvm-mca-19"))
+    spirv_val_ok = shutil.which("spirv-val") is not None
+    oclgrind_ok = shutil.which("oclgrind") is not None
+    cliloader_ok = shutil.which("cliloader") is not None
+    icpx_device_san_ok = bool(xe_gpu and _find_intel_bin("icpx"))
+    gtpin_ok = bool(xe_gpu and _find_intel_bin("gtpin"))
 
     cc_cmake = bool(shutil.which("cmake") and (shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")) and shutil.which("g++"))
     clang_ok = shutil.which("clang") is not None
@@ -276,6 +293,13 @@ def probe_host_capabilities() -> dict[str, bool]:
         "xe_gpu": xe_gpu,
         "xe_toolchain": xe_toolchain,
         "xe_profilers": xe_profilers,
+        "opencl_aot": opencl_aot_ok,
+        "llvm_mca": llvm_mca_ok,
+        "spirv_val": spirv_val_ok,
+        "oclgrind": oclgrind_ok,
+        "cliloader": cliloader_ok,
+        "icpx_device_san": icpx_device_san_ok,
+        "gtpin": gtpin_ok,
         "cc_cmake": cc_cmake,
         "clang": clang_ok,
         "rustc": rustc_ok,

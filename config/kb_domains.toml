@@ -9,6 +9,7 @@ domains_index_dir = "kb-domains"
 domains_order = [
     "metal",
     "intel-xe",
+    "x86-cpu",
     "attention-kv",
     "ssm-recurrent",
     "moe-distributed",
@@ -31,6 +32,13 @@ title = "Intel Arc / Xe (SYCL & Vulkan)"
 description = "Intel Arc Alchemist/Battlemage XMX (dpas/dpasw), XVE ALU, SLM, GRF, SLPC clocks, CCS0/BCS0, and unitrace/VTune recipes."
 id_prefixes = ["xe1-", "xe2-"]
 backends_any_without_cuda = ["sycl", "vulkan"]
+
+[domains.x86-cpu]
+dir = "recipes/x86-cpu"
+title = "x86_64 CPU SIMD (AMD Zen 1..5 & Intel AVX2/AVX-512)"
+description = "Silicon-verified C/C++ and OpenCL CPU AVX2/AVX-512/VNNI/BF16 microarchitecture rules, double-pumped execution pipes, compiler auto-vectorization quirks, and BMI2/gather/subnormal traps."
+id_prefixes = ["x86-", "zen-", "avx-"]
+backends_only = ["cpu", "opencl_cpu"]
 
 [domains.attention-kv]
 dir = "recipes/attention-kv"

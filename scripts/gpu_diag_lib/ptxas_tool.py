@@ -135,7 +135,9 @@ def ptxas_supports_split_compile_zero(
     supported = False
     try:
         if sess is not None:
-            res = run_in_docker_session(sess, "/usr/local/cuda/bin/ptxas", ["--help"], timeout=15)
+            from .file_routing import docker_paths_cfg
+            cuda_bin = str(docker_paths_cfg()["cuda_bin_dir"])
+            res = run_in_docker_session(sess, f"{cuda_bin}/ptxas", ["--help"], timeout=15)
         else:
             ptxas_bin: str | None = None
             if nvcc_bin:
@@ -510,9 +512,11 @@ def run_ptxas_matrix(
                 nvcc_flags.extend([str(source.resolve()), "-o", str(out_cubin)])
 
                 cancel_kw: dict[str, Any] = {"cancel_event": cancel_event} if cancel_event is not None else {}
+                from .file_routing import docker_paths_cfg
+                _d_cuda_bin = str(docker_paths_cfg()["cuda_bin_dir"])
                 if sess is not None:
                     tc_label = f"docker:{sess.image}"
-                    res = run_in_docker_session(sess, "/usr/local/cuda/bin/nvcc", nvcc_flags, timeout=timeout_secs, env={"TMPDIR": str(exec_tmp_arch)}, **cancel_kw)
+                    res = run_in_docker_session(sess, f"{_d_cuda_bin}/nvcc", nvcc_flags, timeout=timeout_secs, env={"TMPDIR": str(exec_tmp_arch)}, **cancel_kw)
                 else:
                     assert host_nvcc is not None
                     tc_label = "host_nvcc"
@@ -567,9 +571,9 @@ def run_ptxas_matrix(
                     elf_static_smem = _extract_cubin_static_smem(out_cubin)
                     gc_c4_offsets = {off for off, sname in c4_relocs.items() if sname == "cudaGraphSetConditional"}
                     if sess is not None:
-                        cres = run_in_docker_session(sess, "/usr/local/cuda/bin/cuobjdump", ["-sass", str(out_cubin)], timeout=60, env={"TMPDIR": str(exec_tmp_arch)}, **cancel_kw)
-                        eres = run_in_docker_session(sess, "/usr/local/cuda/bin/cuobjdump", ["-elf", str(out_cubin)], timeout=60, env={"TMPDIR": str(exec_tmp_arch)}, **cancel_kw)
-                        bres = run_in_docker_session(sess, "/usr/local/cuda/bin/nvdisasm", ["-bbcfg", str(out_cubin)], timeout=60, env={"TMPDIR": str(exec_tmp_arch)}, **cancel_kw)
+                        cres = run_in_docker_session(sess, f"{_d_cuda_bin}/cuobjdump", ["-sass", str(out_cubin)], timeout=60, env={"TMPDIR": str(exec_tmp_arch)}, **cancel_kw)
+                        eres = run_in_docker_session(sess, f"{_d_cuda_bin}/cuobjdump", ["-elf", str(out_cubin)], timeout=60, env={"TMPDIR": str(exec_tmp_arch)}, **cancel_kw)
+                        bres = run_in_docker_session(sess, f"{_d_cuda_bin}/nvdisasm", ["-bbcfg", str(out_cubin)], timeout=60, env={"TMPDIR": str(exec_tmp_arch)}, **cancel_kw)
                     else:
                         assert host_cuobjdump is not None
                         cres = run_cmd([host_cuobjdump, "-sass", str(out_cubin)], timeout=60, **cancel_kw)

@@ -1,7 +1,7 @@
 # GPU Optimization Recipe Index
 
 Compiled declarative index (`recipes-index.json`) is the primary machine-read source; per-domain browsable tables live in `references/kb-domains/`.
-Total recipes: **483** across **10** domains (CUDA/Xe/universal cards in `references/recipes/<domain>/`; Apple Metal cards in `references/recipes-metal/`).
+Total recipes: **486** across **11** domains (CUDA/Xe/universal cards in `references/recipes/<domain>/`; Apple Metal cards in `references/recipes-metal/`).
 
 ## Domains
 
@@ -9,6 +9,7 @@ Total recipes: **483** across **10** domains (CUDA/Xe/universal cards in `refere
 |---|---:|---|---|
 | `metal` | 102 | `references/recipes-metal/` | [kb-domains/metal.md](kb-domains/metal.md) |
 | `intel-xe` | 52 | `references/recipes/intel-xe/` | [kb-domains/intel-xe.md](kb-domains/intel-xe.md) |
+| `x86-cpu` | 3 | `references/recipes/x86-cpu/` | [kb-domains/x86-cpu.md](kb-domains/x86-cpu.md) |
 | `attention-kv` | 58 | `references/recipes/attention-kv/` | [kb-domains/attention-kv.md](kb-domains/attention-kv.md) |
 | `ssm-recurrent` | 11 | `references/recipes/ssm-recurrent/` | [kb-domains/ssm-recurrent.md](kb-domains/ssm-recurrent.md) |
 | `moe-distributed` | 15 | `references/recipes/moe-distributed/` | [kb-domains/moe-distributed.md](kb-domains/moe-distributed.md) |
@@ -181,6 +182,14 @@ Total recipes: **483** across **10** domains (CUDA/Xe/universal cards in `refere
 | [xe1-xmx-asymmetric-dpas-phantom-null-src0-bloat-and-transpose-win](recipes/intel-xe/xe1-xmx-asymmetric-dpas-phantom-null-src0-bloat-and-transpose-win.md) | gemm.int8 | compute-bound | sycl,vulkan | ANTI | kb | On Xe1 IGC 26.44, bits(A) > bits(B) (i8_i4/i8_i2/i4_i2) or 1x4 single-(A,B) chains inject 8/40 phantom `dpas.8x8 rX null rX rX` ops (-17.1..-21.2%) plus 4x2 spills; transposing to narrow-A (i4_i8/i2_i8/i2_i4) eliminates bloat and spills (174.8->219.9 TOPS, +25.8%). |
 | [xe1-xmx-dtype-matrix-vnni-layouts-sign-ftz-and-xe2-parity](recipes/intel-xe/xe1-xmx-dtype-matrix-vnni-layouts-sign-ftz-and-xe2-parity.md) | gemm.projection | compute-bound | sycl,vulkan | WIN | kb | Calibrated acm-g10 @ 2400 MHz XMX ceilings: FP16/BF16 (f32-acc only on Xe1) 109.1-109.4T (1x), {i8,u8}x{i8,u8} 218.1-219.1T (2x), {i4,u4}x{i4,u4} 436.2T (4x), {i2,u2}x{i2,u2} 441.1T (4x, 4+4 GRFs, no 1-bit BMMA); INT32 wrap, FP16 non-FTZ vs BF16 FTZ, and OpenCL A-width law (a_bits*K)/sg_size. |
 | [xe1-zero-d2h-vring-moe-and-3tier-ple-io-uring-mlock](recipes/intel-xe/xe1-zero-d2h-vring-moe-and-3tier-ple-io-uring-mlock.md) | e2e.pipeline | io-bandwidth | sycl,vulkan | WIN | kb | Replacing D2H evictions with static VRAM + read-only RAM complement + 2-half `ev_free`-gated VRAM staging ring (hybrid `CPU 3T \|\| fused_eu_h2d`), replacing `mmap` with 3-tier token lookup (`T0` GPU shadow + preloaded `mlock()` `T1` RAM slab + 4K-coalesced `io_uring O_DIRECT` `T2`, `3,045 -> 11 ms`, `277x`), and removing hot-path wrapper syncs/lazy JIT lifts ~2.4K prefill `265.9 -> 1,885.4 tok/s` (`7.09x`) and speculative decode `40.85 -> 96.56 tok/s` (`2.36x`, `96.0%` acceptance). |
+
+## Domain: x86_64 CPU SIMD (AMD Zen 1..5 & Intel AVX2/AVX-512) (`x86-cpu`, 3)
+
+| id | op | bottleneck | backend | verdict | source | hook |
+|---|---|---|---|---|---|---|
+| [x86-amd-zen1-double-pumped-avx2-bmi2-pdep-microcode-and-gather-traps](recipes/x86-cpu/x86-amd-zen1-double-pumped-avx2-bmi2-pdep-microcode-and-gather-traps.md) | gemv.quant | compute-bound | cpu | ANTI | kb | On AMD Zen 1 / Zen+ (`znver1`), BMI2 `_pdep_u64`/`_pext_u64` executes in slow microcode (`34.3-34.7 ns/op`, **`66.3x-125.5x` slower** than SWAR), `vpgatherdps` is `2.47x` slower than scalar load+pack (`1.61x` on Zen 4 GCC), cross-128b `vpermps` is `3.08x-4.00x` slower than in-lane shuffles, `vdivps` is `1.59x-1.95x` slower than `vrcpps+1 NR`, and narrow-to-wide STLF stalls `1.52x`. |
+| [x86-amd-zen4-double-pumped-avx512-vnni-bf16-and-gcc-clang-quirks](recipes/x86-cpu/x86-amd-zen4-double-pumped-avx512-vnni-bf16-and-gcc-clang-quirks.md) | gemm.projection | compute-bound | cpu | CONDITIONAL | kb | On AMD Zen 4 (`znver4`), double-pumped 512b FP32 FMA matches 256b AVX2 (`138.0 vs 138.4 GF/s`), while `vpdpbusd` hits `551.9 GIOP/s` (`4.00x` FP32), `vdpbf16ps zmm` beats `ymm` `1.50x` (`276.2 vs 184.3 GF/s`), explicit `#pragma GCC unroll` eliminates GCC SROA stack spills (`sub rsp, 0x640`, `1.60x`), explicit `vpdpbusd` beats Clang's missed `u8*s8` auto-vec (`vpmovzxbd+vpmovsxbd+vpdpwssd`) by `4.14x`, and `vmovntps` lifts `>L3` bandwidth `1.48x` (`52.4 GB/s`) while hurting L1 `2.09x`. |
+| [x86-cpp-simd-scalar-libm-subnormal-div-and-vzeroupper-myths](recipes/x86-cpu/x86-cpp-simd-scalar-libm-subnormal-div-and-vzeroupper-myths.md) | epilogue.math | compute-bound | cpu | ANTI | kb | Calling scalar `std::exp`/`expf` inside a C++ SIMD loop emits `call expf@plt` (`19.1x` slower on Zen 4, `5.7x` on Zen+ vs AVX2 polynomial); subnormal `vdivps` stalls `2.78x` on Zen 4 (`1.50x` on Zen+) and is eliminated by MXCSR `FTZ+DAZ`; conversely, subnormal `vfmadd231ps` (`1.00x`) and missing `vzeroupper` (`1.00x`) have ZERO penalty on AMD Zen 1..4. |
 
 ## Domain: Attention & KV Cache (`attention-kv`, 58)
 

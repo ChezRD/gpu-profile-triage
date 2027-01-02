@@ -1,0 +1,73 @@
+# Declarative SSoT for `xe-faial` (OpenCL -> Faial DRF / SLM Bank-Conflict / Global UA / Barrier-Divergence).
+# Zero hardcoded warp sizes, bank counts, or OpenCL rewrite patterns in Python.
+
+schema_version = 1
+
+[defaults]
+default_arch = "acm-g10"
+default_local_size = 128
+shim_relpath = "docker/opencl_shims/gpu_triage_opencl_shims.h"
+ua_overfetch_ratio = 2.0
+reqd_sg_regex = "__attribute__\\s*\\(\\s*\\(\\s*intel_reqd_sub_group_size\\s*\\(\\s*(8|16|32)\\s*\\)\\s*\\)\\s*\\)"
+
+[arch_profiles.xe1]
+archs = ["acm-g10", "acm-g11", "dg2", "mtl-h", "arl-s", "arl-h", "xe1"]
+warp_size = 8
+bank_count = 16
+slm_bank_width_bytes = 4
+global_sector_bytes = 64
+default_modes = ["drf", "sync", "bc", "ua"]
+
+[arch_profiles.xe2]
+archs = ["bmg-g21", "bmg-g31", "lnl-m", "xe2"]
+warp_size = 16
+bank_count = 16
+slm_bank_width_bytes = 4
+global_sector_bytes = 64
+default_modes = ["drf", "sync", "bc", "ua"]
+
+[arch_profiles.xe3]
+archs = ["ptl-h", "xe3"]
+warp_size = 16
+bank_count = 16
+slm_bank_width_bytes = 4
+global_sector_bytes = 64
+default_modes = ["drf", "sync", "bc", "ua"]
+
+[arch_profiles.intel_cpu]
+archs = ["cpu", "intel_cpu", "amd_cpu", "sse4.2", "avx", "avx2", "avx512", "skylake", "adl", "icx", "spr", "gnr", "znver1", "znver2", "znver3", "znver4", "znver4_avx2", "znver5", "znver5_mobile"]
+warp_size = 16
+bank_count = 0
+slm_bank_width_bytes = 0
+global_sector_bytes = 64
+default_modes = ["drf", "sync", "ua"]
+
+[[preprocess_rules]]
+id = "strip_opencl_pragma"
+pattern = "^[ \\t]*#[ \\t]*pragma[ \\t]+OPENCL[ \\t]+.*$"
+replacement = ""
+multiline = true
+
+[[preprocess_rules]]
+id = "strip_intel_reqd_sg"
+pattern = "__attribute__\\s*\\(\\s*\\(\\s*intel_reqd_sub_group_size\\s*\\([^)]*\\)\\s*\\)\\s*\\)"
+replacement = ""
+multiline = false
+
+[[preprocess_rules]]
+id = "strip_reqd_wg_size"
+pattern = "__attribute__\\s*\\(\\s*\\(\\s*reqd_work_group_size\\s*\\([^)]*\\)\\s*\\)\\s*\\)"
+replacement = ""
+multiline = false
+
+[[preprocess_rules]]
+id = "rewrite_local_decl"
+pattern = "\\b(?:__local|local)\\b(?=\\s+[A-Za-z_][A-Za-z0-9_\\s*]*\\s+[A-Za-z_][A-Za-z0-9_]*\\s*\\[)"
+replacement = "__shared__"
+multiline = false
+
+[[preprocess_rules]]
+id = "rewrite_local_ptr_qual"
+pattern = "\\b__local\\b"
+replacement = ""
+multiline = false

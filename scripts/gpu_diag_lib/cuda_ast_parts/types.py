@@ -5,10 +5,13 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..file_routing import docker_paths_cfg
+
 IntBounds = tuple[int, int]
 
-_DOCKER_TS_BIN = "/usr/local/bin/tree-sitter"
-_DOCKER_TS_CFG = "/opt/tree-sitter/config.json"
+_DPATHS = docker_paths_cfg()
+_DOCKER_TS_BIN = str(_DPATHS["tree_sitter_bin"])
+_DOCKER_TS_CFG = str(_DPATHS["tree_sitter_cfg"])
 
 _SIZEOF_TYPES: dict[str, int] = {
     "bool": 1, "char": 1, "int8_t": 1, "uint8_t": 1,

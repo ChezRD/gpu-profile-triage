@@ -45,7 +45,8 @@ def find_cuda_include_dir() -> Path | None:
     nvcc = shutil.which("nvcc")
     if nvcc:
         candidates.append(Path(nvcc).resolve().parent.parent / "include")
-    candidates.extend([Path("/opt/cuda/include"), Path("/usr/local/cuda/include")])
+    from .file_routing import host_paths_cfg
+    candidates.extend(Path(str(d)) for d in (host_paths_cfg().get("cuda_include_dirs") or ()))
     seen: set[Path] = set()
     for c in candidates:
         rc = c.resolve() if c.exists() else c

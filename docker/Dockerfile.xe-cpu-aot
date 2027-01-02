@@ -1,0 +1,33 @@
+# Minimal Intel oneAPI OpenCL CPU AOT compiler (opencl-aot --device=cpu), icpx, objdump, and llvm-mca.
+ARG BASE_IMAGE=ubuntu:24.04
+FROM ${BASE_IMAGE}
+
+ARG GPU_TRIAGE_CONTEXT_SHA=unknown
+LABEL gpu_triage.managed="1" \
+      gpu_triage.target="xe-cpu-aot" \
+      gpu_triage.context_sha256="${GPU_TRIAGE_CONTEXT_SHA}"
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    gnupg \
+    binutils \
+    llvm-18 \
+    && curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+       | gpg --dearmor -o /usr/share/keyrings/intel-oneapi-archive-keyring.gpg \
+    && echo "deb [signed-by=/usr/share/keyrings/intel-oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
+       > /etc/apt/sources.list.d/oneAPI.list \
+    && apt-get update && apt-get install -y --no-install-recommends \
+    intel-oneapi-compiler-dpcpp-cpp \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /usr/bin/llvm-mca-18 /usr/local/bin/llvm-mca \
+    && printf '#!/bin/sh\n. /opt/intel/oneapi/setvars.sh >/dev/null 2>&1\nexec opencl-aot "$@"\n' > /usr/local/bin/opencl-aot \
+    && printf '#!/bin/sh\n. /opt/intel/oneapi/setvars.sh >/dev/null 2>&1\nexec icpx "$@"\n' > /usr/local/bin/icpx \
+    && chmod 755 /usr/local/bin/opencl-aot /usr/local/bin/icpx \
+    && opencl-aot --help >/dev/null \
+    && llvm-mca --version >/dev/null
+
+WORKDIR /workspace
+CMD ["bash"]

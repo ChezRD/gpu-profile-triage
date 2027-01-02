@@ -252,6 +252,8 @@ def _parse_ir_debug_locs(ll_text: str) -> dict[str, tuple[str, int]]:
             cur = scope_parent.get(cur, "")
         return ""
 
+    from ..file_routing import host_paths_cfg
+    sys_prefixes = tuple(str(x) for x in (host_paths_cfg().get("system_header_prefixes") or ()))
     locs: dict[str, tuple[str, int]] = {}
     for lid in raw_locs:
         cur = lid
@@ -262,7 +264,7 @@ def _parse_ir_debug_locs(ll_text: str) -> dict[str, tuple[str, int]]:
             line_no, sc, inl = raw_locs[cur]
             fname = _resolve_file(sc)
             best = (fname, line_no)
-            if fname and "__clang_cuda" not in fname and not fname.startswith(("/usr/", "/opt/cuda/")):
+            if fname and "__clang_cuda" not in fname and not fname.startswith(sys_prefixes):
                 break
             if not inl:
                 break

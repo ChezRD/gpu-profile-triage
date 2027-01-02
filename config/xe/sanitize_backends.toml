@@ -1,0 +1,66 @@
+# Declarative SSoT for `xe-sanitize` v2 multi-backend kernel & API sanitization
+# (Oclgrind, Intel oneAPI DeviceSanitizer ASan/MSan/TSan, cliloader, Level Zero, and Vulkan validation).
+
+schema_version = 1
+
+[finding_patterns]
+oob_mem = "(Invalid (?:read|write) of size|out-of-bounds-access|use-after-free|double-free|misaligned-access|null-pointer|Buffer overflow detected|SIGSEGV)"
+uninit_read = "(Uninitialized value|use-of-uninitialized-value)"
+data_race = "((?:Read-write|Write-write) data race|DeviceSanitizer: data-race|ThreadSanitizer: data race)"
+barrier_div = "(barrier divergence|Work-group barrier divergence|divergent barrier)"
+buffer_leak = "(objects? leaked|Memory leak detected|leaked at exit)"
+api_validation = "(ZE_RESULT_ERROR_[A-Z0-9_]+|VUID-[^\\s:]+|Validation Error:|UR_RESULT_ERROR_[A-Z0-9_]+|device lost|out of memory|Engine reset|Timedout job|CAT error|devcoredump)"
+
+[backends.l0]
+wrapper_tool = ""
+env = { ZE_ENABLE_VALIDATION_LAYER = "1", ZE_ENABLE_PARAMETER_VALIDATION = "1", UR_L0_DEBUG = "1" }
+layer_names = ["ZE_VALIDATION_LAYER", "ZE_PARAMETER_VALIDATION", "UR_L0_DEBUG"]
+args = []
+
+[backends.sycl]
+wrapper_tool = ""
+env = { ZE_ENABLE_VALIDATION_LAYER = "1", ZE_ENABLE_PARAMETER_VALIDATION = "1", UR_L0_DEBUG = "1" }
+layer_names = ["ZE_VALIDATION_LAYER", "ZE_PARAMETER_VALIDATION", "UR_L0_DEBUG"]
+args = []
+
+[backends.vulkan]
+wrapper_tool = ""
+vk_layer_json = "/usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json"
+env = { VK_INSTANCE_LAYERS = "VK_LAYER_KHRONOS_validation" }
+layer_names = ["VK_LAYER_KHRONOS_validation"]
+args = []
+
+[backends.oclgrind]
+wrapper_tool = "oclgrind"
+bin_name = "oclgrind"
+env = {}
+layer_names = ["OCLGRIND_MEMCHECK", "OCLGRIND_INITCHECK", "OCLGRIND_RACECHECK", "OCLGRIND_SYNCCHECK"]
+args = ["--check-api", "--data-races", "--uninitialized", "--interactive=0", "--"]
+
+[backends."icpx-asan"]
+wrapper_tool = ""
+env = { ONEAPI_DEVICE_SELECTOR = "level_zero:gpu", UR_ENABLE_LAYERS = "UR_LAYER_ASAN" }
+layer_names = ["UR_LAYER_ASAN"]
+compile_flags = ["-fsycl", "-Xarch_device", "-fsanitize=address", "-g", "-O2"]
+args = []
+
+[backends."icpx-msan"]
+wrapper_tool = ""
+env = { ONEAPI_DEVICE_SELECTOR = "level_zero:gpu", UR_ENABLE_LAYERS = "UR_LAYER_MSAN" }
+layer_names = ["UR_LAYER_MSAN"]
+compile_flags = ["-fsycl", "-Xarch_device", "-fsanitize=memory", "-g", "-O2"]
+args = []
+
+[backends."icpx-tsan"]
+wrapper_tool = ""
+env = { ONEAPI_DEVICE_SELECTOR = "level_zero:gpu", UR_ENABLE_LAYERS = "UR_LAYER_TSAN" }
+layer_names = ["UR_LAYER_TSAN"]
+compile_flags = ["-fsycl", "-Xarch_device", "-fsanitize=thread", "-g", "-O2"]
+args = []
+
+[backends.cliloader]
+wrapper_tool = "cliloader"
+bin_name = "cliloader"
+env = { CLI_LeakChecking = "1", CLI_BufferOverflowChecking = "1", CLI_ErrorLogging = "1" }
+layer_names = ["CLI_LeakChecking", "CLI_BufferOverflowChecking", "CLI_ErrorLogging"]
+args = []

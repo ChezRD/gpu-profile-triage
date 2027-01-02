@@ -526,9 +526,10 @@ def _detect_cuda_path() -> str | None:
         ev = os.environ.get(env_k, "").strip()
         if ev and (Path(ev) / "include" / "cuda_runtime.h").is_file():
             return ev
-    for cand in ("/usr/local/cuda", "/opt/cuda"):
-        if (Path(cand) / "include" / "cuda_runtime.h").is_file():
-            return cand
+    from ..file_routing import host_paths_cfg
+    for cand in host_paths_cfg().get("cuda_roots") or ():
+        if (Path(str(cand)) / "include" / "cuda_runtime.h").is_file():
+            return str(cand)
     return None
 
 

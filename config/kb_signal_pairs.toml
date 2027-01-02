@@ -615,3 +615,43 @@ win = "xe1-slm-32bank-uint4-and-grf128-vs-256-simd8"
 [signals."NCU_XE_EU_STALLED_BOUND"]
 anti = "xe1-igc2644-split-work-group-barrier-early-return-miscompile"
 win = "xe1-pipe-cycle-budget-xmx-int8-int4-and-xve-traps"
+
+[signals."XE_FAIAL_BC_NONZERO"]
+anti = "xe1-tanh-silu-7x-trap-generic-slm-shfl-lut-and-xor-transpose"
+win = "xe1-slm-32bank-uint4-and-grf128-vs-256-simd8"
+
+[signals."XE_FAIAL_UA_UNCOALESCED"]
+anti = "xe1-spv-cache-ctrl-noop-zeximport-hugepage-eu-zero-and-ccsmode"
+win = "xe1-ugm-vectorization-alignment-cliff-and-2mib-alloc-slab"
+
+[signals."XE_GTPIN_LOW_SIMD_EFFICIENCY"]
+anti = "xe1-igc2644-split-work-group-barrier-early-return-miscompile"
+win = "xe1-28xc-wave-quantization-l3-group-m-and-halfsplit-butterfly"
+
+[signals."AUDIT_INTEL_CPU_STACK_SPILL"]
+anti = "x86-amd-zen4-double-pumped-avx512-vnni-bf16-and-gcc-clang-quirks"
+win = "x86-amd-zen4-double-pumped-avx512-vnni-bf16-and-gcc-clang-quirks"
+
+[signals."AUDIT_INTEL_CPU_SCALAR_FALLBACK"]
+anti = "x86-amd-zen4-double-pumped-avx512-vnni-bf16-and-gcc-clang-quirks"
+win = "x86-amd-zen4-double-pumped-avx512-vnni-bf16-and-gcc-clang-quirks"
+
+[signals."AUDIT_INTEL_CPU_VPGATHER"]
+anti = "x86-amd-zen1-double-pumped-avx2-bmi2-pdep-microcode-and-gather-traps"
+win = "x86-amd-zen4-double-pumped-avx512-vnni-bf16-and-gcc-clang-quirks"
+
+[signals."AUDIT_AMD_DOUBLE_PUMPED_AVX512_OVERHEAD"]
+anti = "x86-amd-zen1-double-pumped-avx2-bmi2-pdep-microcode-and-gather-traps"
+win = "x86-amd-zen4-double-pumped-avx512-vnni-bf16-and-gcc-clang-quirks"
+
+[signals."AUDIT_AMD_ZEN_BMI2_MICROCODE_TRAP"]
+anti = "x86-amd-zen1-double-pumped-avx2-bmi2-pdep-microcode-and-gather-traps"
+win = "x86-amd-zen4-double-pumped-avx512-vnni-bf16-and-gcc-clang-quirks"
+
+[signals."AUDIT_CPU_SCALAR_LIBM_CLIFF"]
+anti = "x86-cpp-simd-scalar-libm-subnormal-div-and-vzeroupper-myths"
+win = "x86-amd-zen4-double-pumped-avx512-vnni-bf16-and-gcc-clang-quirks"
+
+[signals."AUDIT_CPU_VNNI_AUTO_VEC_MISS"]
+anti = "x86-amd-zen1-double-pumped-avx2-bmi2-pdep-microcode-and-gather-traps"
+win = "x86-amd-zen4-double-pumped-avx512-vnni-bf16-and-gcc-clang-quirks"

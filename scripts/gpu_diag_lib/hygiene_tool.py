@@ -62,15 +62,13 @@ def cuda_arch_ifdef_exempt_lines(code_str_lines: list[str]) -> set[int]:
 
 
 def _find_jscpd_bin() -> str | None:
+    from .file_routing import host_paths_cfg
+
     found = shutil.which("jscpd")
     if found:
         return found
-    for cand in (
-        Path.home() / ".bun" / "bin" / "jscpd",
-        Path.home() / ".local" / "bin" / "jscpd",
-        Path.home() / ".npm-global" / "bin" / "jscpd",
-        Path("/usr/local/bin/jscpd"),
-    ):
+    for raw in host_paths_cfg().get("jscpd_extra_paths") or ():
+        cand = Path(str(raw)).expanduser()
         if cand.is_file():
             return str(cand)
     return None
@@ -298,6 +296,11 @@ def run_hygiene(
     check_naming: bool = True,
 ) -> dict[str, Any]:
     """Audit LOC limits, non-ASCII bytes, `#if __CUDA_ARCH__`, static bans, Pure-INT FP, dead helpers, and jscpd clones."""
+    from .file_routing import supported_extensions
+    from .xe_hygiene import run_xe_hygiene
+
+    xe_exts = set(supported_extensions(language="opencl")) | set(supported_extensions(language="sycl"))
+    xe_files: list[Path] = []
     files: list[Path] = []
     seen: set[Path] = set()
     for sp in src_paths:
@@ -307,14 +310,27 @@ def run_hygiene(
             rp = sp.resolve()
             if rp not in seen:
                 seen.add(rp)
-                files.append(sp)
+                if sp.suffix.lower() in xe_exts:
+                    xe_files.append(sp)
+                else:
+                    files.append(sp)
         else:
             for p in sorted(sp.rglob("*")):
-                if p.is_file() and p.suffix in (".cu", ".cuh", ".hpp", ".cpp", ".h"):
+                if not p.is_file():
+                    continue
+                if p.suffix.lower() in xe_exts:
+                    rp = p.resolve()
+                    if rp not in seen:
+                        seen.add(rp)
+                        xe_files.append(p)
+                elif p.suffix in (".cu", ".cuh", ".hpp", ".cpp", ".h"):
                     rp = p.resolve()
                     if rp not in seen:
                         seen.add(rp)
                         files.append(p)
+
+    if xe_files and not files:
+        return run_xe_hygiene(xe_files, strict=True, check_dupes=check_duplicates)
 
     violations: list[dict[str, Any]] = []
     counts = {

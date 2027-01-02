@@ -43,7 +43,9 @@ def _find_intel_bin(name: str, extra_dirs: tuple[str, ...] = ()) -> str | None:
 
 
 def _detect_intel_card() -> Path | None:
-    drm = Path("/sys/class/drm")
+    from ..file_routing import host_paths_cfg
+
+    drm = Path(str(host_paths_cfg()["drm_sysfs_dir"]))
     if not drm.is_dir():
         return None
     for card in sorted(drm.glob("card[0-9]*")):

@@ -1,0 +1,35 @@
+# Declarative SSoT for Intel GTPin EU binary instrumentation (`xe-gtpin`) and `cliloader` GPU/CPU tracing.
+# Zero hardcoded thresholds, regexes, or CLI env maps in Python.
+
+schema_version = 1
+
+[thresholds]
+min_simd_efficiency_pct = 75.0
+max_slm_bc_ratio = 1.25
+default_timeout_secs = 240
+
+[gtpin_tools.simdprof]
+tool_flag = "simdprof"
+args = ["-t", "simdprof"]
+report_glob = "**/simdprof.out"
+description = "Per-BBL active SIMD lane utilization and control-flow divergence"
+
+[gtpin_tools.latency]
+tool_flag = "latency"
+args = ["-t", "latency"]
+report_glob = "**/latency.out"
+description = "Per-instruction EU latency and stall attribution"
+
+[gtpin_tools.slm_bc]
+tool_flag = "slm_bc"
+args = ["-t", "memtrace", "--slm"]
+report_glob = "**/memtrace.out"
+description = "Runtime SLM address trace for bank-conflict ratio attribution"
+
+[patterns]
+simdprof_kernel = "^Kernel:\\s*(\\S+)(?:\\s+SIMD:\\s*(\\d+))?"
+simdprof_bbl = "BBL\\s+(\\d+):\\s+execs=(\\d+)\\s+active_lanes=(\\d+)\\s+total_lanes=(\\d+)(?:\\s+simd_eff=([0-9.]+)%)?"
+cliloader_row = "^\\s*([^,\\n]+?)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*([0-9.]+)%"
+
+[cliloader]
+env = { CLI_DevicePerformanceTiming = "1", CLI_ChromeCallLogging = "1", CLI_DumpDir = "" }

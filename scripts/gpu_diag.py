@@ -113,6 +113,12 @@ _HANDLER_SPECS: dict[str, tuple[str, str]] = {
     "xe-ocloc-matrix": ("gpu_diag_lib.cli_handlers.xe_cmds", "_cmd_xe_ocloc_matrix"),
     "xe-predict": ("gpu_diag_lib.cli_handlers.xe_cmds", "_cmd_xe_predict"),
     "xe-sanitize": ("gpu_diag_lib.cli_handlers.xe_cmds", "_cmd_xe_sanitize"),
+    "xe-faial": ("gpu_diag_lib.cli_handlers.xe_cmds", "_cmd_xe_faial"),
+    "xe-sync-check": ("gpu_diag_lib.cli_handlers.xe_cmds", "_cmd_xe_sync_check"),
+    "xe-cpu-matrix": ("gpu_diag_lib.cli_handlers.xe_cmds", "_cmd_xe_cpu_matrix"),
+    "xe-cpu-audit": ("gpu_diag_lib.cli_handlers.xe_cmds", "_cmd_xe_cpu_audit"),
+    "xe-cpu-isa-verify": ("gpu_diag_lib.cli_handlers.xe_cmds", "_cmd_xe_cpu_isa_verify"),
+    "xe-gtpin": ("gpu_diag_lib.cli_handlers.xe_cmds", "_cmd_xe_gtpin"),
 }
 
 

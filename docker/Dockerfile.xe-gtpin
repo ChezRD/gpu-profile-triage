@@ -1,0 +1,35 @@
+# Self-contained Intel oneAPI VTune/GTPin EU binary instrumentation runtime (simdprof, SLM bank-conflict & latency).
+# Uses the official Intel oneAPI APT repo (same pattern as Dockerfile.cuda-modern; zero manual tarball needed).
+ARG BASE_IMAGE=ubuntu:24.04
+FROM ${BASE_IMAGE}
+
+ARG GPU_TRIAGE_CONTEXT_SHA=unknown
+LABEL gpu_triage.managed="1" \
+      gpu_triage.target="xe-gtpin" \
+      gpu_triage.context_sha256="${GPU_TRIAGE_CONTEXT_SHA}"
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    gnupg \
+    software-properties-common \
+    && curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+       | gpg --dearmor -o /usr/share/keyrings/intel-oneapi-archive-keyring.gpg \
+    && echo "deb [signed-by=/usr/share/keyrings/intel-oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
+       > /etc/apt/sources.list.d/oneAPI.list \
+    && add-apt-repository -y ppa:kobuk-team/intel-graphics \
+    && apt-get update && apt-get install -y --no-install-recommends \
+    intel-oneapi-vtune \
+    libze1 \
+    libze-intel-gpu1 \
+    intel-opencl-icd \
+    && rm -rf /var/lib/apt/lists/* \
+    && GTPIN_BIN="$(find /opt/intel/oneapi/vtune -name gtpin -type f | head -n 1)" \
+    && test -n "${GTPIN_BIN}" \
+    && ln -sf "${GTPIN_BIN}" /usr/local/bin/gtpin \
+    && gtpin --help >/dev/null 2>&1 || true
+
+WORKDIR /workspace
+CMD ["bash"]

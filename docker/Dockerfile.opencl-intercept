@@ -1,0 +1,48 @@
+# Intel Intercept Layer for OpenCL Applications (cliloader: leak/overflow checks + GPU/CPU kernel timing).
+ARG BASE_IMAGE=ubuntu:24.04
+FROM ${BASE_IMAGE} AS cli-builder
+
+ARG CLI_REPO=https://github.com/intel/opencl-intercept-layer.git
+ARG CLI_REF=v3.0.7
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    git \
+    cmake \
+    ninja-build \
+    g++ \
+    opencl-headers \
+    ocl-icd-opencl-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && git clone --depth 1 --branch "${CLI_REF}" "${CLI_REPO}" /tmp/clintercept \
+    && cmake -S /tmp/clintercept -B /tmp/clintercept/build -G Ninja \
+       -DCMAKE_BUILD_TYPE=Release \
+       -DCMAKE_INSTALL_PREFIX=/opt/clintercept \
+    && cmake --build /tmp/clintercept/build -j"$(nproc)" \
+    && cmake --install /tmp/clintercept/build \
+    && rm -rf /tmp/clintercept
+
+FROM ${BASE_IMAGE}
+
+ARG GPU_TRIAGE_CONTEXT_SHA=unknown
+LABEL gpu_triage.managed="1" \
+      gpu_triage.target="opencl-intercept" \
+      gpu_triage.context_sha256="${GPU_TRIAGE_CONTEXT_SHA}"
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PATH=/opt/clintercept/bin:${PATH}
+ENV LD_LIBRARY_PATH=/opt/clintercept/lib:${LD_LIBRARY_PATH}
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ocl-icd-libopencl1 \
+    clinfo \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=cli-builder /opt/clintercept /opt/clintercept
+
+RUN cliloader --help >/dev/null
+
+WORKDIR /workspace
+CMD ["bash"]

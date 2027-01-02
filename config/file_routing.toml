@@ -1,0 +1,185 @@
+# Declarative SSoT for file-extension -> language/platform/verifier routing and host->docker tool resolution.
+# Zero hardcoded extension tuples, search paths, or fallback target names in Python.
+
+schema_version = 1
+
+[platforms]
+valid = ["cuda", "xe", "intel_cpu", "common"]
+
+[host_paths]
+cuda_roots = ["/usr/local/cuda", "/opt/cuda"]
+cuda_bin_dirs = ["/usr/local/cuda/bin", "/opt/cuda/bin", "/usr/bin"]
+cuda_include_dirs = ["/opt/cuda/include", "/usr/local/cuda/include"]
+system_header_prefixes = ["/usr/", "/opt/cuda/"]
+faial_bin_dir = "/opt/faial/bin"
+faial_lib_dir = "/opt/faial/lib"
+jscpd_extra_paths = [
+    "~/.bun/bin/jscpd",
+    "~/.local/bin/jscpd",
+    "~/.npm-global/bin/jscpd",
+    "/usr/local/bin/jscpd",
+]
+drm_sysfs_dir = "/sys/class/drm"
+
+[docker_paths]
+cuda_bin_dir = "/usr/local/cuda/bin"
+faial_bin_dir = "/opt/faial/bin"
+faial_lib_dir = "/opt/faial/lib"
+faial_path_tail = "/opt/faial/bin:/usr/local/bin:/usr/bin:/bin"
+tree_sitter_bin = "/usr/local/bin/tree-sitter"
+tree_sitter_cfg = "/opt/tree-sitter/config.json"
+
+[extensions.".cu"]
+language = "cuda"
+default_platform = "cuda"
+supported_platforms = ["cuda"]
+default_verifiers = ["ptxas-matrix", "faial", "sync-check", "hygiene"]
+
+[extensions.".cuh"]
+language = "cuda"
+default_platform = "cuda"
+supported_platforms = ["cuda"]
+default_verifiers = ["faial", "sync-check", "hygiene"]
+
+[extensions.".cl"]
+language = "opencl"
+default_platform = "xe"
+supported_platforms = ["xe", "intel_cpu"]
+default_verifiers = ["xe-ocloc-matrix", "xe-faial", "xe-sync-check", "hygiene"]
+
+[extensions.".clh"]
+language = "opencl"
+default_platform = "xe"
+supported_platforms = ["xe", "intel_cpu"]
+default_verifiers = ["xe-faial", "xe-sync-check", "hygiene"]
+
+[extensions.".spv"]
+language = "spirv"
+default_platform = "xe"
+supported_platforms = ["xe", "intel_cpu"]
+default_verifiers = ["xe-sync-check", "xe-ocloc-matrix"]
+
+[extensions.".sycl"]
+language = "sycl"
+default_platform = "xe"
+supported_platforms = ["xe", "intel_cpu"]
+default_verifiers = ["xe-ocloc-matrix", "xe-sanitize", "hygiene"]
+
+[extensions.".dpcpp"]
+language = "sycl"
+default_platform = "xe"
+supported_platforms = ["xe", "intel_cpu"]
+default_verifiers = ["xe-ocloc-matrix", "xe-sanitize", "hygiene"]
+
+[extensions.".asm"]
+language = "xe_isa"
+default_platform = "xe"
+supported_platforms = ["xe"]
+default_verifiers = ["xe-audit", "xe-isa-verify"]
+
+[extensions.".zebin"]
+language = "xe_isa"
+default_platform = "xe"
+supported_platforms = ["xe"]
+default_verifiers = ["xe-audit", "xe-isa-verify"]
+
+[extensions.".s"]
+language = "intel_cpu_isa"
+default_platform = "intel_cpu"
+supported_platforms = ["intel_cpu"]
+default_verifiers = ["xe-cpu-audit", "xe-cpu-isa-verify"]
+
+[extensions.".c"]
+language = "cpp_simd"
+default_platform = "intel_cpu"
+supported_platforms = ["intel_cpu", "xe", "common"]
+default_verifiers = ["xe-cpu-matrix", "xe-cpu-audit", "xe-cpu-isa-verify"]
+
+[extensions.".cc"]
+language = "cpp_simd"
+default_platform = "intel_cpu"
+supported_platforms = ["intel_cpu", "xe", "common"]
+default_verifiers = ["xe-cpu-matrix", "xe-cpu-audit", "xe-cpu-isa-verify"]
+
+[extensions.".cpp"]
+language = "cpp_simd"
+default_platform = "intel_cpu"
+supported_platforms = ["intel_cpu", "xe", "common"]
+default_verifiers = ["xe-cpu-matrix", "xe-cpu-audit", "xe-cpu-isa-verify"]
+
+[extensions.".cxx"]
+language = "cpp_simd"
+default_platform = "intel_cpu"
+supported_platforms = ["intel_cpu", "xe", "common"]
+default_verifiers = ["xe-cpu-matrix", "xe-cpu-audit", "xe-cpu-isa-verify"]
+
+[tools.ocloc]
+host_bins = ["ocloc"]
+extra_search_dirs = ["/usr/bin", "/usr/local/bin"]
+docker_target = "xe-opencl"
+
+[tools.iga64]
+host_bins = ["iga64"]
+extra_search_dirs = ["/usr/bin", "/usr/local/bin"]
+docker_target = "xe-opencl"
+
+[tools.spirv_val]
+host_bins = ["spirv-val"]
+extra_search_dirs = ["/usr/bin", "/usr/local/bin"]
+docker_target = "xe-opencl"
+
+[tools.clang_opencl]
+host_bins = ["clang", "clang-18", "clang-19"]
+extra_search_dirs = ["/usr/bin", "/usr/local/bin"]
+docker_target = "xe-opencl"
+
+[tools.opencl_aot]
+host_bins = ["opencl-aot"]
+extra_search_dirs = [
+    "/opt/intel/oneapi/compiler/latest/bin",
+    "/opt/intel/oneapi/compiler/2026.3/bin",
+    "/usr/bin",
+    "/usr/local/bin",
+]
+docker_target = "xe-cpu-aot"
+
+[tools.llvm_mca]
+host_bins = ["llvm-mca", "llvm-mca-18", "llvm-mca-19"]
+extra_search_dirs = ["/usr/bin", "/usr/local/bin"]
+docker_target = "xe-cpu-aot"
+
+[tools.objdump]
+host_bins = ["objdump", "llvm-objdump"]
+extra_search_dirs = ["/usr/bin", "/usr/local/bin"]
+docker_target = "xe-cpu-aot"
+
+[tools.cpp_compiler]
+host_bins = ["clang++", "g++"]
+extra_search_dirs = ["/usr/bin", "/usr/local/bin"]
+docker_target = "xe-cpu-aot"
+
+[tools.oclgrind]
+host_bins = ["oclgrind"]
+extra_search_dirs = ["/usr/bin", "/usr/local/bin"]
+docker_target = "oclgrind"
+
+[tools.cliloader]
+host_bins = ["cliloader"]
+extra_search_dirs = ["/usr/bin", "/usr/local/bin"]
+docker_target = "opencl-intercept"
+
+[tools.gtpin]
+host_bins = ["gtpin"]
+extra_search_dirs = [
+    "/opt/intel/oneapi/vtune/latest/bin64/gma/GTPin/Profilers/Bin",
+    "/opt/intel/oneapi/vtune/2026.8/bin64/gma/GTPin/Profilers/Bin",
+    "/opt/intel/gtpin/Bin",
+    "/usr/local/bin",
+    "/usr/bin",
+]
+docker_target = "xe-gtpin"
+
+[tools.faial]
+host_bins = ["faial-drf"]
+extra_search_dirs = ["/opt/faial/bin", "/usr/local/bin"]
+docker_target = "faial"

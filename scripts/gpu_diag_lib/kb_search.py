@@ -142,6 +142,28 @@ _REQUIRED_BUNDLE_FILES = (
     "templates/backends/cuda/skel_lm_head_screen.cuh",
 )
 
+
+def _required_bundle_files(skill_dir: Path) -> tuple[str, ...]:
+    cfg_dir = skill_dir / "config"
+    if not (cfg_dir / "docker_images.toml").is_file():
+        return _REQUIRED_BUNDLE_FILES
+    from .config_loader import load_docker_images_cfg
+    out: list[str] = list(_REQUIRED_BUNDLE_FILES)
+    imgs = (load_docker_images_cfg(cfg_dir).get("images") or {})
+    for spec in imgs.values():
+        df = str((spec or {}).get("dockerfile") or "").strip()
+        if df:
+            rel = f"docker/{df}" if not df.startswith("docker/") else df
+            if rel not in out:
+                out.append(rel)
+        for extra in (spec or {}).get("extra_hash_paths") or ():
+            ep = Path(str(extra))
+            if (skill_dir / "docker" / ep).is_file():
+                rel_e = f"docker/{ep.as_posix()}"
+                if rel_e not in out:
+                    out.append(rel_e)
+    return tuple(out)
+
 _BANNED_LEAK_RE = re.compile(
     r"\b(?:OPT_[A-Z0-9_]+|SGL_[A-Z0-9_]+|VLLM_[A-Z0-9_]+|MLX_[A-Z0-9_]+|TORCH_[A-Z0-9_]+|TRITON_[A-Z0-9_]+"
     r"|ARC_[A-Z0-9_]+|QWEN4_[A-Z0-9_]+|inferzero|runz|serverz|qwen4-a750|pf_2k|task-\d+"
@@ -697,7 +719,7 @@ def lint_kb(
                     )
 
     if check_portability:
-        for req_rel in _REQUIRED_BUNDLE_FILES:
+        for req_rel in _required_bundle_files(skill_dir):
             if not (skill_dir / req_rel).is_file():
                 portability_violations += 1
                 errors.append(f"MISSING_BUNDLE_FILE: required self-contained asset `{req_rel}` is missing.")

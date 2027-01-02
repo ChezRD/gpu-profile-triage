@@ -1,0 +1,39 @@
+# Declarative SSoT for OpenCL / SYCL / Intel Xe source hygiene (`xe_hygiene.py` + `hygiene_tool.py`).
+# Zero hardcoded rule regexes, LOC limits, or jscpd thresholds in Python.
+
+schema_version = 1
+
+[defaults]
+max_cl_loc = 3000
+max_sycl_loc = 2000
+min_dup_lines = 6
+min_dup_tokens = 50
+max_dup_clones = 0
+
+[[rules]]
+code = "HYG-XE-02"
+severity = "ERROR"
+pattern = "ZE_HOST_MEM_ALLOC_FLAG_BIAS_UNCACHED|zeMemAllocHost\\s*\\([^;]*\\b2u?\\b"
+bypass_tag = "XE_UNCACHED_OK"
+advice = "ZE_HOST_MEM_ALLOC_FLAG_BIAS_UNCACHED (flags=2u) poisons Xe1 CCS0 11-32x even read-only; use flags=0u + ev_both."
+
+[[rules]]
+code = "SYNC-XE-01"
+severity = "ERROR"
+pattern = "\\b(?:barrier|work_group_barrier)\\s*\\(\\s*0\\s*\\)"
+bypass_tag = "XE_BARRIER_ZERO_OK"
+advice = "barrier(0) omits CLK_LOCAL_MEM_FENCE/CLK_GLOBAL_MEM_FENCE and breaks SLM visibility across work-items."
+
+[[rules]]
+code = "MEM-XE-01"
+severity = "ERROR"
+pattern = "^\\s*(?:__private\\s+)?(?:float|double|int|uint|short|ushort|char|uchar)\\s+[A-Za-z_][A-Za-z0-9_]*\\s*\\[\\s*(?:[3-9]\\d|\\d{3,})\\s*\\]\\s*;"
+bypass_tag = "XE_PRIVATE_ARRAY_OK"
+advice = "Large private per-thread array (>=32 elements) risks HBM/GDDR6 scratch spills (private_size > 0); use SLM or subgroup shuffles."
+
+[[rules]]
+code = "HYG-XE-03"
+severity = "WARN"
+pattern = "\\(\\s*void\\s*\\)\\s*(?:ze[A-Z][A-Za-z0-9_]*|clEnqueue[A-Z][A-Za-z0-9_]*)\\s*\\("
+bypass_tag = "XE_IGNORE_RC_OK"
+advice = "Do not silently discard Level Zero / OpenCL return codes with `(void)`; check ZE_RESULT_SUCCESS / CL_SUCCESS."

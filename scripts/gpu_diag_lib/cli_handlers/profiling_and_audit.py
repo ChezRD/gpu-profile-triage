@@ -142,6 +142,39 @@ def _cmd_sass_stalls(args: Any, _ap: Any) -> int:
 
 
 def _cmd_faial(args: Any, _ap: Any) -> int:
+    from ..file_routing import UnsupportedFileExtensionError, classify_source
+    try:
+        route = classify_source(args.target)
+    except UnsupportedFileExtensionError:
+        route = None
+    if route is not None and route.language == "opencl":
+        from ..xe_faial import run_xe_faial
+        data = run_xe_faial(
+            args.target,
+            arch=("auto" if str(args.arch).startswith("sm_") else args.arch),
+            mode=args.mode,
+            local_size=args.block_dim,
+            grid_dim=args.grid_dim,
+            kernel=args.kernel,
+            include_dirs=args.include_dir,
+            defines=args.define,
+            params=args.param,
+            strict_cost=args.strict_cost,
+            ua_overfetch_ratio=args.ua_overfetch_ratio,
+            timeout_secs=args.timeout,
+            z3_timeout_ms=args.z3_timeout_ms,
+            auto_build=(False if args.no_auto_build else None),
+            reuse_mode=args.docker_reuse,
+            jobs=args.jobs,
+            fail_fast=(True if args.fail_fast else None),
+            json_out=args.out,
+        )
+        _emit(data, None, _print_faial, full=args.full)
+        if not data["passed"]:
+            return 1
+        if int(data.get("cost_warning_count") or 0) > 0 and not args.allow_cost_warnings:
+            return 2
+        return 0
     fa_kwargs: dict[str, Any] = {
         "mode": args.mode, "block_dim": args.block_dim, "grid_dim": args.grid_dim, "arch": args.arch,
         "kernel": args.kernel, "include_dirs": args.include_dir, "defines": args.define,
@@ -187,6 +220,24 @@ def _cmd_ptxas_matrix(args: Any, _ap: Any) -> int:
 
 
 def _cmd_sync_check(args: Any, _ap: Any) -> int:
+    from ..file_routing import UnsupportedFileExtensionError, classify_source
+    try:
+        route = classify_source(args.source)
+    except UnsupportedFileExtensionError:
+        route = None
+    if route is not None and route.language in ("opencl", "spirv"):
+        from ..sync_tool_parts.opencl_frontend import run_xe_sync_check
+        from .xe_cmds import _print_xe_sync_check
+        data = run_xe_sync_check(
+            args.source,
+            include_dirs=args.include_dir,
+            defines=args.define,
+            kernel_regex=args.kernel,
+            strict_subgroup=args.strict_warp,
+            timeout_secs=args.timeout,
+            json_out=args.out,
+        )
+        return _emit(data, None, _print_xe_sync_check, full=args.full, rc=(0 if data["passed"] else 1))
     data = run_sync_check(
         args.source, arch=args.arch, include_dirs=args.include_dir, defines=args.define,
         instantiations=args.instantiate, kernel_regex=args.kernel,

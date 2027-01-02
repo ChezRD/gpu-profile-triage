@@ -6,12 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 
-from ..common import (
-    CUDA_LEGACY_IMAGE_DEFAULT,
-    CUDA_MODERN_IMAGE_DEFAULT,
-    DOCKER_DIR,
-    FAIAL_DOCKER_IMAGE_DEFAULT,
-)
+from ..common import DOCKER_DIR
 from ..config_loader import load_docker_images_cfg
 
 _DOCKER_CFG = load_docker_images_cfg()
@@ -19,11 +14,6 @@ _DOCKER_DEFAULTS = _DOCKER_CFG.get("defaults") or {}
 MANAGED_LABEL_KEY = str(_DOCKER_DEFAULTS.get("managed_label_key") or "gpu_triage.managed")
 MANAGED_LABEL_FILTER = f"label={MANAGED_LABEL_KEY}=1"
 VALID_REUSE_MODES: tuple[str, ...] = tuple(str(x) for x in (_DOCKER_DEFAULTS.get("valid_reuse_modes") or ("pool", "session", "none")))
-_DEFAULT_TAG_BY_TARGET: dict[str, str] = {
-    "faial": FAIAL_DOCKER_IMAGE_DEFAULT,
-    "cuda-legacy": CUDA_LEGACY_IMAGE_DEFAULT,
-    "cuda-modern": CUDA_MODERN_IMAGE_DEFAULT,
-}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -33,15 +23,26 @@ class ManagedImageSpec:
     dockerfile: str
     extra_hash_paths: tuple[str, ...] = ()
     description: str = ""
+    tools_provided: tuple[str, ...] = ()
+
+
+def _resolve_default_tag(spec: dict[str, object]) -> str:
+    env_key = str(spec.get("env_override") or "").strip()
+    if env_key:
+        override = os.environ.get(env_key, "").strip()
+        if override:
+            return override
+    return str(spec.get("default_tag") or "").strip()
 
 
 MANAGED_IMAGES: dict[str, ManagedImageSpec] = {
     str(k): ManagedImageSpec(
         target=str(v.get("target") or k),
-        default_tag=_DEFAULT_TAG_BY_TARGET.get(str(k), str(v.get("default_tag") or "")),
+        default_tag=_resolve_default_tag(v),
         dockerfile=str(v["dockerfile"]),
         extra_hash_paths=tuple(str(p) for p in (v.get("extra_hash_paths") or ())),
         description=str(v.get("description") or ""),
+        tools_provided=tuple(str(t) for t in (v.get("tools_provided") or ())),
     )
     for k, v in (_DOCKER_CFG.get("images") or {}).items()
 }

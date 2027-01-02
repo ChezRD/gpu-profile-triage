@@ -3,6 +3,7 @@
   "domains_order": [
     "metal",
     "intel-xe",
+    "x86-cpu",
     "attention-kv",
     "ssm-recurrent",
     "moe-distributed",
@@ -33,6 +34,16 @@
         "vulkan"
       ],
       "index_rel_path": "kb-domains/intel-xe.md"
+    },
+    "x86-cpu": {
+      "dir": "recipes/x86-cpu",
+      "title": "x86_64 CPU SIMD (AMD Zen 1..5 & Intel AVX2/AVX-512)",
+      "description": "Silicon-verified C/C++ and OpenCL CPU AVX2/AVX-512/VNNI/BF16 microarchitecture rules, double-pumped execution pipes, compiler auto-vectorization quirks, and BMI2/gather/subnormal traps.",
+      "count": 3,
+      "backends": [
+        "cpu"
+      ],
+      "index_rel_path": "kb-domains/x86-cpu.md"
     },
     "attention-kv": {
       "dir": "recipes/attention-kv",
@@ -2285,6 +2296,57 @@
         {
           "pattern": "(?:xe1|alchemist|dg2|acm-g10|intel_xe).*(?:moe.*offload|d2h|token.*lookup|drafter|speculative|swap|wrapper.*sync)",
           "weight": 4
+        }
+      ]
+    },
+    {
+      "id": "x86-amd-zen1-double-pumped-avx2-bmi2-pdep-microcode-and-gather-traps",
+      "domain": "x86-cpu",
+      "op": "gemv.quant",
+      "bottleneck": "compute-bound",
+      "backend": "cpu",
+      "verdict": "ANTI",
+      "source": "kb",
+      "rel_path": "recipes/x86-cpu/x86-amd-zen1-double-pumped-avx2-bmi2-pdep-microcode-and-gather-traps.md",
+      "hook": "On AMD Zen 1 / Zen+ (`znver1`), BMI2 `_pdep_u64`/`_pext_u64` executes in slow microcode (`34.3-34.7 ns/op`, **`66.3x-125.5x` slower** than SWAR), `vpgatherdps` is `2.47x` slower than scalar load+pack (`1.61x` on Zen 4 GCC), cross-128b `vpermps` is `3.08x-4.00x` slower than in-lane shuffles, `vdivps` is `1.59x-1.95x` slower than `vrcpps+1 NR`, and narrow-to-wide STLF stalls `1.52x`.",
+      "triggers": [
+        {
+          "pattern": "znver1|znver2|pdep|pext|bmi2.*microcode|vpgather|cross.?128|stlf",
+          "weight": 8
+        }
+      ]
+    },
+    {
+      "id": "x86-amd-zen4-double-pumped-avx512-vnni-bf16-and-gcc-clang-quirks",
+      "domain": "x86-cpu",
+      "op": "gemm.projection",
+      "bottleneck": "compute-bound",
+      "backend": "cpu",
+      "verdict": "CONDITIONAL",
+      "source": "kb",
+      "rel_path": "recipes/x86-cpu/x86-amd-zen4-double-pumped-avx512-vnni-bf16-and-gcc-clang-quirks.md",
+      "hook": "On AMD Zen 4 (`znver4`), double-pumped 512b FP32 FMA matches 256b AVX2 (`138.0 vs 138.4 GF/s`), while `vpdpbusd` hits `551.9 GIOP/s` (`4.00x` FP32), `vdpbf16ps zmm` beats `ymm` `1.50x` (`276.2 vs 184.3 GF/s`), explicit `#pragma GCC unroll` eliminates GCC SROA stack spills (`sub rsp, 0x640`, `1.60x`), explicit `vpdpbusd` beats Clang's missed `u8*s8` auto-vec (`vpmovzxbd+vpmovsxbd+vpdpwssd`) by `4.14x`, and `vmovntps` lifts `>L3` bandwidth `1.48x` (`52.4 GB/s`) while hurting L1 `2.09x`.",
+      "triggers": [
+        {
+          "pattern": "znver4|znver5|double.?pump|avx.?512|vpdpbusd|vdpbf16ps|vmovntps|sroa.*spill",
+          "weight": 8
+        }
+      ]
+    },
+    {
+      "id": "x86-cpp-simd-scalar-libm-subnormal-div-and-vzeroupper-myths",
+      "domain": "x86-cpu",
+      "op": "epilogue.math",
+      "bottleneck": "compute-bound",
+      "backend": "cpu",
+      "verdict": "ANTI",
+      "source": "kb",
+      "rel_path": "recipes/x86-cpu/x86-cpp-simd-scalar-libm-subnormal-div-and-vzeroupper-myths.md",
+      "hook": "Calling scalar `std::exp`/`expf` inside a C++ SIMD loop emits `call expf@plt` (`19.1x` slower on Zen 4, `5.7x` on Zen+ vs AVX2 polynomial); subnormal `vdivps` stalls `2.78x` on Zen 4 (`1.50x` on Zen+) and is eliminated by MXCSR `FTZ+DAZ`; conversely, subnormal `vfmadd231ps` (`1.00x`) and missing `vzeroupper` (`1.00x`) have ZERO penalty on AMD Zen 1..4.",
+      "triggers": [
+        {
+          "pattern": "expf@plt|scalar.?libm|subnormal.*div|ftz.*daz|vzeroupper.*zen",
+          "weight": 8
         }
       ]
     },

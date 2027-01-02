@@ -1,9 +1,7 @@
 """Intel Xe cross-rung AOT matrix (`xe-ocloc-matrix`) and validation-layer runner (`xe-sanitize`)."""
 from __future__ import annotations
 
-import os
 import re
-import subprocess
 import tempfile
 import time
 from collections.abc import Callable
@@ -21,7 +19,7 @@ _SANITIZE_L0_ENV: dict[str, str] = {
     str(k): str(v) for k, v in (_SANITIZE_CFG.get("l0_env_vars") or {}).items()
 }
 _SANITIZE_L0_LAYERS: tuple[str, ...] = tuple(str(x) for x in (_SANITIZE_CFG.get("l0_layer_names") or ()))
-_SANITIZE_VK_LAYER_JSON = Path(str(_SANITIZE_CFG.get("vk_layer_json") or "/usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json"))
+_SANITIZE_VK_LAYER_JSON = Path(str(_SANITIZE_CFG["vk_layer_json"]))
 _SANITIZE_ERR_RE = re.compile(str(_SANITIZE_CFG.get("error_regex") or r"(ZE_RESULT_ERROR_[A-Z0-9_]+)"), re.IGNORECASE)
 
 
@@ -327,35 +325,16 @@ def xe_sanitize(
     *,
     backend: str = "auto",
     timeout_secs: int = 180,
+    prefer_docker: bool = False,
     json_out: Path | None = None,
 ) -> dict[str, Any]:
-    """Run target with Intel Level Zero / Unified Runtime / Vulkan validation layers enabled (parity with `sanitize`)."""
-    if not cmd_argv:
-        raise RuntimeError("Provide target command after `--` for `xe-sanitize`.")
-    env = dict(os.environ)
-    enabled_layers: list[str] = []
-    if backend in ("auto", "sycl", "l0"):
-        env.update(_SANITIZE_L0_ENV)
-        enabled_layers.extend(_SANITIZE_L0_LAYERS)
-    if backend in ("auto", "vulkan") and _SANITIZE_VK_LAYER_JSON.is_file():
-        env["VK_INSTANCE_LAYERS"] = "VK_LAYER_KHRONOS_validation"
-        enabled_layers.append("VK_LAYER_KHRONOS_validation")
+    """Run target with Intel Xe/OpenCL CPU sanitizer backends (`config/xe/sanitize_backends.toml`)."""
+    from ..xe_sanitize_v2 import run_xe_sanitize
 
-    t0 = time.monotonic()
-    p = subprocess.run(cmd_argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout_secs, check=False)
-    wall_ms = round((time.monotonic() - t0) * 1000.0, 1)
-    out = p.stdout or ""
-    errors = [ln.strip()[:220] for ln in out.splitlines() if _SANITIZE_ERR_RE.search(ln)]
-    report = {
-        "kind": "xe_sanitize",
-        "passed": (p.returncode == 0) and (len(errors) == 0),
-        "returncode": p.returncode,
-        "wall_ms": wall_ms,
-        "enabled_layers": enabled_layers,
-        "error_count": len(errors),
-        "errors": errors[:40],
-        "output_tail": out.strip()[-1500:],
-    }
-    if json_out:
-        atomic_write_json(json_out, report)
-    return report
+    return run_xe_sanitize(
+        cmd_argv,
+        backend=backend,
+        timeout_secs=timeout_secs,
+        prefer_docker=prefer_docker,
+        json_out=json_out,
+    )

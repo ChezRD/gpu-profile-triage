@@ -72,6 +72,80 @@ def _collect_audit_findings(
     *,
     group_similar: bool,
 ) -> None:
+    if audit_data and audit_data.get("kind") == "intel_cpu_audit":
+        if audit_data.get("spills"):
+            xs = audit_data["spills"]
+            add(
+                "AUDIT_INTEL_CPU_STACK_SPILL",
+                "HIGH",
+                0.0,
+                f"Intel OpenCL CPU x86 stack spills in {len(xs)} kernel(s): {', '.join(x['kernel'] for x in xs[:4])}",
+                {"kernels": xs[:15]},
+            )
+        if audit_data.get("scalar_fallback_warnings"):
+            xs = audit_data["scalar_fallback_warnings"]
+            add(
+                "AUDIT_INTEL_CPU_SCALAR_FALLBACK",
+                "HIGH",
+                0.0,
+                f"Intel OpenCL CPU scalar FP fallback (auto-vectorization collapse) in {len(xs)} kernel(s): {', '.join(x['kernel'] for x in xs[:4])}",
+                {"kernels": xs[:15]},
+            )
+        if audit_data.get("gather_warnings"):
+            xs = audit_data["gather_warnings"]
+            add(
+                "AUDIT_INTEL_CPU_VPGATHER",
+                "MEDIUM",
+                0.0,
+                f"Intel OpenCL CPU x86 vpgather/vgather in {len(xs)} kernel(s): {', '.join(x['kernel'] for x in xs[:4])}",
+                {"kernels": xs[:15]},
+            )
+        if audit_data.get("div_storm_warnings"):
+            xs = audit_data["div_storm_warnings"]
+            add(
+                "AUDIT_INTEL_CPU_DIV_STORM",
+                "MEDIUM",
+                0.0,
+                f"Intel OpenCL CPU x86 div/sqrt storm in {len(xs)} kernel(s): {', '.join(x['kernel'] for x in xs[:4])}",
+                {"kernels": xs[:15]},
+            )
+        if audit_data.get("double_pumped_avx512_warnings"):
+            xs = audit_data["double_pumped_avx512_warnings"]
+            add(
+                "AUDIT_AMD_DOUBLE_PUMPED_AVX512_OVERHEAD",
+                "MEDIUM",
+                0.0,
+                f"AMD double-pumped 2x256b AVX-512 cross-lane zmm overhead (without zmm16..31/VNNI win) in {len(xs)} kernel(s): {', '.join(x['kernel'] for x in xs[:4])}",
+                {"kernels": xs[:15]},
+            )
+        if audit_data.get("bmi2_microcode_warnings"):
+            xs = audit_data["bmi2_microcode_warnings"]
+            add(
+                "AUDIT_AMD_ZEN_BMI2_MICROCODE_TRAP",
+                "HIGH",
+                0.0,
+                f"AMD Zen 1/2 BMI2 pdep/pext microcode trap (66x-125x slower than SWAR) in {len(xs)} kernel(s): {', '.join(x['kernel'] for x in xs[:4])}",
+                {"kernels": xs[:15]},
+            )
+        if audit_data.get("scalar_libm_warnings"):
+            xs = audit_data["scalar_libm_warnings"]
+            add(
+                "AUDIT_CPU_SCALAR_LIBM_CLIFF",
+                "HIGH",
+                0.0,
+                f"Scalar libm call (expf/logf/tanhf@plt; 19x slower on Zen 4) inside vector kernel in {len(xs)} kernel(s): {', '.join(x['kernel'] for x in xs[:4])}",
+                {"kernels": xs[:15]},
+            )
+        if audit_data.get("vnni_missed_warnings"):
+            xs = audit_data["vnni_missed_warnings"]
+            add(
+                "AUDIT_CPU_VNNI_AUTO_VEC_MISS",
+                "MEDIUM",
+                0.0,
+                f"VNNI-capable CPU fell back to byte-widening (vpmov[sz]xb[wd]) without vpdpbusd (up to 4.1x slower) in {len(xs)} kernel(s): {', '.join(x['kernel'] for x in xs[:4])}",
+                {"kernels": xs[:15]},
+            )
+        return
     if audit_data:
         # Batch-demangle all audit kernel symbols lacking `display_name` (spills, MUFU, IMAD, SMEM byte-wide)
         spills = audit_data.get("binary_spills", [])

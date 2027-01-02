@@ -1,0 +1,92 @@
+# Declarative SSoT for Intel OpenCL CPU x86_64 ISA audit (`xe-cpu-audit`) and verify gates (`xe-cpu-isa-verify`).
+# Zero hardcoded instruction thresholds or gate predicates in Python.
+
+schema_version = 1
+
+[rules.no_stack_spill]
+field = "stack_spill_ops"
+op = "eq"
+threshold = 0
+hard_fail = true
+desc = "Zero register spills to stack ([rsp+...])"
+advice = "Reduce live vector registers or split inner loop to eliminate stack spills (vmov* [rsp+...])."
+
+[rules.simd_avx2_or_wider]
+field = "max_vec_bits"
+op = "ge"
+threshold = 256
+hard_fail = false
+desc = "Uses AVX2 (ymm 256b) or AVX-512 (zmm 512b) vector instructions"
+advice = "Ensure contiguous unit-stride loops without loop-carried dependencies so OpenCL CPU vectorizer emits ymm/zmm."
+
+[rules.simd_avx512]
+field = "max_vec_bits"
+op = "ge"
+threshold = 512
+hard_fail = false
+desc = "Uses AVX-512 (zmm 512b) vector instructions"
+advice = "Compile with --march=avx512|icx|spr|gnr and avoid 256b-clamped vector types."
+
+[rules.no_scalar_fallback]
+field = "scalar_fp_ratio_pct"
+op = "le"
+threshold = 15.0
+hard_fail = false
+desc = "Scalar FP ratio <= 15% (no outer-loop auto-vectorization collapse)"
+advice = "Check pointer aliasing (restrict), control divergence, and uniform loop bounds to restore SIMD vectorization."
+
+[rules.no_vpgather]
+field = "gather_scatter_ops"
+op = "eq"
+threshold = 0
+hard_fail = false
+desc = "Zero vpgather/vgather/vpscatter instructions"
+advice = "Transpose indirect table lookups into contiguous cacheline blocks to avoid slow x86 gather/scatter."
+
+[rules.no_div_storm]
+field = "div_sqrt_ops"
+op = "le"
+threshold = 2
+hard_fail = false
+desc = "At most 2 div/sqrt ops in kernel body"
+advice = "Replace hot divisions with native_recip / multiplication by precomputed inverse."
+
+[rules.vnni_dot]
+field = "vnni_ops"
+op = "gt"
+threshold = 0
+hard_fail = false
+desc = "Uses Intel/AMD VNNI int8 dot-product instructions (vpdpbusd/vpdpwssd)"
+advice = "Target --march=adl|icx|spr|gnr|znver4|znver5 and use int8 dot-product idioms for VNNI acceleration."
+
+[rules.no_zmm_cross_lane_storm]
+field = "zmm_cross_lane_ops"
+op = "le"
+threshold = 4
+hard_fail = false
+desc = "At most 4 cross-256b-lane zmm permute/shuffle ops (avoids double-pumped 2x256b stall on AMD Zen 4 / Ryzen 8000G / Zen 5 mobile)"
+advice = "On double-pumped AVX-512 CPUs (znver4, znver5_mobile), avoid cross-256b-lane zmm permutes/shuffles; prefer 256-bit lane-local blocking or AVX2 (znver4_avx2) unless zmm16..31 register count or VNNI wins."
+
+[rules.no_bmi2_pdep_pext]
+field = "bmi2_pdep_pext_ops"
+op = "eq"
+threshold = 0
+hard_fail = false
+desc = "Zero BMI2 pdep/pext instructions (66x-125x microcode trap on AMD Zen 1/Zen+/Zen 2)"
+advice = "Replace _pdep_u64/_pext_u64 with shift+mask SWAR or vector unpack (vpshufb/vperm) on AMD Zen 1/2 and generic x86-64-v3 builds."
+
+[rules.no_scalar_libm_call]
+field = "scalar_libm_calls"
+op = "eq"
+threshold = 0
+hard_fail = false
+desc = "Zero scalar libm calls (expf/logf/tanhf/powf@plt) inside hot vector kernel (19x slower on Zen 4, 5.7x on Zen+)"
+advice = "Replace scalar std::exp/log/tanh with vectorized Estrin/Cody-Waite polynomial exp2/log2 or SIMD math lib."
+
+[rules.bf16_dp]
+field = "bf16_dp_ops"
+op = "gt"
+threshold = 0
+hard_fail = false
+desc = "Uses AVX-512 BF16 dot-product instructions (vdpbf16ps; 276 GF/s zmm vs 184 GF/s ymm on AMD Zen 4)"
+advice = "Target --march=znver4|znver5|spr|gnr with _mm512_dpbf16_ps (512-bit zmm is 1.50x faster than 256-bit ymm on Zen 4)."

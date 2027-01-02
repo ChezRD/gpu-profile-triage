@@ -186,6 +186,44 @@ class PlatformRunnerAndKbDomainsTests(unittest.TestCase):
             self.assertFalse(chk["passed"])
             self.assertTrue(any("DOMAIN_PATH_DRIFT" in d for d in chk["drift"]), chk["drift"])
 
+    def test_06_run_tests_excludes_codegen_by_default_and_enables_via_flag(self) -> None:
+        r_def = subprocess.run(
+            [sys.executable, str(RUN_TESTS), "--list-tiers"],
+            capture_output=True, text=True, check=False, timeout=30,
+        )
+        self.assertEqual(r_def.returncode, 0, r_def.stderr)
+        self.assertIn("excluded_codegen=", r_def.stdout)
+        self.assertIn("--codegen", r_def.stdout)
+
+        r_cg = subprocess.run(
+            [sys.executable, str(RUN_TESTS), "--list-tiers", "--codegen"],
+            capture_output=True, text=True, check=False, timeout=30,
+        )
+        self.assertEqual(r_cg.returncode, 0, r_cg.stderr)
+        self.assertNotIn("excluded_codegen=", r_cg.stdout)
+
+        import re
+        m_def = re.search(r"TOTAL\s+\(\s*\d+/\s*(\d+)\s+runnable\)\s*\|\s*excluded_codegen=(\d+)", r_def.stdout)
+        m_cg = re.search(r"TOTAL\s+\(\s*\d+/\s*(\d+)\s+runnable\)", r_cg.stdout)
+        self.assertIsNotNone(m_def, r_def.stdout)
+        self.assertIsNotNone(m_cg, r_cg.stdout)
+        base_total = int(m_def.group(1))
+        ex_cg = int(m_def.group(2))
+        cg_total = int(m_cg.group(1))
+        self.assertGreater(ex_cg, 0)
+        self.assertEqual(base_total + ex_cg, cg_total)
+
+        # Explicit `-g codegen` automatically enables codegen tests without requiring `--codegen`.
+        r_grp = subprocess.run(
+            [sys.executable, str(RUN_TESTS), "--list-tiers", "-g", "codegen"],
+            capture_output=True, text=True, check=False, timeout=30,
+        )
+        self.assertEqual(r_grp.returncode, 0, r_grp.stderr)
+        self.assertNotIn("excluded_codegen=", r_grp.stdout)
+        m_grp = re.search(r"TOTAL\s+\(\s*\d+/\s*(\d+)\s+runnable\)", r_grp.stdout)
+        self.assertIsNotNone(m_grp, r_grp.stdout)
+        self.assertGreater(int(m_grp.group(1)), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

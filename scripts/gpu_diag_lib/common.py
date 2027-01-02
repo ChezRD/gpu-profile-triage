@@ -752,22 +752,21 @@ def detect_no_new_privs() -> bool:
 
 
 def find_nvidia_bin(name: str) -> str:
-    """Locate an NVIDIA/CUDA binary across CUDA_HOME, CUDA_PATH, PATH, and standard system directories."""
+    """Locate an NVIDIA/CUDA binary across CUDA_HOME, CUDA_PATH, PATH, and directories from `config/file_routing.toml`."""
+    from .file_routing import host_paths_cfg
+
     candidates: list[str | None] = []
     for env_key in ("CUDA_HOME", "CUDA_PATH"):
         root = os.environ.get(env_key, "").strip()
         if root:
             candidates.append(str(Path(root) / "bin" / name))
-    candidates.extend([
-        shutil.which(name),
-        f"/usr/local/cuda/bin/{name}",
-        f"/opt/cuda/bin/{name}",
-        f"/usr/bin/{name}",
-    ])
+    candidates.append(shutil.which(name))
+    for d in host_paths_cfg().get("cuda_bin_dirs") or ():
+        candidates.append(str(Path(str(d)) / name))
     for cand in candidates:
         if cand and Path(cand).is_file():
             return str(cand)
-    raise RuntimeError(f"`{name}` not found on CUDA_HOME/CUDA_PATH, PATH, or standard CUDA directories.")
+    raise RuntimeError(f"`{name}` not found on CUDA_HOME/CUDA_PATH, PATH, or configured CUDA directories.")
 
 
 def find_nvidia_bin_optional(name: str) -> str | None:

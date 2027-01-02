@@ -35,15 +35,19 @@ class KbIndexAndBm25Mixin:
         payload = json.loads(res_all.stdout)
         self.assertEqual(payload["total_corpus"], len(files))
         self.assertEqual(payload["matched"], len(files))
-        # Default --backend cuda excludes Metal-only and Xe-only (sycl,vulkan) packs
+        # Default --backend cuda excludes Metal-only, Xe-only (sycl,vulkan), and CPU-only (x86-*) packs
         res_cuda = run_diag("recipes", "--backend", "cuda", "--top", "500", "--json")
         cuda_ids = sorted(r["id"] for r in json.loads(res_cuda.stdout)["recipes"])
-        expected_cuda = [f for f in cuda_files if not f.startswith("xe1-")]
+        expected_cuda = [f for f in cuda_files if not f.startswith(("xe1-", "xe2-", "x86-"))]
         self.assertEqual(cuda_ids, expected_cuda)
         res_sycl = run_diag("recipes", "--backend", "sycl", "--top", "500", "--json")
         sycl_ids = {r["id"] for r in json.loads(res_sycl.stdout)["recipes"]}
         for xf in [f for f in cuda_files if f.startswith("xe1-")]:
             self.assertIn(xf, sycl_ids)
+        res_cpu = run_diag("recipes", "--backend", "cpu", "--top", "500", "--json")
+        cpu_ids = {r["id"] for r in json.loads(res_cpu.stdout)["recipes"]}
+        for cf in [f for f in cuda_files if f.startswith("x86-")]:
+            self.assertIn(cf, cpu_ids)
         for new_spec_id in (
             "dmtp-cooperative-mtp-anchor-feeding-and-stream-overlap",
             "dspine-adjacent-causal-injection-block-drafting",

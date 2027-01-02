@@ -117,6 +117,7 @@ def build_proof_packet(
     sanitize_path: Path | None = None,
     ptxas_path: Path | None = None,
     sass_verify_path: Path | None = None,
+    xe_sync_path: Path | None = None,
     diff_path: Path | None = None,
     coverage_path: Path | None = None,
     parity_passed: bool = False,
@@ -128,14 +129,15 @@ def build_proof_packet(
     git_info = dict(git_override) if git_override is not None else _collect_git_provenance(git_cwd)
     gpu_info = _collect_gpu_provenance()
 
-    ns = _load_opt(nsys_path, ("nsys",))
-    nc = _load_opt(ncu_path, ("ncu",))
+    ns = _load_opt(nsys_path, ("nsys", "xe_trace"))
+    nc = _load_opt(ncu_path, ("ncu", "xe_hotspots", "xe_gtpin"))
     hr = _load_opt(headroom_path, ("headroom",))
-    au = _load_opt(audit_path, ("audit",))
-    fa = _load_opt(faial_path, ("faial",))
-    sa = _load_opt(sanitize_path, ("sanitize",))
-    pm = _load_opt(ptxas_path, ("ptxas_matrix",))
-    sv = _load_opt(sass_verify_path, ("sass_verify",))
+    au = _load_opt(audit_path, ("audit", "xe_audit", "intel_cpu_audit"))
+    fa = _load_opt(faial_path, ("faial", "xe_faial"))
+    sa = _load_opt(sanitize_path, ("sanitize", "xe_sanitize"))
+    pm = _load_opt(ptxas_path, ("ptxas_matrix", "xe_ocloc_matrix", "intel_cpu_matrix"))
+    sv = _load_opt(sass_verify_path, ("sass_verify", "xe_isa_verify", "intel_cpu_isa_verify"))
+    sy = _load_opt(xe_sync_path, ("xe_sync_check",))
     df = _load_opt(diff_path, ("diff", "nsys_diff", "ncu_diff", "diff_matrix"))
     cv = _load_opt(coverage_path, ("coverage",))
 
@@ -239,23 +241,34 @@ def build_proof_packet(
             sm.get("cross_ctx_high_error_count")
             or sum(1 for h in (au.get("cross_ctx_hazards") or []) if str(h.get("severity") or "").upper() == "HIGH")
         )
-        au_ok = bool(au.get("pure_int_gate_passed")) and smem_bw_cnt == 0 and cross_ctx_high_cnt == 0
-        _add_gate(
-            "pure_int_zero_spill_audit",
-            au_ok,
-            True,
-            audit_path,
-            f"spills={sm.get('binary_spill_count', 0)} fp_errs={sm.get('fp_materialization_error_count', 0)} bans={sm.get('ban_hit_count', 0)} smem_bw={smem_bw_cnt} cross_ctx_high={cross_ctx_high_cnt}",
-            (
-                f"pure_int_zero_spill_audit: {cross_ctx_high_cnt} HIGH cross-context/cross-stream shared mutable state hazard(s)"
-                if cross_ctx_high_cnt > 0
-                else (
-                    f"pure_int_zero_spill_audit: {smem_bw_cnt} unresolved SMEM byte-wide access warning(s)"
-                    if (bool(au.get("pure_int_gate_passed")) and smem_bw_cnt > 0)
-                    else "pure_int_zero_spill_audit: audit --strict-int failed"
-                )
-            ),
-        )
+        if au.get("kind") in ("xe_audit", "intel_cpu_audit"):
+            au_ok = bool(au.get("passed"))
+            _add_gate(
+                "pure_int_zero_spill_audit",
+                au_ok,
+                True,
+                audit_path,
+                f"kind={au.get('kind')} passed={au_ok} spills={len(au.get('spills') or [])}",
+                f"pure_int_zero_spill_audit: {au.get('kind')} failed",
+            )
+        else:
+            au_ok = bool(au.get("pure_int_gate_passed")) and smem_bw_cnt == 0 and cross_ctx_high_cnt == 0
+            _add_gate(
+                "pure_int_zero_spill_audit",
+                au_ok,
+                True,
+                audit_path,
+                f"spills={sm.get('binary_spill_count', 0)} fp_errs={sm.get('fp_materialization_error_count', 0)} bans={sm.get('ban_hit_count', 0)} smem_bw={smem_bw_cnt} cross_ctx_high={cross_ctx_high_cnt}",
+                (
+                    f"pure_int_zero_spill_audit: {cross_ctx_high_cnt} HIGH cross-context/cross-stream shared mutable state hazard(s)"
+                    if cross_ctx_high_cnt > 0
+                    else (
+                        f"pure_int_zero_spill_audit: {smem_bw_cnt} unresolved SMEM byte-wide access warning(s)"
+                        if (bool(au.get("pure_int_gate_passed")) and smem_bw_cnt > 0)
+                        else "pure_int_zero_spill_audit: audit --strict-int failed"
+                    )
+                ),
+            )
     else:
         _add_gate("pure_int_zero_spill_audit", False, True, None, "missing --audit report", "pure_int_zero_spill_audit: no audit --strict-int report attached")
 
@@ -409,21 +422,33 @@ def build_proof_packet(
     # 6. All-4 compute-sanitizer
     _REQ_SAN_TOOLS = {"memcheck", "initcheck", "racecheck", "synccheck"}
     if sa is not None:
-        sa_tools = sa.get("tools") if isinstance(sa.get("tools"), dict) else {}
-        missing_tools = sorted(_REQ_SAN_TOOLS - set(sa_tools.keys()))
-        sa_ok = bool(sa.get("passed")) and not missing_tools
-        _add_gate(
-            "compute_sanitizer_4tool",
-            sa_ok,
-            True,
-            sanitize_path,
-            f"total_errors={sa.get('total_errors', 0)} tools={sorted(sa_tools.keys())}",
-            (
-                f"compute_sanitizer_4tool: missing required sanitizer tool(s): {', '.join(missing_tools)}"
-                if (bool(sa.get("passed")) and missing_tools)
-                else "compute_sanitizer_4tool: compute-sanitizer reported errors or racecheck hazard warnings"
-            ),
-        )
+        if sa.get("kind") == "xe_sanitize":
+            err_n = int(sa.get("error_count") or 0)
+            sa_ok = bool(sa.get("passed")) and err_n == 0
+            _add_gate(
+                "compute_sanitizer_4tool",
+                sa_ok,
+                True,
+                sanitize_path,
+                f"kind=xe_sanitize error_count={err_n} layers={sa.get('enabled_layers') or []}",
+                "compute_sanitizer_4tool: xe-sanitize reported memory/race/barrier/API errors",
+            )
+        else:
+            sa_tools = sa.get("tools") if isinstance(sa.get("tools"), dict) else {}
+            missing_tools = sorted(_REQ_SAN_TOOLS - set(sa_tools.keys()))
+            sa_ok = bool(sa.get("passed")) and not missing_tools
+            _add_gate(
+                "compute_sanitizer_4tool",
+                sa_ok,
+                True,
+                sanitize_path,
+                f"total_errors={sa.get('total_errors', 0)} tools={sorted(sa_tools.keys())}",
+                (
+                    f"compute_sanitizer_4tool: missing required sanitizer tool(s): {', '.join(missing_tools)}"
+                    if (bool(sa.get("passed")) and missing_tools)
+                    else "compute_sanitizer_4tool: compute-sanitizer reported errors or racecheck hazard warnings"
+                ),
+            )
     else:
         _add_gate("compute_sanitizer_4tool", False, True, None, "missing --sanitize report", "compute_sanitizer_4tool: no 4-tool compute-sanitizer proof attached")
 
@@ -487,8 +512,17 @@ def build_proof_packet(
             bool(sv.get("passed")),
             True,
             sass_verify_path,
-            f"checks={len(sv.get('checks') or [])} failures={sv.get('failure_count', 0)}",
-            "sass_verify: compiled SASS did not match expected optimization signatures",
+            f"checks={len(sv.get('checks') or [])} failures={sv.get('failure_count', len(sv.get('failures') or []))}",
+            "sass_verify: compiled ISA did not match expected optimization signatures",
+        )
+    if sy is not None:
+        _add_gate(
+            "xe_sync_check",
+            bool(sy.get("passed")),
+            True,
+            xe_sync_path,
+            f"kernels={len(sy.get('kernels_analyzed') or [])} wg_div={len(sy.get('cta_barrier_divergence') or [])} split_mismatch={len(sy.get('split_barrier_mismatches') or [])}",
+            "xe_sync_check: OpenCL/SPIR-V barrier divergence or split-barrier mismatch detected",
         )
 
     all_required_passed = all(g["passed"] for g in gates if g["required_for_verdict"])

@@ -1,4 +1,6 @@
 # Declarative SSoT for skill-managed Docker images, labels, and reuse modes (`docker_tool.py`).
+# All native tools use `host -> docker` fallback; any image below can be built on demand via
+# `gpu_diag.py docker ensure <target>`.
 
 schema_version = 1
 
@@ -11,18 +13,72 @@ default_cuobjdump_timeout_secs = 120
 
 [images.faial]
 target = "faial"
+default_tag = "gpu-triage-faial:2024.08"
+env_override = "GPU_TRIAGE_FAIAL_IMAGE"
 dockerfile = "Dockerfile.faial"
 extra_hash_paths = ["faial_shims"]
-description = "Patched Faial static DRF/BC/UA/Sync analyzer + official tree-sitter CLI (tree-sitter-cuda) with CUDA 12.x/13.x shims"
+tools_provided = ["faial-drf", "faial-cost", "faial-sync", "faial-bc", "cu-to-json", "tree-sitter"]
+description = "Patched Faial static DRF/BC/UA/Sync analyzer (CUDA + OpenCL shims) + official tree-sitter CLI"
 
 [images."cuda-legacy"]
 target = "cuda-legacy"
+default_tag = "gpu-triage-cuda-legacy:12.4"
+env_override = "GPU_TRIAGE_CUDA_LEGACY_IMAGE"
 dockerfile = "Dockerfile.cuda-legacy"
 extra_hash_paths = []
+tools_provided = ["nvcc", "cuobjdump", "nvdisasm"]
 description = "Minimal CUDA 12.4 nvcc + cuobjdump compiler for legacy SM targets (sm_61, sm_70)"
 
 [images."cuda-modern"]
 target = "cuda-modern"
+default_tag = "gpu-triage-cuda-modern:13.4"
+env_override = "GPU_TRIAGE_CUDA_MODERN_IMAGE"
 dockerfile = "Dockerfile.cuda-modern"
 extra_hash_paths = []
+tools_provided = ["nvcc", "cuobjdump", "nvdisasm"]
 description = "Minimal modern CUDA nvcc + cuobjdump compiler (--docker-modern or nvcc-less hosts)"
+
+[images."xe-opencl"]
+target = "xe-opencl"
+default_tag = "gpu-triage-xe-opencl:24.04"
+env_override = "GPU_TRIAGE_XE_OPENCL_IMAGE"
+dockerfile = "Dockerfile.xe-opencl"
+extra_hash_paths = []
+tools_provided = ["ocloc", "iga64", "spirv-val", "spirv-dis", "clang", "opt"]
+description = "Intel Xe AOT compiler/disassembler (ocloc, iga64), SPIRV-Tools (spirv-val), and Clang/LLVM 18 OpenCL front-end"
+
+[images."xe-cpu-aot"]
+target = "xe-cpu-aot"
+default_tag = "gpu-triage-xe-cpu-aot:2026"
+env_override = "GPU_TRIAGE_XE_CPU_AOT_IMAGE"
+dockerfile = "Dockerfile.xe-cpu-aot"
+extra_hash_paths = []
+tools_provided = ["opencl-aot", "icpx", "objdump", "llvm-mca"]
+description = "Intel oneAPI OpenCL CPU AOT compiler (opencl-aot --device=cpu), icpx, objdump, and llvm-mca"
+
+[images.oclgrind]
+target = "oclgrind"
+default_tag = "gpu-triage-oclgrind:llvm18"
+env_override = "GPU_TRIAGE_OCLGRIND_IMAGE"
+dockerfile = "Dockerfile.oclgrind"
+extra_hash_paths = []
+tools_provided = ["oclgrind"]
+description = "Oclgrind OpenCL 3.0 virtual device simulator (memcheck, initcheck, racecheck, barrier-divergence)"
+
+[images."opencl-intercept"]
+target = "opencl-intercept"
+default_tag = "gpu-triage-opencl-intercept:24.04"
+env_override = "GPU_TRIAGE_OPENCL_INTERCEPT_IMAGE"
+dockerfile = "Dockerfile.opencl-intercept"
+extra_hash_paths = []
+tools_provided = ["cliloader"]
+description = "Intel Intercept Layer for OpenCL Applications (cliloader: leak/overflow checks + GPU/CPU kernel timing)"
+
+[images."xe-gtpin"]
+target = "xe-gtpin"
+default_tag = "gpu-triage-xe-gtpin:2026"
+env_override = "GPU_TRIAGE_XE_GTPIN_IMAGE"
+dockerfile = "Dockerfile.xe-gtpin"
+extra_hash_paths = []
+tools_provided = ["gtpin"]
+description = "Intel oneAPI VTune/GTPin EU binary instrumentation runtime (simdprof, SLM bank-conflict and latency profiling)"

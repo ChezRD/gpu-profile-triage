@@ -134,6 +134,11 @@ def remove_container_force(cid_or_name: str) -> bool:
     return res.returncode == 0
 
 
+def _facade(name: str, default: Any) -> Any:
+    mod = sys.modules.get("gpu_diag_lib.docker_tool")
+    return getattr(mod, name, default) if mod is not None else default
+
+
 def reap_stale_containers(
     *,
     include_running: bool = False,
@@ -141,7 +146,10 @@ def reap_stale_containers(
     docker_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Remove dead/exited/stale managed containers without interrupting busy active `docker exec` pools."""
-    containers = list_managed_containers(target=target)
+    _list_fn = _facade("list_managed_containers", list_managed_containers)
+    _inspect_img_fn = _facade("inspect_docker_image", inspect_docker_image)
+    _rm_fn = _facade("remove_container_force", remove_container_force)
+    containers = _list_fn(target=target)
     expected_shas: dict[str, str] = {}
     scan_targets = (target,) if (target and target in VALID_TARGETS) else VALID_TARGETS
     for t in scan_targets:
@@ -149,7 +157,7 @@ def reap_stale_containers(
             # Compare running pool containers against the currently built image's context SHA
             # (fallback to local context SHA only when image label is missing) so editing a shim
             # before running `docker build` does not cause infinite pool teardown/respawn churn.
-            img_info = inspect_docker_image(MANAGED_IMAGES[t].default_tag)
+            img_info = _inspect_img_fn(MANAGED_IMAGES[t].default_tag)
             img_sha = (img_info or {}).get("context_sha256")
             expected_shas[t] = str(img_sha) if img_sha else compute_context_sha(t, docker_dir=docker_dir)
         except (RuntimeError, OSError):
@@ -171,7 +179,7 @@ def reap_stale_containers(
             # Avoid tearing down a pool container while another process holds LOCK_SH for active docker exec.
             try:
                 with named_lock(_warm_lock_name(c_tgt), shared=False, nonblocking=True):
-                    if remove_container_force(c["full_id"] or c["id"]):
+                    if _rm_fn(c["full_id"] or c["id"]):
                         removed.append(c["name"] or c["id"])
                     else:
                         remaining.append(c)
@@ -184,7 +192,7 @@ def reap_stale_containers(
                 continue
             try:
                 with named_lock(_warm_lock_name(c_tgt), shared=False, nonblocking=True):
-                    if remove_container_force(c["full_id"] or c["id"]):
+                    if _rm_fn(c["full_id"] or c["id"]):
                         removed.append(c["name"] or c["id"])
                     else:
                         remaining.append(c)
@@ -192,7 +200,7 @@ def reap_stale_containers(
                 skipped_busy.append(c["name"] or c["id"])
                 remaining.append(c)
         else:
-            if remove_container_force(c["full_id"] or c["id"]):
+            if _rm_fn(c["full_id"] or c["id"]):
                 removed.append(c["name"] or c["id"])
             else:
                 remaining.append(c)

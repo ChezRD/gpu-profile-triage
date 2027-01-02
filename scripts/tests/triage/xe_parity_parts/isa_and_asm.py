@@ -303,7 +303,7 @@ class XeIsaAndAsmMixin:
         self.assertEqual(m["atomic_icas_ops"], 0)
 
     def test_igc2644_xe2_xe3_macl_ss0_private_vs_ss1_spill_eot_footer_and_arch_slm(self) -> None:
-        # Authentic IGC 26.44 bmg-g21/ptl-h snippets verified on 192.168.1.219:
+        # Authentic IGC 26.44 bmg-g21/ptl-h snippets verified via ocloc AOT disassembly:
         # 1) Xe2/Xe3 32x32 INT32 mul lowers to `macl` (not `mach`).
         # 2) Scratch slot 0 `.ss[a0.0]` is per-thread private memory (`private_size`),
         #    while slot 1 `.ss[a0.1]` is true register spill (`spill_size`).

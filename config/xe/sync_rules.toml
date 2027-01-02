@@ -1,0 +1,58 @@
+# Declarative SSoT for `xe-sync-check` (Clang OpenCL -> LLVM IR UniformityAnalysis + SPIR-V validator).
+# Zero hardcoded IR symbol names or clang flags in Python.
+
+schema_version = 1
+
+[compiler]
+default_cl_std = "CL3.0"
+target_triple = "spir64-unknown-unknown"
+stub_header_relpath = "docker/opencl_shims/opencl_ir_stubs.h"
+extra_flags = ["-O1", "-g", "-emit-llvm", "-S", "-fno-discard-value-names", "-Wno-unknown-pragmas", "-Wno-ignored-attributes"]
+
+[ir_patterns]
+kernel_calling_convs = ["spir_kernel"]
+thread_id_divergent_calls = [
+    "_Z12get_local_idj",
+    "_Z13get_global_idj",
+    "_Z18get_local_linear_idv",
+    "_Z22get_sub_group_local_idv",
+    "_Z16get_sub_group_idv",
+    "get_local_id",
+    "get_global_id",
+    "get_local_linear_id",
+    "get_sub_group_local_id",
+    "get_sub_group_id",
+]
+wg_barrier_calls = [
+    "_Z7barrierj",
+    "_Z18work_group_barrierj",
+    "_Z18work_group_barrierj12memory_scope",
+    "barrier",
+    "work_group_barrier",
+]
+split_barrier_arrive_calls = [
+    "_Z31intel_work_group_barrier_arrivej",
+    "intel_work_group_barrier_arrive",
+]
+split_barrier_wait_calls = [
+    "_Z29intel_work_group_barrier_waitj",
+    "intel_work_group_barrier_wait",
+]
+subgroup_collective_calls = [
+    "_Z17sub_group_barrierj",
+    "_Z23intel_sub_group_shuffle",
+    "_Z24sub_group_broadcast",
+    "_Z20sub_group_reduce_add",
+    "_Z20sub_group_reduce_max",
+    "_Z20sub_group_reduce_min",
+    "_Z13sub_group_any",
+    "_Z13sub_group_all",
+    "_Z26intel_sub_group_block_read",
+    "_Z27intel_sub_group_block_write",
+    "sub_group_barrier",
+    "intel_sub_group_shuffle",
+    "sub_group_broadcast",
+    "sub_group_reduce_",
+    "intel_sub_group_block_read",
+    "intel_sub_group_block_write",
+]

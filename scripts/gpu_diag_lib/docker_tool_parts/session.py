@@ -43,16 +43,17 @@ from .specs_and_mounts import (
 )
 
 
-def _facade_remove_container_force(cid_or_name: str) -> bool:
+def _facade(name: str, default: Any) -> Any:
     mod = sys.modules.get("gpu_diag_lib.docker_tool")
-    fn = getattr(mod, "remove_container_force", remove_container_force) if mod is not None else remove_container_force
-    return bool(fn(cid_or_name))
+    return getattr(mod, name, default) if mod is not None else default
+
+
+def _facade_remove_container_force(cid_or_name: str) -> bool:
+    return bool(_facade("remove_container_force", remove_container_force)(cid_or_name))
 
 
 def _facade_subprocess_run(*args: Any, **kwargs: Any) -> Any:
-    mod = sys.modules.get("gpu_diag_lib.docker_tool")
-    sp = getattr(mod, "subprocess", subprocess) if mod is not None else subprocess
-    return sp.run(*args, **kwargs)
+    return _facade("subprocess", subprocess).run(*args, **kwargs)
 
 
 def _start_detached_warm_container(
@@ -337,7 +338,7 @@ class DockerExecSession:
                     env=eff_env,
                     workdir=workdir,
                 )
-                res = run_cmd(
+                res = _facade("run_cmd", run_cmd)(
                     cmd,
                     timeout=timeout,
                     on_terminate=lambda _eid=exec_id: self._kill_exec_id(_eid),
@@ -373,8 +374,8 @@ class DockerExecSession:
                             cname = warm_container_name(self.target)
                             lock_name = _warm_lock_name(self.target)
                             try:
-                                with named_lock(lock_name, shared=False, nonblocking=True):
-                                    cinfo = inspect_single_container(cname)
+                                with _facade("named_lock", named_lock)(lock_name, shared=False, nonblocking=True):
+                                    cinfo = _facade("inspect_single_container", inspect_single_container)(cname)
                                     cmounts = [Path(m) for m in ((cinfo or {}).get("mounts") or [])]
                                     crw = [Path(m) for m in ((cinfo or {}).get("rw_mounts") if (cinfo or {}).get("rw_mounts") is not None else cmounts)]
                                     can_adopt = bool(
@@ -389,7 +390,7 @@ class DockerExecSession:
                                         if used_cid:
                                             _facade_remove_container_force(used_cid)
                                         _facade_remove_container_force(cname)
-                                        new_cid, new_roots = _start_detached_warm_container(
+                                        new_cid, new_roots = _facade("_start_detached_warm_container", _start_detached_warm_container)(
                                             target=self.target,
                                             image=self.image,
                                             context_sha=ctx_sha,
@@ -407,7 +408,7 @@ class DockerExecSession:
                                         self.container_id = str(cinfo["full_id"])
                                         self.mounted_roots = cmounts
                                         self.container_reused = True
-                                sh_lock = named_lock(lock_name, shared=True)
+                                sh_lock = _facade("named_lock", named_lock)(lock_name, shared=True)
                                 sh_lock.__enter__()
                                 self._lock_cm = sh_lock
                                 recovered = True
@@ -417,7 +418,7 @@ class DockerExecSession:
                             try:
                                 if self.role == "session" and used_cid:
                                     _facade_remove_container_force(used_cid)
-                                new_cid, new_roots = _start_detached_warm_container(
+                                new_cid, new_roots = _facade("_start_detached_warm_container", _start_detached_warm_container)(
                                     target=self.target,
                                     image=self.image,
                                     context_sha=ctx_sha,
@@ -460,7 +461,7 @@ class DockerExecSession:
             except Exception:
                 pass
 
-        return run_cmd(cmd, timeout=timeout, on_terminate=_rm_oneshot, cancel_event=cancel_event)
+        return _facade("run_cmd", run_cmd)(cmd, timeout=timeout, on_terminate=_rm_oneshot, cancel_event=cancel_event)
 
     def meta(self) -> dict[str, Any]:
         return {
@@ -488,11 +489,11 @@ def acquire_docker_session(
     docker_dir: Path | None = None,
 ) -> DockerExecSession:
     """Ensure image, reap dead containers, and acquire a reusable pool/session DockerExecSession."""
-    ok, err = docker_daemon_ready()
+    ok, err = _facade("docker_daemon_ready", docker_daemon_ready)()
     if not ok:
         raise RuntimeError(f"Docker is required for `{target}`: {err}")
 
-    ens = ensure_docker_image(target, image=image, auto_build=auto_build, docker_dir=docker_dir)
+    ens = _facade("ensure_docker_image", ensure_docker_image)(target, image=image, auto_build=auto_build, docker_dir=docker_dir)
     eff_image = str(ens["image"])
     eff_sha = str(ens.get("context_sha256") or "custom")
     eff_mode = (reuse_mode or DOCKER_REUSE_DEFAULT).strip().lower()
@@ -512,12 +513,15 @@ def acquire_docker_session(
     all_req = [p.resolve() if p.exists() else p for p in required_paths]
 
     # Opportunistic reap of exited/dead managed containers for this target
-    reap_stale_containers(include_running=False, target=target, docker_dir=docker_dir)
+    _facade("reap_stale_containers", reap_stale_containers)(include_running=False, target=target, docker_dir=docker_dir)
+
+    _inspect_one = _facade("inspect_single_container", inspect_single_container)
+    _start_warm = _facade("_start_detached_warm_container", _start_detached_warm_container)
 
     # 1. Explicit external warm container override (env var)
     env_cid = resolve_env_exec_container(eff_image)
     if env_cid:
-        cinfo = inspect_single_container(env_cid)
+        cinfo = _inspect_one(env_cid)
         if cinfo and cinfo["running"]:
             cmounts = [Path(m) for m in (cinfo.get("mounts") or [])]
             crw = [Path(m) for m in (cinfo.get("rw_mounts") if cinfo.get("rw_mounts") is not None else cmounts)]
@@ -580,7 +584,7 @@ def acquire_docker_session(
         sh_lock = named_lock(lock_name, shared=True)
         sh_lock.__enter__()
         try:
-            cinfo = inspect_single_container(cname)
+            cinfo = _inspect_one(cname)
             if _matches_pool(cinfo):
                 assert cinfo is not None
                 return DockerExecSession(
@@ -605,13 +609,13 @@ def acquire_docker_session(
         replaced_ok = False
         try:
             with named_lock(lock_name, shared=False, nonblocking=True):
-                cinfo2 = inspect_single_container(cname)
+                cinfo2 = _inspect_one(cname)
                 if not _matches_pool(cinfo2):
                     if cinfo2 is not None and not _facade_remove_container_force(cname):
                         replaced_ok = False
                     else:
                         try:
-                            _start_detached_warm_container(
+                            _start_warm(
                                 target=target,
                                 image=eff_image,
                                 context_sha=eff_sha,
@@ -637,7 +641,7 @@ def acquire_docker_session(
             sh_lock2 = named_lock(lock_name, shared=True)
             sh_lock2.__enter__()
             try:
-                cinfo3 = inspect_single_container(cname)
+                cinfo3 = _inspect_one(cname)
                 if _matches_pool(cinfo3):
                     assert cinfo3 is not None
                     return DockerExecSession(
@@ -659,7 +663,7 @@ def acquire_docker_session(
             sh_lock2.__exit__(None, None, None)
 
     # 4. Scoped RAII session container (`session` mode or busy-pool fallback; deterministically rm -f on exit)
-    cid, roots = _start_detached_warm_container(
+    cid, roots = _start_warm(
         target=target,
         image=eff_image,
         context_sha=eff_sha,

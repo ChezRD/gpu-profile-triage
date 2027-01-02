@@ -16,12 +16,13 @@ Automatic class-fixture grouping:
   and timings.
 
 Usage:
-  python3 scripts/run_tests.py --list-tiers                                 # show tier counts & CPU budgets
-  python3 scripts/run_tests.py --tier unit -j 10 -x                         # ~10s inner-loop unit check
-  python3 scripts/run_tests.py --tier unit static -j 10                     # all offline CPU + static checks
+  python3 scripts/run_tests.py --list-tiers                                 # show tier counts & CPU budgets (core tests; add --codegen for codegen)
+  python3 scripts/run_tests.py --tier unit -j 10 -x                         # ~10s inner-loop unit check (excl. codegen by default)
+  python3 scripts/run_tests.py --tier unit static -j 10                     # all offline CPU + static checks (excl. codegen by default)
+  python3 scripts/run_tests.py --codegen --tier unit static -j 10           # include experimental codegen tests
   python3 scripts/run_tests.py --tier gpu                                   # focused live GPU0 + sanitize tests
   python3 scripts/run_tests.py --tier e2e                                   # heavy multi-rung/bundle/autotune E2E
-  python3 scripts/run_tests.py                                              # discover & run ALL tiers
+  python3 scripts/run_tests.py                                              # discover & run core tiers (pass --codegen to include codegen)
 """
 from __future__ import annotations
 
@@ -239,6 +240,21 @@ def _resolve_tiers(tier_args: list[str], *, fast_only: bool) -> set[str]:
     return out
 
 
+def _is_codegen_test_id(test_id: str) -> bool:
+    return test_id.startswith("scripts.tests.codegen.") or ".tests.codegen." in test_id
+
+
+def _explicitly_requests_codegen(targets: list[str], groups: list[str]) -> bool:
+    cg_groups = {"codegen", "codegen-live", "codegen-all"}
+    if any(g in cg_groups for g in groups):
+        return True
+    for tgt in targets:
+        norm = tgt.replace("\\", "/")
+        if norm in cg_groups or "tests/codegen/" in norm or "tests.codegen." in norm:
+            return True
+    return False
+
+
 def _discover_tests(
     targets: list[str],
     groups: list[str],
@@ -249,10 +265,12 @@ def _discover_tests(
     host_caps: dict[str, bool] | None = None,
     filter_by_caps: bool = False,
     include_live: bool = False,
+    include_codegen: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     loader = unittest.TestLoader()
     raw_cases: list[unittest.TestCase] = []
     excluded_live = 0
+    allow_codegen = include_codegen or _explicitly_requests_codegen(targets, groups)
     if groups:
         for grp in groups:
             g_cases, ex_n = _discover_group_cases(grp, include_live=include_live)
@@ -282,12 +300,16 @@ def _discover_tests(
     plat_filter = allowed_platforms if allowed_platforms is not None else set(PLATFORMS)
     seen: set[str] = set()
     metas: list[dict[str, Any]] = []
+    excluded_codegen = 0
     excluded_platform = 0
     excluded_unsupported = 0
     missing_cap_counts: dict[str, int] = {}
     for tc in raw_cases:
         tid = tc.id()
         if tid in seen:
+            continue
+        if not allow_codegen and _is_codegen_test_id(tid):
+            excluded_codegen += 1
             continue
         if patterns and not any(p in tid for p in patterns):
             continue
@@ -321,6 +343,7 @@ def _discover_tests(
             "exclusive_serial": _is_exclusive_serial(tid),
         })
     stats = {
+        "excluded_codegen": excluded_codegen,
         "excluded_live": excluded_live,
         "excluded_platform": excluded_platform,
         "excluded_unsupported": excluded_unsupported,
@@ -621,6 +644,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--strict-platform", action="store_true", help="Fail-closed: disable automatic exclusion of tests whose host capabilities are missing.")
     ap.add_argument("-g", "--group", dest="groups", nargs="+", action="extend", default=[], help=f"Test group(s): {', '.join(TEST_GROUPS)}.")
     ap.add_argument("--list-groups", action="store_true", help="List available test groups, modules, and test counts.")
+    ap.add_argument("--codegen", "--include-codegen", dest="include_codegen", action="store_true", help="Include `scripts/tests/codegen/*` tests (excluded from default runs unless requested explicitly via `--codegen`, `-g codegen*`, or a codegen target).")
     ap.add_argument("--include-live", action="store_true", help="Include `gpu`/`e2e` live tests inside `--group codegen`.")
     ap.add_argument("--fast", "--no-live", dest="fast_only", action="store_true", help="Shorthand for `--tier unit static` (skip live GPU0 and E2E tests).")
     ap.add_argument("-x", "--fail-fast", dest="fail_fast", action="store_true", help="Stop immediately on the first FAIL or ERROR.")
@@ -638,7 +662,14 @@ def main(argv: list[str] | None = None) -> int:
     host_caps = probe_host_capabilities()
 
     if args.list_platforms:
-        all_metas, _ = _discover_tests(args.targets, args.groups, args.patterns, allowed_tiers=set(EXEC_TIERS), include_live=True)
+        all_metas, lstats = _discover_tests(
+            args.targets,
+            args.groups,
+            args.patterns,
+            allowed_tiers=set(EXEC_TIERS),
+            include_live=True,
+            include_codegen=args.include_codegen,
+        )
         rep = platform_matrix_report(all_metas, host_caps, EXEC_TIERS)
         print(f"Host capabilities: {format_host_caps_summary(host_caps)}")
         present_caps = [k for k, v in host_caps.items() if v]
@@ -654,11 +685,20 @@ def main(argv: list[str] | None = None) -> int:
                 top_m = ", ".join(f"{k}({v})" for k, v in list(ent["missing_cap_hits"].items())[:4])
                 miss_str = f" | missing: {top_m}"
             print(f"  {p:8s} ({ent['runnable']:3d}/{ent['total']:3d} runnable) [{t_str}]{miss_str}")
-        print(f"  TOTAL    ({rep['runnable']:3d}/{rep['total']:3d} runnable)")
+        ex_cg = int(lstats.get("excluded_codegen", 0))
+        cg_note = f" | excluded_codegen={ex_cg} (pass `--codegen` to include)" if ex_cg else ""
+        print(f"  TOTAL    ({rep['runnable']:3d}/{rep['total']:3d} runnable){cg_note}")
         return 0
 
     if args.list_tiers:
-        all_metas, _ = _discover_tests(args.targets, args.groups, args.patterns, allowed_tiers=set(EXEC_TIERS), include_live=True)
+        all_metas, lstats = _discover_tests(
+            args.targets,
+            args.groups,
+            args.patterns,
+            allowed_tiers=set(EXEC_TIERS),
+            include_live=True,
+            include_codegen=args.include_codegen,
+        )
         tier_notes = {
             "unit": "pure CPU Python/TOML/ABI/config/math/mock (0 nvcc/faial/GPU)",
             "static": "offline ptxas-matrix/faial/hygiene/audit/single-op codegen (0 GPU0)",
@@ -675,7 +715,9 @@ def main(argv: list[str] | None = None) -> int:
             tot_n += len(t_metas)
             tot_run += len(t_run)
             print(f"  {tname:8s} ({len(t_run):3d}/{len(t_metas):3d} runnable in {len(t_units):3d} units, ~{est_cpu:6.0f}s est CPU): {tier_notes[tname]}")
-        print(f"  TOTAL    ({tot_run:3d}/{tot_n:3d} runnable)")
+        ex_cg = int(lstats.get("excluded_codegen", 0))
+        cg_note = f" | excluded_codegen={ex_cg} (pass `--codegen` to include)" if ex_cg else ""
+        print(f"  TOTAL    ({tot_run:3d}/{tot_n:3d} runnable){cg_note}")
         return 0
 
     if args.list_groups:
@@ -684,10 +726,10 @@ def main(argv: list[str] | None = None) -> int:
             g_cases, _ = _discover_group_cases(grp, include_live=False)
             total += len(g_cases)
             if grp == "codegen-live":
-                note = "live GPU0 / heavy E2E codegen tests (run via `--tier gpu`/`e2e` or `--group codegen-live`)"
+                note = "opt-in live GPU0 / heavy E2E codegen tests (run via `--codegen --tier gpu|e2e` or `--group codegen-live`)"
             else:
                 mods = sorted(p.stem for p in (_TESTS_ROOT / grp).glob("test_*.py"))
-                note = ", ".join(mods) + (" [offline parallel]" if grp == "codegen" else "")
+                note = ", ".join(mods) + (" [opt-in via `--codegen` or `-g codegen`, offline parallel]" if grp == "codegen" else "")
             print(f"  {grp:12s} ({len(g_cases):3d} tests): {note}")
         print(f"  TOTAL        ({total:3d} tests)")
         return 0
@@ -704,7 +746,9 @@ def main(argv: list[str] | None = None) -> int:
         host_caps=host_caps,
         filter_by_caps=effective_cap_filter,
         include_live=args.include_live or bool(args.tiers),
+        include_codegen=args.include_codegen,
     )
+    excluded_codegen = int(disc_stats["excluded_codegen"])
     excluded_live = int(disc_stats["excluded_live"])
     excluded_platform = int(disc_stats["excluded_platform"])
     excluded_unsupported = int(disc_stats["excluded_unsupported"])
@@ -763,6 +807,8 @@ def main(argv: list[str] | None = None) -> int:
     tier_counts = ", ".join(f"{t}={sum(1 for m in metas if m['tier'] == t)}" for t in EXEC_TIERS if any(m["tier"] == t for m in metas))
     plat_counts = ", ".join(f"{p}={sum(1 for m in metas if m['platform'] == p)}" for p in PLATFORMS if any(m["platform"] == p for m in metas))
     ex_parts: list[str] = []
+    if excluded_codegen > 0:
+        ex_parts.append(f"excluded_codegen={excluded_codegen}")
     if excluded_live > 0:
         ex_parts.append(f"excluded_live={excluded_live}")
     if excluded_platform > 0:

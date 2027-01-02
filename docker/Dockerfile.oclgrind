@@ -1,0 +1,55 @@
+# Self-contained Oclgrind OpenCL 3.0 virtual device simulator (memcheck, initcheck, racecheck, barrier divergence).
+ARG BASE_IMAGE=ubuntu:24.04
+FROM ${BASE_IMAGE} AS oclgrind-builder
+
+ARG OCLGRIND_REPO=https://github.com/jrprice/Oclgrind.git
+ARG OCLGRIND_REF=master
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    git \
+    cmake \
+    ninja-build \
+    g++ \
+    llvm-18-dev \
+    libclang-18-dev \
+    clang-18 \
+    zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && git clone --depth 1 --branch "${OCLGRIND_REF}" "${OCLGRIND_REPO}" /tmp/oclgrind \
+    && cmake -S /tmp/oclgrind -B /tmp/oclgrind/build -G Ninja \
+       -DCMAKE_BUILD_TYPE=Release \
+       -DCMAKE_INSTALL_PREFIX=/opt/oclgrind \
+       -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm \
+       -DCLANG_ROOT=/usr/lib/llvm-18 \
+    && cmake --build /tmp/oclgrind/build -j"$(nproc)" \
+    && cmake --install /tmp/oclgrind/build \
+    && rm -rf /tmp/oclgrind
+
+FROM ${BASE_IMAGE}
+
+ARG GPU_TRIAGE_CONTEXT_SHA=unknown
+LABEL gpu_triage.managed="1" \
+      gpu_triage.target="oclgrind" \
+      gpu_triage.context_sha256="${GPU_TRIAGE_CONTEXT_SHA}"
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PATH=/opt/oclgrind/bin:${PATH}
+ENV LD_LIBRARY_PATH=/opt/oclgrind/lib:${LD_LIBRARY_PATH}
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libllvm18 \
+    libclang-cpp18 \
+    ocl-icd-libopencl1 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=oclgrind-builder /opt/oclgrind /opt/oclgrind
+
+RUN mkdir -p /etc/OpenCL/vendors \
+    && echo "/opt/oclgrind/lib/liboclgrind-rt-icd.so" > /etc/OpenCL/vendors/oclgrind.icd \
+    && oclgrind --version
+
+WORKDIR /workspace
+CMD ["bash"]

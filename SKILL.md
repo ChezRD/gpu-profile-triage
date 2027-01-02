@@ -161,10 +161,19 @@ python3 "$DIAG" xe-isa-inspect --backend auto --grep "dpas|scratch|send" -- <cmd
 python3 "$DIAG" xe-isa-verify  --expect zero_spill no_private_mem no_fp64 simd8_xmx no_byte_slm no_d16_slm no_int32_mul_emul --dump-dir /tmp/xe_isa_dump
 python3 "$DIAG" xe-audit       --dump-dir <aot_exe_or_so_or_dump_dir> --src-dir <src> --json-out /tmp/xe_audit.json
 
-# Step 1d — Cross-Rung AOT Matrix (`ptxas-matrix` parity), Offline Codegen Predictor & Validation Layers (`sanitize` parity)
+# Step 1d — Formal Static Proofs (Faial OpenCL + Clang/LLVM Sync + SPIR-V), Cross-Rung GPU/CPU Matrices, Per-Instruction GTPin & Multi-Backend Sanitizers
+python3 "$DIAG" xe-faial        <kernel.cl> --arch auto|acm-g10|bmg-g21|avx512 --mode all -b 128        # DRF + barrier-div + 16-bank Xe SLM BC + global UA (`faial <file.cl>` auto-routes here)
+python3 "$DIAG" xe-sync-check   <kernel.cl|kernel.spv> [--strict-subgroup]                              # Clang `-x cl -target spir64` LLVM UniformityAnalysis + split-barrier pairing + `spirv-val`
 python3 "$DIAG" xe-ocloc-matrix <kernel.cl|kernel.spv|kernel.cpp> --archs all|dgpu|igpu|full [--max-grf 128] [--wg-threads 256] [--full]
-python3 "$DIAG" xe-predict --live-bytes-per-lane 400 --simd 16 --slm 8192 --wg-threads 256 --archs all [--needs-xmx] [--needs-block2d] [--caps-only]
-python3 "$DIAG" xe-sanitize --backend auto -- <cmd>
+python3 "$DIAG" xe-cpu-matrix   <kernel.cl|kernel.spv|kernel.cpp> --archs default|all|client|server|intel_client|amd_client|amd|amd_avx2|amd_avx512|all_x86 [--compiler auto|clang++|g++] [--max-stack-bytes 256] [--forbid-scalar-fallback]  # Intel + AMD Zen 1..5 (`opencl-aot` for `.cl`/`.spv`, `clang++`/`g++` for `.c`/`.cpp` + `objdump` + `llvm-mca`)
+python3 "$DIAG" xe-cpu-audit    <kernel.cl|kernel.cpp|kernel.s> --arch avx2|avx512|spr|znver1|znver3|znver4|znver5 [--compiler auto|clang++|g++] --json-out /tmp/cpu_audit.json  # catches spills, scalar fallback, gathers, double-pumped Zen4 ZMM, Zen1/2 BMI2 pdep/pext, scalar libm calls, & missed VNNI
+python3 "$DIAG" xe-cpu-isa-verify <kernel.cl|kernel.cpp|kernel.s> --expect no_stack_spill simd_avx2_or_wider no_scalar_fallback no_vpgather no_zmm_cross_lane_storm no_bmi2_pdep_pext no_scalar_libm_call
+python3 "$DIAG" xe-predict      --live-bytes-per-lane 400 --simd 16 --slm 8192 --wg-threads 256 --archs all [--needs-xmx] [--needs-block2d] [--caps-only]
+python3 "$DIAG" xe-sanitize     --backend auto|oclgrind|icpx-asan|icpx-msan|icpx-tsan|cliloader|l0|vulkan -- <cmd>
+python3 "$DIAG" xe-gtpin        --tool simdprof|latency|slm_bc [--clocks 2400] -- <cmd>                 # Per-BBL active SIMD efficiency & SLM bank conflicts
+python3 "$DIAG" xe-trace        --profiler cliloader --json-out /tmp/ocl_trace.json -- <cmd>            # Works on BOTH Intel Xe GPU OpenCL and Intel CPU OpenCL
+python3 "$DIAG" hygiene         <src_dir_or_kernel.cl> --strict                                         # Extension-routed (`config/file_routing.toml`) OpenCL/SYCL/Xe rules + `jscpd`
+# All external native tools use strict `host -> docker` fallback via `config/docker_images.toml` (`gpu_diag.py docker ensure xe-opencl xe-cpu-aot oclgrind opencl-intercept xe-gtpin`).
 
 # Step 1e — Full Unified Triage, Coverage Gate, Diff & Causal Ablation (exact same pipeline as CUDA!)
 python3 "$DIAG" triage --xe-trace /tmp/xe_trace.json --xe-hotspots /tmp/xe_hotspots.json --xe-audit /tmp/xe_audit.json --out-dir /tmp/xe_triage

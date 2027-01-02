@@ -3,7 +3,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..intel_cpu_isa import xe_cpu_audit, xe_cpu_isa_verify
+from ..intel_cpu_matrix import run_intel_cpu_matrix
+from ..sync_tool_parts.opencl_frontend import run_xe_sync_check
 from ..xe_caps import get_xe_arch_caps, predict_xe_matrix, resolve_xe_rungs
+from ..xe_faial import run_xe_faial
+from ..xe_gtpin import run_cliloader_trace, run_xe_gtpin
 from ..xe_isa_audit import xe_audit, xe_isa_inspect, xe_isa_verify, xe_ocloc_matrix, xe_sanitize
 from ..xe_profiler import xe_env_check, xe_hotspots, xe_trace
 from .common import _emit, _strip_cmd_sep
@@ -215,6 +220,13 @@ def _cmd_xe_env_check(args: Any, _ap: Any) -> int:
 
 
 def _cmd_xe_trace(args: Any, _ap: Any) -> int:
+    if args.profiler == "cliloader":
+        res = run_cliloader_trace(
+            _strip_cmd_sep(args.cmd_argv),
+            timeout_secs=args.timeout,
+            json_out=args.json_out,
+        )
+        return _emit(res, None, _print_xe_trace, as_json=args.as_json, full=args.full, rc=(0 if res["returncode"] == 0 else 1))
     res = xe_trace(
         _strip_cmd_sep(args.cmd_argv),
         profiler=args.profiler,
@@ -324,5 +336,208 @@ def _cmd_xe_predict(args: Any, _ap: Any) -> int:
 
 
 def _cmd_xe_sanitize(args: Any, _ap: Any) -> int:
-    res = xe_sanitize(_strip_cmd_sep(args.cmd_argv), backend=args.backend, timeout_secs=args.timeout, json_out=args.json_out)
+    res = xe_sanitize(
+        _strip_cmd_sep(args.cmd_argv),
+        backend=args.backend,
+        timeout_secs=args.timeout,
+        prefer_docker=bool(getattr(args, "prefer_docker", False)),
+        json_out=args.json_out,
+    )
     return _emit(res, None, _print_xe_sanitize, as_json=args.as_json, full=args.full, rc=(0 if res["passed"] else 1))
+
+
+def _print_xe_faial(d: dict[str, Any], full: bool = False) -> None:
+    st = "PASS" if d.get("passed") else "FAIL"
+    print(
+        f"Intel Xe Faial ({d.get('profile')}/{d.get('arch')}, warp={d.get('warp_size')}, banks={d.get('bank_count')}): "
+        f"{st} | cost_warnings={d.get('cost_warning_count', 0)} | kernels={len(d.get('kernels_analyzed') or [])}"
+    )
+    for f in (d.get("failures") or [])[: (20 if full else 8)]:
+        print(f"  [FAIL] {f}")
+    for w in (d.get("cost_warnings") or [])[: (20 if full else 8)]:
+        print(f"  [COST_WARN] {w}")
+
+
+def _cmd_xe_faial(args: Any, _ap: Any) -> int:
+    res = run_xe_faial(
+        args.target,
+        arch=args.arch,
+        mode=args.mode,
+        local_size=args.local_size,
+        grid_dim=args.grid_dim,
+        kernel=args.kernel,
+        include_dirs=args.include_dir,
+        defines=args.define,
+        params=args.param,
+        strict_cost=args.strict_cost,
+        ua_overfetch_ratio=args.ua_overfetch_ratio,
+        timeout_secs=args.timeout,
+        z3_timeout_ms=args.z3_timeout_ms,
+        auto_build=(False if args.no_auto_build else None),
+        reuse_mode=args.docker_reuse,
+        jobs=args.jobs,
+        fail_fast=(True if args.fail_fast else None),
+        json_out=args.json_out,
+    )
+    rc = 0 if res.get("passed") else 1
+    if rc == 0 and int(res.get("cost_warning_count") or 0) > 0 and not args.allow_cost_warnings:
+        rc = 2
+    return _emit(res, None, _print_xe_faial, as_json=args.as_json, full=args.full, rc=rc)
+
+
+def _print_xe_sync_check(d: dict[str, Any], full: bool = False) -> None:
+    st = "PASS" if d.get("passed") else "FAIL"
+    print(
+        f"Intel Xe Sync Check ({d.get('toolchain')}): {st} | kernels={len(d.get('kernels_analyzed') or [])} | "
+        f"wg_div={len(d.get('cta_barrier_divergence') or [])} | split_mismatch={len(d.get('split_barrier_mismatches') or [])} | "
+        f"sg_div={len(d.get('subgroup_divergence') or [])} | spirv_val={d.get('spirv_val_ok')}"
+    )
+    for key in ("cta_barrier_divergence", "split_barrier_mismatches", "subgroup_divergence"):
+        for item in (d.get(key) or [])[: (20 if full else 6)]:
+            print(f"  [{item.get('code')}] {item.get('kernel')}@{item.get('block')}: {item.get('detail')}")
+    for e in (d.get("errors") or [])[:6]:
+        print(f"  [ERROR] {e}")
+
+
+def _cmd_xe_sync_check(args: Any, _ap: Any) -> int:
+    res = run_xe_sync_check(
+        args.target,
+        include_dirs=args.include_dir,
+        defines=args.define,
+        cl_std=args.cl_std,
+        kernel_regex=args.kernel,
+        strict_subgroup=args.strict_subgroup,
+        timeout_secs=args.timeout,
+        prefer_docker=args.prefer_docker,
+        json_out=args.json_out,
+    )
+    return _emit(res, None, _print_xe_sync_check, as_json=args.as_json, full=args.full, rc=(0 if res.get("passed") else 1))
+
+
+def _print_xe_cpu_matrix(d: dict[str, Any], full: bool = False) -> None:
+    st = "PASS" if d.get("passed") else "FAIL"
+    rungs = d.get("rungs") or []
+    print(f"OpenCL CPU Matrix (Intel/AMD x86_64): {st} | rungs={len(rungs)} | source={d.get('source')}")
+    for r in rungs:
+        rst = "PASS" if r.get("passed") else "FAIL"
+        ks = r.get("kernels") or []
+        top_k = ks[0] if ks else {}
+        mca = (top_k.get("mca") or {}) if isinstance(top_k, dict) else {}
+        pipe_bits = r.get("native_exec_pipe_bits") or 0
+        dp_tag = ""
+        if r.get("double_pumped_avx512"):
+            dp_tag = " [2x256b-DP]"
+        elif r.get("double_pumped_avx2"):
+            dp_tag = " [2x128b-DP]"
+        print(
+            f"  {r.get('arch', ''):13s} ({r.get('vendor', 'x86'):5s}/{r.get('llvm_mca_mcpu', ''):14s} pipe={pipe_bits}b{dp_tag}) {rst:4s} | "
+            f"{r.get('compile_ms', 0):6.1f} ms | kernels={len(ks)} | "
+            f"vec={top_k.get('max_vec_bits', 0)}b ({top_k.get('vec_ratio_pct', 0)}%) | "
+            f"stack={top_k.get('stack_frame_bytes', 0)}B spills={top_k.get('stack_spill_ops', 0)} | "
+            f"IPC={mca.get('ipc')}"
+        )
+        for f in (r.get("failures") or [])[: (10 if full else 4)]:
+            print(f"    [FAIL] {f}")
+
+
+def _cmd_xe_cpu_matrix(args: Any, _ap: Any) -> int:
+    res = run_intel_cpu_matrix(
+        args.target,
+        archs=args.archs,
+        build_opts=args.opt,
+        compiler=getattr(args, "compiler", "auto"),
+        run_mca=not args.no_mca,
+        max_stack_bytes=args.max_stack_bytes,
+        forbid_scalar_fallback=args.forbid_scalar_fallback,
+        timeout_secs=args.timeout,
+        prefer_docker=args.prefer_docker,
+        jobs=args.jobs,
+        json_out=args.json_out,
+    )
+    return _emit(res, None, _print_xe_cpu_matrix, as_json=args.as_json, full=args.full, rc=(0 if res.get("passed") else 1))
+
+
+def _print_xe_cpu_audit(d: dict[str, Any], full: bool = False) -> None:
+    s = d.get("summary") or {}
+    st = ("PASS (WARNINGS)" if d.get("has_warnings") else "PASS") if d.get("passed") else "FAIL"
+    print(
+        f"CPU SIMD/OpenCL ISA Audit ({d.get('arch')}): {st} | kernels={s.get('kernel_count', 0)} | "
+        f"spills={s.get('spill_kernels', 0)} | scalar_fb={s.get('scalar_fallback_kernels', 0)} | "
+        f"gathers={s.get('gather_kernels', 0)} | div_storm={s.get('div_storm_kernels', 0)} | "
+        f"dp_avx512={s.get('double_pumped_avx512_kernels', 0)} | bmi2_mcode={s.get('bmi2_microcode_kernels', 0)} | "
+        f"libm={s.get('scalar_libm_kernels', 0)} | vnni_miss={s.get('vnni_missed_kernels', 0)}"
+    )
+    for sp in (d.get("spills") or [])[: (20 if full else 8)]:
+        print(f"  [SPILL] {sp['kernel']}: spill_ops={sp['stack_spill_ops']} frame={sp['stack_frame_bytes']}B")
+    for sw in (d.get("scalar_fallback_warnings") or [])[: (20 if full else 6)]:
+        print(f"  [SCALAR_FB] {sw['kernel']}: scalar_fp={sw['scalar_fp_ratio_pct']}% max_vec={sw['max_vec_bits']}b")
+    for dp in (d.get("double_pumped_avx512_warnings") or [])[: (20 if full else 6)]:
+        print(
+            f"  [DP_AVX512] {dp['kernel']}: zmm_ops={dp.get('zmm_ops', 0)} cross_lane={dp.get('zmm_cross_lane_ops', 0)} "
+            f"hi16={dp.get('uses_zmm_hi16', False)} vnni={dp.get('vnni_ops', 0)} — {dp.get('advice', '')}"
+        )
+    for bm in (d.get("bmi2_microcode_warnings") or [])[: (20 if full else 6)]:
+        print(f"  [BMI2_MCODE] {bm['kernel']}: pdep/pext={bm.get('bmi2_pdep_pext_ops', 0)} on {bm.get('arch')} — {bm.get('advice', '')}")
+    for lm in (d.get("scalar_libm_warnings") or [])[: (20 if full else 6)]:
+        print(f"  [SCALAR_LIBM] {lm['kernel']}: libm_calls={lm.get('scalar_libm_calls', 0)} — {lm.get('advice', '')}")
+    for vm in (d.get("vnni_missed_warnings") or [])[: (20 if full else 6)]:
+        print(f"  [VNNI_MISS] {vm['kernel']}: widen_ops={vm.get('s8_widen_dot_ops', 0)} vnni=0 — {vm.get('advice', '')}")
+
+
+def _cmd_xe_cpu_audit(args: Any, _ap: Any) -> int:
+    res = xe_cpu_audit(
+        args.target,
+        arch=args.arch,
+        kernel_regex=args.kernel,
+        build_opts=args.opt,
+        compiler=getattr(args, "compiler", "auto"),
+        prefer_docker=args.prefer_docker,
+        json_out=args.json_out,
+    )
+    rc = 0 if res.get("passed") else 1
+    if rc == 0 and res.get("has_warnings"):
+        rc = 2
+    return _emit(res, None, _print_xe_cpu_audit, as_json=args.as_json, full=args.full, rc=rc)
+
+
+def _print_xe_cpu_isa_verify(d: dict[str, Any], full: bool = False) -> None:
+    st = "PASS" if d.get("passed") else "FAIL"
+    print(f"Intel/AMD CPU ISA Verify ({d.get('arch')}): {st} | checked={d.get('kernels_checked', 0)} | expect={','.join(d.get('expect') or ())}")
+    for f in (d.get("failures") or [])[: (20 if full else 8)]:
+        print(f"  [FAIL] {f.get('kernel')} ({f.get('rule')}): actual={f.get('actual')} expected={f.get('expected')} — {f.get('advice', f.get('detail', ''))}")
+
+
+def _cmd_xe_cpu_isa_verify(args: Any, _ap: Any) -> int:
+    res = xe_cpu_isa_verify(
+        args.target,
+        expect=args.expect,
+        arch=args.arch,
+        kernel_regex=args.kernel,
+        build_opts=args.opt,
+        compiler=getattr(args, "compiler", "auto"),
+        prefer_docker=args.prefer_docker,
+        json_out=args.json_out,
+    )
+    return _emit(res, None, _print_xe_cpu_isa_verify, as_json=args.as_json, full=args.full, rc=(0 if res.get("passed") else 1))
+
+
+def _print_xe_gtpin(d: dict[str, Any], full: bool = False) -> None:
+    st = "PASS" if d.get("passed") else "FAIL"
+    print(f"Intel Xe GTPin ({d.get('tool')}, {d.get('toolchain')}): {st} | kernels={len(d.get('kernels') or [])} | warnings={len(d.get('warnings') or [])}")
+    for k in (d.get("kernels") or [])[: (20 if full else 8)]:
+        print(f"  {k.get('kernel', ''):40s} SIMD={k.get('simd')} eff={k.get('simd_efficiency_pct')}%")
+    for w in (d.get("warnings") or [])[: (20 if full else 8)]:
+        print(f"  [{w.get('code')}] {w.get('kernel')}: eff={w.get('simd_efficiency_pct')}% < {w.get('threshold_pct')}% — {w.get('advice')}")
+
+
+def _cmd_xe_gtpin(args: Any, _ap: Any) -> int:
+    res = run_xe_gtpin(
+        _strip_cmd_sep(args.cmd_argv),
+        tool=args.tool,
+        kernel_regex=args.kernel,
+        clocks_mhz=args.clocks,
+        timeout_secs=args.timeout,
+        prefer_docker=args.prefer_docker,
+        json_out=args.json_out,
+    )
+    return _emit(res, None, _print_xe_gtpin, as_json=args.as_json, full=args.full, rc=(0 if res.get("passed") else 1))

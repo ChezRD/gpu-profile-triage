@@ -1,0 +1,307 @@
+# Declarative SSoT for x86_64 CPU SIMD/OpenCL & C/C++ microarchitectures (Intel + AMD Zen 1..5).
+# Supports BOTH OpenCL CPU (`opencl-aot --device=cpu`) and native C/C++ (`clang++`/`g++ -O3 -march=...`)
+# + `objdump -d -M intel` + `llvm-mca`.
+# Models architectural ISA width (`max_vec_bits`), physical execution pipe width (`native_exec_pipe_bits`),
+# double-pumped execution (`double_pumped_avx2`, `double_pumped_avx512`), and microcode traps (`has_fast_bmi2_pdep`).
+# Zero hardcoded arch lists, mcpu names, or ISA classification regexes in Python.
+
+schema_version = 1
+
+[defaults]
+default_profile = "default"
+min_vec_ratio_pct = 50.0
+mca_max_insns = 256
+default_timeout_secs = 180
+
+[profiles]
+default = ["avx2", "avx512", "adl", "spr"]
+all = ["sse4.2", "avx", "avx2", "avx512", "skylake", "adl", "icx", "spr", "gnr"]
+intel_client = ["avx2", "skylake", "adl"]
+intel_server = ["avx512", "icx", "spr", "gnr"]
+amd_client = ["znver1", "znver2", "znver3", "znver4", "znver4_avx2", "znver5", "znver5_mobile"]
+amd_server = ["znver2", "znver3", "znver4", "znver5"]
+# Cross-vendor client/server profiles (AMD Ryzen 7000/8000G/9000 client CPUs support AVX-512; Intel client stops at AVX2).
+client = ["avx2", "skylake", "adl", "znver3", "znver4", "znver5"]
+server = ["avx512", "icx", "spr", "gnr", "znver4", "znver5"]
+amd = ["znver1", "znver2", "znver3", "znver4", "znver4_avx2", "znver5", "znver5_mobile"]
+amd_avx2 = ["znver1", "znver2", "znver3", "znver4_avx2"]
+amd_avx512 = ["znver4", "znver5", "znver5_mobile"]
+all_x86 = ["avx2", "avx512", "adl", "spr", "gnr", "znver1", "znver2", "znver3", "znver4", "znver4_avx2", "znver5", "znver5_mobile"]
+
+[disasm_patterns]
+func_header = "^[0-9a-fA-F]+\\s+<([^>]+)>:"
+insn_line = "^\\s*[0-9a-fA-F]+:\\s+(?:[0-9a-fA-F]{2}\\s+)+([a-zA-Z][a-zA-Z0-9_.]*)\\s*(.*)$"
+stack_sub_rsp = "^sub\\s+rsp\\s*,\\s*(0x[0-9a-fA-F]+|\\d+)"
+stack_spill_op = "^v?mov[a-z0-9]*\\s+.*\\[rsp\\b"
+gather_scatter_op = "^v?p?(?:gather|scatter)[a-z0-9]*$"
+div_sqrt_op = "^v?(?:div|sqrt|rcp|rsqrt)[sp][sd]$"
+vnni_op = "^vpdp(?:busd|busds|wssd|wssds|bssd|bsud|buud)$"
+bf16_dp_op = "^vdpbf16ps$"
+s8_widen_dot_op = "^vpmov[sz]xb[wd]$"
+bmi2_pdep_pext_op = "^p(?:dep|ext)$"
+scalar_libm_call_op = "(?:^call\\s+.*|R_X86_64_[A-Z0-9_]+\\s+)\\b(?:expf?|exp2f?|logf?|log2f?|powf?|tanhf?|sinf?|cosf?|erff?)(?:@plt|-0x[0-9a-fA-F]+|\\b)"
+nt_store_op = "^v?movnt[a-z0-9]*$"
+scalar_fp_op = "^v?(?:add|sub|mul|div|sqrt|fmadd|fmsub|fnmadd|fnmsub|max|min|mov)[0-9]*s[sd]$"
+vec_fp_int_op = "^v?(?:p|add|sub|mul|fmadd|fmsub|fnmadd|fnmsub|mov|max|min|dp)[a-z0-9]*(?:p[sd]|b|w|d|q|dq|dqu|dqa)$"
+zmm_cross_lane_op = "^v(?:perm[a-z0-9]*|shuf[if][0-9]+x[0-9]+|extract[if][0-9]+x[0-9]+|insert[if][0-9]+x[0-9]+|align[dq]|compress[a-z0-9]*|expand[a-z0-9]*)$"
+zmm_hi16_reg = "\\bzmm(?:1[6-9]|2\\d|3[01])\\b"
+
+# ---- Intel x86_64 rungs ----
+
+[rungs."sse4.2"]
+vendor = "intel"
+opencl_aot_march = "sse4.2"
+cpp_march = "nehalem"
+cpp_extra_flags = []
+llvm_mca_mcpu = "nehalem"
+max_vec_bits = 128
+native_exec_pipe_bits = 128
+double_pumped_avx2 = false
+double_pumped_avx512 = false
+has_fast_bmi2_pdep = false
+has_vnni = false
+has_bf16 = false
+has_amx = false
+fma_ports = 1
+
+[rungs.avx]
+vendor = "intel"
+opencl_aot_march = "avx"
+cpp_march = "sandybridge"
+cpp_extra_flags = []
+llvm_mca_mcpu = "sandybridge"
+max_vec_bits = 256
+native_exec_pipe_bits = 256
+double_pumped_avx2 = false
+double_pumped_avx512 = false
+has_fast_bmi2_pdep = false
+has_vnni = false
+has_bf16 = false
+has_amx = false
+fma_ports = 1
+
+[rungs.avx2]
+vendor = "intel"
+opencl_aot_march = "avx2"
+cpp_march = "haswell"
+cpp_extra_flags = []
+llvm_mca_mcpu = "haswell"
+max_vec_bits = 256
+native_exec_pipe_bits = 256
+double_pumped_avx2 = false
+double_pumped_avx512 = false
+has_fast_bmi2_pdep = true
+has_vnni = false
+has_bf16 = false
+has_amx = false
+fma_ports = 2
+
+[rungs.avx512]
+vendor = "intel"
+opencl_aot_march = "avx512"
+cpp_march = "skylake-avx512"
+cpp_extra_flags = []
+llvm_mca_mcpu = "skylake-avx512"
+max_vec_bits = 512
+native_exec_pipe_bits = 512
+double_pumped_avx2 = false
+double_pumped_avx512 = false
+has_fast_bmi2_pdep = true
+has_vnni = false
+has_bf16 = false
+has_amx = false
+fma_ports = 2
+
+[rungs.skylake]
+vendor = "intel"
+opencl_aot_march = "skl"
+cpp_march = "skylake"
+cpp_extra_flags = []
+llvm_mca_mcpu = "skylake"
+max_vec_bits = 256
+native_exec_pipe_bits = 256
+double_pumped_avx2 = false
+double_pumped_avx512 = false
+has_fast_bmi2_pdep = true
+has_vnni = false
+has_bf16 = false
+has_amx = false
+fma_ports = 2
+
+[rungs.adl]
+vendor = "intel"
+opencl_aot_march = "adl"
+cpp_march = "alderlake"
+cpp_extra_flags = []
+llvm_mca_mcpu = "alderlake"
+max_vec_bits = 256
+native_exec_pipe_bits = 256
+double_pumped_avx2 = false
+double_pumped_avx512 = false
+has_fast_bmi2_pdep = true
+has_vnni = true
+has_bf16 = false
+has_amx = false
+fma_ports = 2
+
+[rungs.icx]
+vendor = "intel"
+opencl_aot_march = "icx"
+cpp_march = "icelake-server"
+cpp_extra_flags = []
+llvm_mca_mcpu = "icelake-server"
+max_vec_bits = 512
+native_exec_pipe_bits = 512
+double_pumped_avx2 = false
+double_pumped_avx512 = false
+has_fast_bmi2_pdep = true
+has_vnni = true
+has_bf16 = false
+has_amx = false
+fma_ports = 2
+
+[rungs.spr]
+vendor = "intel"
+opencl_aot_march = "spr"
+cpp_march = "sapphirerapids"
+cpp_extra_flags = []
+llvm_mca_mcpu = "sapphirerapids"
+max_vec_bits = 512
+native_exec_pipe_bits = 512
+double_pumped_avx2 = false
+double_pumped_avx512 = false
+has_fast_bmi2_pdep = true
+has_vnni = true
+has_bf16 = true
+has_amx = true
+fma_ports = 2
+
+[rungs.gnr]
+vendor = "intel"
+opencl_aot_march = "gnr"
+cpp_march = "graniterapids"
+cpp_extra_flags = []
+llvm_mca_mcpu = "graniterapids"
+max_vec_bits = 512
+native_exec_pipe_bits = 512
+double_pumped_avx2 = false
+double_pumped_avx512 = false
+has_fast_bmi2_pdep = true
+has_vnni = true
+has_bf16 = true
+has_amx = true
+fma_ports = 2
+
+# ---- AMD Zen x86_64 rungs (AVX2 & double-pumped vs full-width AVX-512) ----
+
+[rungs.znver1]
+vendor = "amd"
+opencl_aot_march = "avx2"
+cpp_march = "znver1"
+cpp_extra_flags = []
+llvm_mca_mcpu = "znver1"
+max_vec_bits = 256
+native_exec_pipe_bits = 128
+double_pumped_avx2 = true
+double_pumped_avx512 = false
+has_fast_bmi2_pdep = false
+has_vnni = false
+has_bf16 = false
+has_amx = false
+fma_ports = 2
+
+[rungs.znver2]
+vendor = "amd"
+opencl_aot_march = "avx2"
+cpp_march = "znver2"
+cpp_extra_flags = []
+llvm_mca_mcpu = "znver2"
+max_vec_bits = 256
+native_exec_pipe_bits = 256
+double_pumped_avx2 = false
+double_pumped_avx512 = false
+has_fast_bmi2_pdep = false
+has_vnni = false
+has_bf16 = false
+has_amx = false
+fma_ports = 2
+
+[rungs.znver3]
+vendor = "amd"
+opencl_aot_march = "avx2"
+cpp_march = "znver3"
+cpp_extra_flags = []
+llvm_mca_mcpu = "znver3"
+max_vec_bits = 256
+native_exec_pipe_bits = 256
+double_pumped_avx2 = false
+double_pumped_avx512 = false
+has_fast_bmi2_pdep = true
+has_vnni = false
+has_bf16 = false
+has_amx = false
+fma_ports = 2
+
+[rungs.znver4]
+vendor = "amd"
+opencl_aot_march = "avx512"
+cpp_march = "znver4"
+cpp_extra_flags = []
+llvm_mca_mcpu = "znver4"
+max_vec_bits = 512
+native_exec_pipe_bits = 256
+double_pumped_avx2 = false
+double_pumped_avx512 = true
+has_fast_bmi2_pdep = true
+has_vnni = true
+has_bf16 = true
+has_amx = false
+fma_ports = 2
+
+[rungs.znver4_avx2]
+vendor = "amd"
+opencl_aot_march = "avx2"
+cpp_march = "znver4"
+cpp_extra_flags = ["-mprefer-vector-width=256", "-mno-avx512f"]
+llvm_mca_mcpu = "znver4"
+max_vec_bits = 256
+native_exec_pipe_bits = 256
+double_pumped_avx2 = false
+double_pumped_avx512 = false
+has_fast_bmi2_pdep = true
+has_vnni = false
+has_bf16 = false
+has_amx = false
+fma_ports = 2
+
+[rungs.znver5]
+vendor = "amd"
+opencl_aot_march = "avx512"
+cpp_march = "znver5"
+cpp_extra_flags = ["-mprefer-vector-width=512"]
+llvm_mca_mcpu = "znver5"
+max_vec_bits = 512
+native_exec_pipe_bits = 512
+double_pumped_avx2 = false
+double_pumped_avx512 = false
+has_fast_bmi2_pdep = true
+has_vnni = true
+has_bf16 = true
+has_amx = false
+fma_ports = 2
+
+[rungs.znver5_mobile]
+vendor = "amd"
+opencl_aot_march = "avx512"
+cpp_march = "znver5"
+cpp_extra_flags = []
+llvm_mca_mcpu = "znver5"
+max_vec_bits = 512
+native_exec_pipe_bits = 256
+double_pumped_avx2 = false
+double_pumped_avx512 = true
+has_fast_bmi2_pdep = true
+has_vnni = true
+has_bf16 = true
+has_amx = false
+fma_ports = 2
