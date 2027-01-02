@@ -1,0 +1,28 @@
+# Declarative SSoT for skill-managed Docker images, labels, and reuse modes (`docker_tool.py`).
+
+schema_version = 1
+
+[defaults]
+managed_label_key = "gpu_triage.managed"
+valid_reuse_modes = ["pool", "session", "none"]
+default_build_timeout_secs = 1200
+default_exec_timeout_secs = 300
+default_cuobjdump_timeout_secs = 120
+
+[images.faial]
+target = "faial"
+dockerfile = "Dockerfile.faial"
+extra_hash_paths = ["faial_shims"]
+description = "Patched Faial static DRF/BC/UA/Sync analyzer + official tree-sitter CLI (tree-sitter-cuda) with CUDA 12.x/13.x shims"
+
+[images."cuda-legacy"]
+target = "cuda-legacy"
+dockerfile = "Dockerfile.cuda-legacy"
+extra_hash_paths = []
+description = "Minimal CUDA 12.4 nvcc + cuobjdump compiler for legacy SM targets (sm_61, sm_70)"
+
+[images."cuda-modern"]
+target = "cuda-modern"
+dockerfile = "Dockerfile.cuda-modern"
+extra_hash_paths = []
+description = "Minimal modern CUDA nvcc + cuobjdump compiler (--docker-modern or nvcc-less hosts)"

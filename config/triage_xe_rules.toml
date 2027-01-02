@@ -1,0 +1,342 @@
+# Declarative SSoT for Intel Xe audit-to-manifest finding rules (`triage_manifest.py`).
+
+schema_version = 1
+
+[[xe_isa_findings]]
+audit_key = "xe_dg2_block2d_errors"
+category = "AUDIT_XE_DG2_BLOCK2D_HANG"
+severity = "HIGH"
+evidence_key = "kernels"
+title_template = "Alchemist DG2 unsupported load_block2d/store_block2d.ugm (IGC 26.44 compiles ESIMD lsc_load_2d silently and hangs DG2 CCS0 Engine reset!) in {n} kernel(s): {sample}"
+
+[[xe_isa_findings]]
+audit_key = "xe_slm_d16_warnings"
+category = "AUDIT_XE_SLM_NARROW_D16"
+severity = "MEDIUM"
+evidence_key = "kernels"
+title_template = "Intel Xe narrow 16-bit SLM ops (load.slm.d16/store.slm.d16; pack uint/uint4) in {n} kernel(s): {sample}"
+
+[[xe_isa_findings]]
+audit_key = "xe_xmx_d32x8t_slm_warnings"
+category = "AUDIT_XE_XMX_D32X8T_SLM"
+severity = "MEDIUM"
+evidence_key = "kernels"
+title_template = "Intel Xe1 XMX narrow load.slm.d32x8t (non-VNNI B-tile stride padding; pack VNNI-tile for d32x32t +14.3%) in {n} kernel(s): {sample}"
+
+[[xe_isa_findings]]
+audit_key = "xe_store_ugm_wt_uc_warnings"
+category = "AUDIT_XE_STORE_UGM_WT_UC"
+severity = "HIGH"
+evidence_key = "kernels"
+title_template = "Intel Xe1 store.ugm.{{wt,uc}}.uc breaks write-combining (71-72 vs 236 GB/s wb.wb, 3.3x slower) in {n} kernel(s): {sample}"
+
+[[xe_isa_findings]]
+audit_key = "xe_fence_ugm_evict_warnings"
+category = "AUDIT_XE_FENCE_UGM_EVICT"
+severity = "MEDIUM"
+evidence_key = "kernels"
+title_template = "Intel Xe1 global cache flush fence.ugm.{{evict,invalidate}} (+45 us/launch) in {n} kernel(s): {sample}"
+
+[[xe_isa_findings]]
+audit_key = "xe_ieee_div_slowpath_warnings"
+category = "AUDIT_XE_IEEE_DIV_SLOWPATH"
+severity = "MEDIUM"
+evidence_key = "kernels"
+title_template = "Intel Xe1 IEEE FP32 division slowpath (0x64000000:ud + math.inv, 2.48x slower than native_divide) in {n} kernel(s): {sample}"
+
+[[xe_isa_findings]]
+audit_key = "xe_indirect_grf_warnings"
+category = "AUDIT_XE_INDIRECT_GRF_ARRAY"
+severity = "HIGH"
+evidence_key = "kernels"
+title_template = "Intel Xe1 IGC indirect GRF array indexing (r[a0.*], 5.9-7.2x slower even with spill_size=0; use full #pragma unroll) in {n} kernel(s): {sample}"
+
+[[xe_isa_findings]]
+audit_key = "xe_low_rcount_dpas_warnings"
+category = "AUDIT_XE_LOW_RCOUNT_DPAS"
+severity = "HIGH"
+evidence_key = "kernels"
+title_template = "Intel Xe low repeat-count dpas.8x1/8x2 (wastes systolic depth & risks IGC 26.44 Atomic-chain hangs; use dpas.8x8/dpasw.8x8) in {n} kernel(s): {sample}"
+
+[[xe_isa_findings]]
+audit_key = "xe_xmx_scalar_slm_warnings"
+category = "AUDIT_XE_XMX_SCALAR_SLM"
+severity = "MEDIUM"
+evidence_key = "kernels"
+title_template = "Intel Xe XMX kernel emits >=8 scalar load.slm.d32 reads (replace with intel_sub_group_block_read4/8 -> load.slm.d32x32t for 4-5.3x fewer SLM sends) in {n} kernel(s): {sample}"
+
+[[xe_isa_findings]]
+audit_key = "xe_dpas_spill_try_dpasw_warnings"
+category = "AUDIT_XE_DPAS_SPILL_TRY_DPASW"
+severity = "HIGH"
+evidence_key = "kernels"
+title_template = "128-GRF XMX dpas kernel spills to scratch without using dpasw (switch to split_matrix_mad -> 0 B spill, +10.8% on 4x2 tiles while keeping 8 thr/EU & free <=8-FMA co-issue) in {n} kernel(s): {sample}"
+
+[[xe_isa_findings]]
+audit_key = "xe_dummy_dpas_bloat_warnings"
+category = "AUDIT_XE_DUMMY_DPAS_BLOAT"
+severity = "HIGH"
+evidence_key = "kernels"
+title_template = "Xe1 IGC 26.44 phantom self-referencing `dpas.8x8 rX null rX rX` bloat (>=2 dummy ops = -17..21% XMX throughput; transpose to narrow-A or use 2x2 tiles) in {n} kernel(s): {sample}"
+
+[[xe_isa_findings]]
+audit_key = "xe_asymmetric_wide_a_dpas_warnings"
+category = "AUDIT_XE_ASYMMETRIC_WIDE_A_DPAS"
+severity = "MEDIUM"
+evidence_key = "kernels"
+title_template = "Xe1 SIMD8 asymmetric dpas places wider operand in A (i8_i4/i8_i2/i4_i2 -> 20% phantom bloat & 4x2 spills; transpose C^T = B^T x A^T to i4_i8/i2_i8/i2_i4 for +15..26%) in {n} kernel(s): {sample}"
+
+[[xe_isa_findings]]
+audit_key = "xe_xmx_sfu_clash_warnings"
+category = "AUDIT_XE_XMX_SFU_COISSUE_CLASH"
+severity = "HIGH"
+evidence_key = "kernels"
+title_template = "Xe1 XMX kernel interleaves >=4 math.* SFU ops with >=8 dpas (+32..45% slowdown even at 1x SFU/dpasw; use FP32 mad polynomials or bfe/TMU) in {n} kernel(s): {sample}"
+
+[[xe_isa_findings]]
+audit_key = "xe_dpas_int_scale_mach_warnings"
+category = "AUDIT_XE_DPAS_INT_SCALE_MACH"
+severity = "HIGH"
+evidence_key = "kernels"
+title_template = "Xe1 XMX kernel emits >=8 emulated 32x32 mach ops alongside dpas (CUDA int16 scale fold / mad24 crashes 5.35-10.64x on IGC 26.44; use convert_float8(c) * sc) in {n} kernel(s): {sample}"
+
+[[xe_isa_findings]]
+audit_key = "xe_atomic_cas_warnings"
+category = "AUDIT_XE_ATOMIC_CAS_LOOP"
+severity = "HIGH"
+evidence_key = "kernels"
+title_template = "Intel Xe1 software CAS atomic loop (atomic_icas.ugm/slm, 4.1-297x slower than hardware non-FTZ atomic_fadd.ugm) in {n} kernel(s): {sample}"
+
+[[xe_isa_findings]]
+audit_key = "xe_scalar_ugm_warnings"
+category = "AUDIT_XE_SCALAR_UGM_BYTE_D16"
+severity = "MEDIUM"
+evidence_key = "kernels"
+title_template = "Intel Xe1 byte/16-bit global LSC loads/stores (load/store.ugm.d8u32/d16u32, 3.1-11.3x slower than uint4) in {n} kernel(s): {sample}"
+
+[[xe_isa_findings]]
+audit_key = "xe_slm_pow2_cliff_warnings"
+category = "AUDIT_XE_SLM_POW2_CLIFF"
+severity = "MEDIUM"
+evidence_key = "kernels"
+title_template = "Intel Xe1 DG2 power-of-2 SLM rounding cliff (8/16/32 KiB overhang halves WGs/Xe-core; >32 KiB drops to 1 WG/XC) in {n} kernel(s): {sample}"
+
+[[xe_isa_findings]]
+audit_key = "xe_int32_mul_emul_warnings"
+category = "AUDIT_XE_INT32_MUL_EMUL"
+severity = "MEDIUM"
+evidence_key = "kernels"
+title_template = "Intel Xe1 emulated 32x32 INT32 multiply (`mach` via acc0, 4.9 vs 23.5 TOPS INT16) in {n} kernel(s): {sample}"
+
+[[xe_isa_findings]]
+audit_key = "xe_dp4a_without_dpas_warnings"
+category = "AUDIT_XE_DP4A_TRAP"
+severity = "HIGH"
+evidence_key = "kernels"
+title_template = "Intel Xe1 XVE dp4a without XMX dpas (5.7-17.5 TOPS vs 174-349 TOPS XMX) in {n} kernel(s): {sample}"
+
+[[xe_isa_findings]]
+audit_key = "xe_swsb_stall_warnings"
+category = "AUDIT_XE_SWSB_STALL"
+severity = "MEDIUM"
+evidence_key = "kernels"
+title_template = "High Intel Xe SWSB stall/drain density (sync.nop >=18% or sync.allrd/allwr >=16) in {n} kernel(s): {sample}"
+
+[[xe_isa_findings]]
+audit_key = "xe_usm_shared_warnings"
+category = "AUDIT_XE_USM_SHARED"
+severity = "MEDIUM"
+evidence_key = "hits"
+title_template = "USM malloc_shared detected ({n} site(s); triggers page-fault migration stalls — prefer malloc_device + zexDriverImportExternalPointer)"
+
+[[xe_source_trap_findings]]
+code = "HOST_SYSTEM_ATOMIC_RMW"
+category = "AUDIT_XE_HOST_ATOMIC_RMW"
+severity = "HIGH"
+title_template = "Intel Xe1 host system-scope atomic RMW trap ({n} site(s); IGC emits atomic_or.ugm -> GPU HANG without PCIe AtomicOps): {loc}"
+
+[[xe_source_trap_findings]]
+code = "HOST_USM_2U_BIAS_UNCACHED"
+category = "AUDIT_XE_HOST_USM_2U_POISON"
+severity = "HIGH"
+title_template = "Intel Xe1 xe KMD host USM flags=2u (BIAS_UNCACHED) sticky CCS0 poison ({n} site(s); 11-32x slowdown even read-only -> use flags=0u + ev_both): {loc}"
+
+[[xe_source_trap_findings]]
+code = "SPLIT_BARRIER_EARLY_RETURN"
+category = "AUDIT_XE_SPLIT_BARRIER_RETURN"
+severity = "HIGH"
+title_template = "Intel Xe1 IGC 26.44 early return/continue before split_work_group_barrier ({n} site(s); silent corruption or GPU hang RC=124): {loc}"
+
+[[xe_source_trap_findings]]
+code = "UR_L0_IMM_CL_DISABLED"
+category = "AUDIT_XE_IMM_CL_DISABLED"
+severity = "HIGH"
+title_template = "UR_L0_USE_IMMEDIATE_COMMANDLISTS=0 disables L0 immediate command lists ({n} site(s); causes 80K+ EventReset / >500 ms host overhead): {loc}"
+
+[[xe_source_trap_findings]]
+code = "UNORDERED_CL_HAZARD"
+category = "AUDIT_XE_UNORDERED_CL"
+severity = "MEDIUM"
+title_template = "Intel Xe unordered/relaxed-ordering command list ({n} site(s); 0% inter-launch CCS0 overlap and breaks speculative drafter acceptance): {loc}"
+
+[[xe_source_trap_findings]]
+code = "STATIC_SHARED_USM_HANDLE"
+category = "AUDIT_XE_STATIC_SHARED_USM"
+severity = "HIGH"
+title_template = "Intel Xe mutable static USM/CL handle shared across concurrent queues ({n} site(s); up to 99% async clobber rate -> use per-stream owned slots): {loc}"
+
+[[xe_source_trap_findings]]
+code = "ROPE_UNREDUCED_NATIVE_TRIG"
+category = "AUDIT_XE_ROPE_NATIVE_TRIG"
+severity = "HIGH"
+title_template = "Intel Xe unreduced native_sin/cos on RoPE angle ({n} site(s); 0.350 error at 1e6 rad + compile-fold divergence -> use 3-limb FP32 Cody-Waite 2*pi): {loc}"
+
+[[xe_source_trap_findings]]
+code = "OPENCL_XMX_MISSING_REQD_SG"
+category = "AUDIT_XE_OPENCL_XMX_REQD_SG"
+severity = "HIGH"
+title_template = "OpenCL XMX kernel omits intel_reqd_sub_group_size(8|16) ({n} site(s); IGC picks SIMD16/32 and breaks subgroup lane layout): {loc}"
+
+[[xe_source_trap_findings]]
+code = "OPENCL_XMX_A_TYPE_MISMATCH"
+category = "AUDIT_XE_OPENCL_XMX_A_TYPE"
+severity = "HIGH"
+title_template = "OpenCL XMX A-operand type mismatches subgroup width ({n} site(s); compiles cleanly yet silently emits dpas=0 -> int* for Xe1 SIMD8, short* for Xe2 SIMD16): {loc}"
+
+[[xe_source_trap_findings]]
+code = "OPENCL_BLOCK_READ_UC_MISALIGN"
+category = "AUDIT_XE_OPENCL_BLOCK_READ_UC_MISALIGN"
+severity = "HIGH"
+title_template = "OpenCL intel_sub_group_block_read_uc* with unverified byte offset ({n} site(s); Xe1 load.ugm.d32x32t silently truncates ptr & ~3 on off_b=1,2,3): {loc}"
+
+[[xe_source_trap_findings]]
+code = "L0_EVENT_POOL_IN_LOOP"
+category = "AUDIT_XE_EVENT_POOL_IN_LOOP"
+severity = "HIGH"
+title_template = "Level Zero zeEventPoolCreate inside hot loop ({n} site(s); ~228 us/launch = 110x slower than nullptr/counter-based events): {loc}"
+
+[[xe_source_trap_findings]]
+code = "OPENCL_XMX_UNSUPPORTED_ARCH_OP"
+category = "AUDIT_XE_OPENCL_XMX_ARCH_OP"
+severity = "HIGH"
+title_template = "OpenCL XMX op unsupported on target subgroup arch ({n} site(s); tf32/fp8/fp4 require Xe2 SIMD16, split_matrix_mad/dpasw is Xe1 SIMD8 only): {loc}"
+
+[[xe_source_trap_findings]]
+code = "OPENCL_ABS_DIFF_UCHAR4_SCALARIZED"
+category = "AUDIT_XE_ABS_DIFF_UCHAR4"
+severity = "MEDIUM"
+title_template = "OpenCL abs_diff(uchar4) scalarized by IGC 26.44 to ~40 ops ({n} site(s); 53.15 cyc/SIMD16 = 11.7x slower than native bfe/dp4a): {loc}"
+
+[[xe_source_trap_findings]]
+code = "L0_CACHE_CONFIG_NOOP_DG2"
+category = "AUDIT_XE_CACHE_CONFIG_NOOP"
+severity = "MEDIUM"
+title_template = "zeKernelSetCacheConfig is a silent 1.000x no-op on DG2 ({n} site(s); L1/SLM split is fixed from static slm_size): {loc}"
+
+[[xe_source_trap_findings]]
+code = "CCS_NOOP_I915"
+category = "AUDIT_XE_CCS_NOOP_DG2"
+severity = "MEDIUM"
+title_template = "ZE_MEMORY_COMPRESSION_HINTS_EXT_FLAG_COMPRESSED is a silent 0.996-1.000x no-op on DG2 i915 & xe KMD 7.0 ({n} site(s)): {loc}"
+
+[[xe_source_trap_findings]]
+code = "L0_GRAPH_CREATE_UNSUPPORTED_DG2"
+category = "AUDIT_XE_GRAPH_CREATE_UNSUPPORTED"
+severity = "HIGH"
+title_template = "zeGraphCreateExt fails with 0x78000004 on DG2 L0 26.44 ({n} site(s); use CLOSED_REPLAY_CL 1.13 us/launch or MUTABLE_CL 1.45 us/launch): {loc}"
+
+[[xe_source_trap_findings]]
+code = "L0_EVENT_POOL_KERNEL_TIMESTAMP"
+category = "AUDIT_XE_EVENT_POOL_KERNEL_TIMESTAMP"
+severity = "MEDIUM"
+title_template = "ZE_EVENT_POOL_FLAG_KERNEL_TIMESTAMP adds +45% host launch tax ({n} site(s); 5.85 vs 4.03 us -> use counter-based events or CS WaitOnMemory): {loc}"
+
+[[xe_source_trap_findings]]
+code = "L0_ZEX_WAIT_MEM_MISSING_HOST_SCOPE"
+category = "AUDIT_XE_ZEX_MEM_MISSING_HOST_SCOPE"
+severity = "HIGH"
+title_template = "zexCommandListAppendWaitOnMemory/WriteToMemory missing ZEX_MEM_ACTION_SCOPE_FLAG_HOST (1<<2) ({n} site(s); skips GPU L3 invalidation on flags=0u host USM): {loc}"
+
+[[xe_source_trap_findings]]
+code = "OPENCL_XMX_UNSIGNED_ACC_TYPE"
+category = "AUDIT_XE_OPENCL_XMX_UNSIGNED_ACC"
+severity = "HIGH"
+title_template = "OpenCL XMX integer matrix_mad passed unsigned uint* accumulator ({n} site(s); OpenCL requires signed int* accumulator even for u8/u4/u2): {loc}"
+
+[[xe_source_trap_findings]]
+code = "OPENCL_TANH_SILU_SLOWPATH"
+category = "AUDIT_XE_TANH_SILU_SLOWPATH"
+severity = "HIGH"
+title_template = "OpenCL tanh() in hot kernel on Xe1 ({n} site(s); 890 insts / 56 math.* = 7.01x slower than native_exp2 + native_recip): {loc}"
+
+[[xe_source_trap_findings]]
+code = "OPENCL_GENERIC_PTR_SLM_STRIP"
+category = "AUDIT_XE_GENERIC_PTR_SLM"
+severity = "MEDIUM"
+title_template = "OpenCL __local SLM buffer assigned to generic pointer ({n} site(s); emits runtime SLM/UGM tag branch = 1.92x slower): {loc}"
+
+[[xe_source_trap_findings]]
+code = "OPENCL_SHFL_LUT_INDIRECT_GRF"
+category = "AUDIT_XE_SHFL_LUT_INDIRECT"
+severity = "MEDIUM"
+title_template = "Dynamic 16-entry LUT via sub_group_shuffle(val, idx & 15) ({n} site(s); emits r[a0.*] = 2.26x slower than __constant/SLM LUT): {loc}"
+
+[[xe_source_trap_findings]]
+code = "L0_MEM_ADVISE_NOOP_DG2"
+category = "AUDIT_XE_MEM_ADVISE_NOOP"
+severity = "MEDIUM"
+title_template = "zeCommandListAppendMemAdvise is a silent no-op on DG2 xe KMD 7.0 ({n} site(s); Shared USM stays capped at ~200 GB/s -> use zeMemAllocDevice): {loc}"
+
+[[xe_source_trap_findings]]
+code = "L0_ZEX_IMPORT_EU_ZERO_HAZARD"
+category = "AUDIT_XE_ZEX_IMPORT_EU_HAZARD"
+severity = "HIGH"
+title_template = "zexDriverImportExternalPointer on DG2 xe KMD 7.0 ({n} site(s); DMA-only — GPU EU kernels silently read 0x00000000! Use MADV_HUGEPAGE + DMA or zeMemAllocHost(0u) for EU): {loc}"
+
+[[xe_source_trap_findings]]
+code = "L0_ODIRECT_HOST_USM_EFAULT"
+category = "AUDIT_XE_ODIRECT_HOST_USM_EFAULT"
+severity = "HIGH"
+title_template = "O_DIRECT combined with zeMemAllocHost on DG2 xe KMD 7.0 ({n} site(s); fails with errno=14 EFAULT, 0 B read -> use mmap(ANON)+MADV_HUGEPAGE+zexImport zero-copy BCS0 or 4 KiB bounce): {loc}"
+
+[[xe_source_trap_findings]]
+code = "L0_ZEX_IMPORT_MAP_SHARED_RO"
+category = "AUDIT_XE_ZEX_IMPORT_MAP_SHARED_RO"
+severity = "HIGH"
+title_template = "zexDriverImportExternalPointer on MAP_SHARED PROT_READ file mmap ({n} site(s); returns 0x70000002 INVALID_ARGUMENT -> use MAP_PRIVATE PROT_READ|PROT_WRITE or anon MADV_HUGEPAGE): {loc}"
+
+[[xe_source_trap_findings]]
+code = "PLE_MMAP_MADV_NORMAL_AMP"
+category = "AUDIT_XE_MMAP_MADV_NORMAL_AMP"
+severity = "MEDIUM"
+title_template = "File-backed mmap without MADV_RANDOM/MADV_WILLNEED/O_DIRECT ({n} site(s); 27.8x read amplification on 4 KiB indexed loads -> use io_uring O_DIRECT + mlock T1): {loc}"
+
+[[xe_source_trap_findings]]
+code = "L0_VRAM_OVERCOMMIT_UNPINNED"
+category = "AUDIT_XE_VRAM_OVERCOMMIT_UNPINNED"
+severity = "MEDIUM"
+title_template = "DG2 8 GiB VRAM overcommit/eviction path lacks zeContextMakeMemoryResident ({n} site(s); silent 69.4x TTM eviction cliff 378->5.5 GB/s above 7,965 MiB): {loc}"
+
+[[xe_source_trap_findings]]
+code = "ESIMD_L3UC_ON_LARGE_M_REUSE"
+category = "AUDIT_XE_ESIMD_L3UC_REUSE_CLIFF"
+severity = "MEDIUM"
+title_template = "ESIMD cache_hint::uncached (L3UC) with xmx::dpas ({n} site(s); 0% tax at M<=16 yet 2.13-2.81x slowdown at M>=64 -> gate L3UC strictly to M<=16): {loc}"
+
+[[xe_source_trap_findings]]
+code = "OPENCL_LMHEAD_FULL_LOGITS_D2H"
+category = "AUDIT_XE_LMHEAD_LOGITS_D2H"
+severity = "HIGH"
+title_template = "Full LM Head logits copied D2H ({n} site(s); 1.81-2.64x slower at V=245K M=8 -> fuse register/SLM argmax or two-stage W4->W8 on GPU): {loc}"
+
+[[xe_source_trap_findings]]
+code = "L0_PAGED_KV_PER_PAGE_ALLOC"
+category = "AUDIT_XE_PAGED_KV_PER_PAGE_ALLOC"
+severity = "HIGH"
+title_template = "Per-page zeMemAllocDevice inside KV pool loop ({n} site(s); 4.22-4.89x PPGTT/TLB collapse + 4.8-33.7 ms alloc tax -> use one 2 MiB-aligned slab + page_table): {loc}"
+
+[[xe_source_trap_findings]]
+code = "OPENCL_TOPK_D2H_CPU_SORT"
+category = "AUDIT_XE_TOPK_D2H_CPU_SORT"
+severity = "HIGH"
+title_template = "D2H logits + CPU nth_element/partial_sort ({n} site(s); 16.8-97.2x slower than on-GPU Radix1024+Bitonic512 at V=245K K=64, 0 D2H): {loc}"

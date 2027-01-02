@@ -245,7 +245,11 @@ class KbPortabilityAndRoutingMixin:
         scripts_dir = DIAG.parent
         ref_re = re.compile(r"See KB recipe [`'\"]?([a-z0-9][a-z0-9-]{4,})[`'\"]?", re.IGNORECASE)
         inline_count = 0
-        for p in [scripts_dir / "gpu_diag.py", scripts_dir / "agy_triage_guard.py", *sorted((scripts_dir / "gpu_diag_lib").glob("*.py"))]:
+        for p in [
+            scripts_dir / "gpu_diag.py",
+            scripts_dir / "agy_triage_guard.py",
+            *sorted(p for p in (scripts_dir / "gpu_diag_lib").rglob("*.py") if "__pycache__" not in p.parts),
+        ]:
             for ln_no, ln in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
                 for m in ref_re.finditer(ln):
                     rid = m.group(1)
@@ -254,7 +258,11 @@ class KbPortabilityAndRoutingMixin:
         self.assertGreaterEqual(inline_count, 20)
 
         # 2) Every NCU diagnosis pattern routes to non-empty domain-accurate KB recipes
-        ncu_txt = (scripts_dir / "gpu_diag_lib" / "ncu_analyzer.py").read_text(encoding="utf-8")
+        ncu_paths = [
+            scripts_dir / "gpu_diag_lib" / "ncu_analyzer.py",
+            *sorted((scripts_dir / "gpu_diag_lib" / "ncu_analyzer_parts").glob("*.py")),
+        ]
+        ncu_txt = "\n".join(p.read_text(encoding="utf-8") for p in ncu_paths if p.is_file())
         ncu_pats = sorted(set(re.findall(r'"pattern":\s*"([A-Z0-9_]+)"', ncu_txt)))
         self.assertGreaterEqual(len(ncu_pats), 19)
         expected_ncu_exact = {

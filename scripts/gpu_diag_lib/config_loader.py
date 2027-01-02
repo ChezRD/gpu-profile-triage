@@ -27,6 +27,9 @@ REQUIRED_CONFIG_FILES: tuple[str, ...] = (
     "xe/isa_gates.toml",
     "xe/audit_checks.toml",
     "xe/profiler_rules.toml",
+    "kb_signal_pairs.toml",
+    "docker_images.toml",
+    "triage_xe_rules.toml",
 )
 
 
@@ -108,6 +111,18 @@ def load_xe_audit_checks_cfg(config_dir: Path | None = None) -> dict[str, Any]:
 
 def load_xe_profiler_rules_cfg(config_dir: Path | None = None) -> dict[str, Any]:
     return load_config("xe/profiler_rules.toml", config_dir)
+
+
+def load_kb_signal_pairs_cfg(config_dir: Path | None = None) -> dict[str, Any]:
+    return load_config("kb_signal_pairs.toml", config_dir)
+
+
+def load_docker_images_cfg(config_dir: Path | None = None) -> dict[str, Any]:
+    return load_config("docker_images.toml", config_dir)
+
+
+def load_triage_xe_rules_cfg(config_dir: Path | None = None) -> dict[str, Any]:
+    return load_config("triage_xe_rules.toml", config_dir)
 
 
 _C_FIELD_ALIGN: dict[str, tuple[int, int]] = {
@@ -405,6 +420,117 @@ def _validate_xe_configs(xr: dict[str, Any], xg: dict[str, Any], errs: list[str]
             errs.append(f"CONFIG_SSOT_INVALID: `xe/isa_gates.toml` `rules.{rname}` missing `field` or `desc`.")
 
 
+def _validate_extra_skill_configs(
+    skill_dir: Path,
+    loaded: dict[str, dict[str, Any]],
+    errs: list[str],
+) -> None:
+    # 1) kb_signal_pairs.toml
+    kb_sp = loaded["kb_signal_pairs.toml"]
+    if int(kb_sp.get("schema_version") or 0) != 1:
+        errs.append(f"CONFIG_SSOT_INVALID: `kb_signal_pairs.toml` `schema_version` must be 1 (got {kb_sp.get('schema_version')!r}).")
+    bn_groups = (kb_sp.get("bottleneck_aliases") or {}).get("groups") or []
+    if not isinstance(bn_groups, list) or not bn_groups:
+        errs.append("CONFIG_SSOT_INVALID: `kb_signal_pairs.toml` missing or empty `[bottleneck_aliases].groups`.")
+    sigs = kb_sp.get("signals") or {}
+    if not isinstance(sigs, dict) or not sigs:
+        errs.append("CONFIG_SSOT_INVALID: `kb_signal_pairs.toml` missing or empty `[signals]`.")
+    else:
+        for sname, sp in sigs.items():
+            if not isinstance(sp, dict) or (not str(sp.get("anti") or "").strip() and not str(sp.get("win") or "").strip()):
+                errs.append(f"CONFIG_SSOT_INVALID: `kb_signal_pairs.toml` signal `{sname}` must specify non-empty `anti` or `win`.")
+
+    # 2) docker_images.toml
+    dk = loaded["docker_images.toml"]
+    if int(dk.get("schema_version") or 0) != 1:
+        errs.append(f"CONFIG_SSOT_INVALID: `docker_images.toml` `schema_version` must be 1 (got {dk.get('schema_version')!r}).")
+    dk_def = dk.get("defaults") or {}
+    if not str(dk_def.get("managed_label_key") or "").strip():
+        errs.append("CONFIG_SSOT_INVALID: `docker_images.toml` missing `[defaults].managed_label_key`.")
+    if not list(dk_def.get("valid_reuse_modes") or ()):
+        errs.append("CONFIG_SSOT_INVALID: `docker_images.toml` missing `[defaults].valid_reuse_modes`.")
+    dk_imgs = dk.get("images") or {}
+    if not isinstance(dk_imgs, dict) or not dk_imgs:
+        errs.append("CONFIG_SSOT_INVALID: `docker_images.toml` missing or empty `[images]`.")
+    else:
+        docker_dir = skill_dir / "docker"
+        for tname, ispec in dk_imgs.items():
+            df = str((ispec or {}).get("dockerfile") or "").strip()
+            if not df:
+                errs.append(f"CONFIG_SSOT_INVALID: `docker_images.toml` `images.{tname}` missing `dockerfile`.")
+            elif docker_dir.is_dir() and not (docker_dir / df).is_file():
+                errs.append(f"CONFIG_SSOT_INVALID: `docker_images.toml` `images.{tname}` references missing `docker/{df}`.")
+
+    # 3) triage_xe_rules.toml
+    tx = loaded["triage_xe_rules.toml"]
+    if int(tx.get("schema_version") or 0) != 1:
+        errs.append(f"CONFIG_SSOT_INVALID: `triage_xe_rules.toml` `schema_version` must be 1 (got {tx.get('schema_version')!r}).")
+    valid_sevs = {"HIGH", "MEDIUM", "INFO"}
+    isa_f = tx.get("xe_isa_findings") or []
+    if not isinstance(isa_f, list) or not isa_f:
+        errs.append("CONFIG_SSOT_INVALID: `triage_xe_rules.toml` missing or empty `[[xe_isa_findings]]`.")
+    for idx, row in enumerate(isa_f):
+        sev = str((row or {}).get("severity") or "")
+        evk = str((row or {}).get("evidence_key") or "")
+        if sev not in valid_sevs:
+            errs.append(f"CONFIG_SSOT_INVALID: `triage_xe_rules.toml` `xe_isa_findings[{idx}].severity` invalid `{sev}`.")
+        if evk not in ("kernels", "hits"):
+            errs.append(f"CONFIG_SSOT_INVALID: `triage_xe_rules.toml` `xe_isa_findings[{idx}].evidence_key` invalid `{evk}`.")
+        if not str((row or {}).get("audit_key") or "") or not str((row or {}).get("category") or "") or not str((row or {}).get("title_template") or ""):
+            errs.append(f"CONFIG_SSOT_INVALID: `triage_xe_rules.toml` `xe_isa_findings[{idx}]` missing required field.")
+    trap_f = tx.get("xe_source_trap_findings") or []
+    if not isinstance(trap_f, list) or not trap_f:
+        errs.append("CONFIG_SSOT_INVALID: `triage_xe_rules.toml` missing or empty `[[xe_source_trap_findings]]`.")
+    seen_codes: set[str] = set()
+    for idx, row in enumerate(trap_f):
+        code = str((row or {}).get("code") or "")
+        sev = str((row or {}).get("severity") or "")
+        if not code:
+            errs.append(f"CONFIG_SSOT_INVALID: `triage_xe_rules.toml` `xe_source_trap_findings[{idx}]` missing `code`.")
+        elif code in seen_codes:
+            errs.append(f"CONFIG_SSOT_INVALID: `triage_xe_rules.toml` duplicate trap code `{code}`.")
+        else:
+            seen_codes.add(code)
+        if sev not in valid_sevs:
+            errs.append(f"CONFIG_SSOT_INVALID: `triage_xe_rules.toml` `xe_source_trap_findings[{idx}].severity` invalid `{sev}`.")
+
+    # 4) xe/audit_checks.toml
+    xa = loaded["xe/audit_checks.toml"]
+    if int(xa.get("schema_version") or 0) != 1:
+        errs.append(f"CONFIG_SSOT_INVALID: `xe/audit_checks.toml` `schema_version` must be 1 (got {xa.get('schema_version')!r}).")
+    san = xa.get("sanitize") or {}
+    if san.get("error_regex"):
+        try:
+            re.compile(str(san["error_regex"]))
+        except re.error as exc:
+            errs.append(f"CONFIG_SSOT_INVALID: `xe/audit_checks.toml` `sanitize.error_regex` invalid regex: {exc}")
+    seen_isa_ids: set[str] = set()
+    for idx, row in enumerate(xa.get("isa_checks") or ()):
+        cid = str((row or {}).get("id") or "")
+        if not cid or not str((row or {}).get("result_key") or ""):
+            errs.append(f"CONFIG_SSOT_INVALID: `xe/audit_checks.toml` `isa_checks[{idx}]` missing `id` or `result_key`.")
+        elif cid in seen_isa_ids:
+            errs.append(f"CONFIG_SSOT_INVALID: `xe/audit_checks.toml` duplicate `isa_checks.id` `{cid}`.")
+        else:
+            seen_isa_ids.add(cid)
+    for idx, row in enumerate(xa.get("source_traps") or ()):
+        tcode = str((row or {}).get("code") or f"idx_{idx}")
+        for rk in ("line_regex", "line_require_regex", "file_require_regex", "file_require_regex_2", "file_forbid_regex", "context_forbid_regex"):
+            if (row or {}).get(rk):
+                try:
+                    re.compile(str(row[rk]))
+                except re.error as exc:
+                    errs.append(f"CONFIG_SSOT_INVALID: `xe/audit_checks.toml` `source_traps.{tcode}.{rk}` invalid regex: {exc}")
+
+    # 5) xe/profiler_rules.toml
+    xp = loaded["xe/profiler_rules.toml"]
+    if int(xp.get("schema_version") or 0) != 1:
+        errs.append(f"CONFIG_SSOT_INVALID: `xe/profiler_rules.toml` `schema_version` must be 1 (got {xp.get('schema_version')!r}).")
+    for req_sec in ("sysfs", "trace_thresholds", "hotspot_diagnoses"):
+        if not isinstance(xp.get(req_sec), dict) or not xp.get(req_sec):
+            errs.append(f"CONFIG_SSOT_INVALID: `xe/profiler_rules.toml` missing or empty `[{req_sec}]`.")
+
+
 def resolve_prim_tag(tag: str, sm_num: int, wiring_cfg: dict[str, Any] | None = None) -> str:
     """Resolve `@variant` primitive placeholders against `kernel_wiring.toml` `[prim_variants]`."""
     if not tag.startswith("@"):
@@ -455,6 +581,7 @@ def validate_skill_configs(skill_dir: Path) -> list[str]:
     _validate_bundle_roles(br, cd, pp, dn, errs)
     _validate_pipeline_graph(pg, errs)
     _validate_xe_configs(xr, xg, errs)
+    _validate_extra_skill_configs(skill_dir, loaded, errs)
 
     # 0. Hardware pipe model & candidates schema checks
     hp_pipes = hp.get("pipes") or {}
