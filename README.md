@@ -26,7 +26,7 @@ AI agents guess when optimizing CUDA kernels. They misread partial profiler tabl
 - **Clock-locked capture & parsing** — `nsys-capture` and `ncu-capture` lock GPU clocks, translate C++ template names, and derive exact warp-stall `%` on Nsight Compute 2025/2026.
 - **100% coverage gate** — `triage` groups every bottleneck into `F001..F0NN`; `check-coverage` blocks edits until every finding has a numeric disposition.
 - **SASS & Pure-INT auditing** — `audit` and `sass-verify` enforce 0 B stack spills, catch unintended FP32/FP16 global or SMEM materialization, and separate 64-bit pointer `IMAD.WIDE` from scalar math via CFG liveness.
-- **Formal, cross-arch proof & verified codegen** — `faial` proves data-race and bank-conflict freedom in a pooled Docker container; `ptxas-matrix` compiles across `sm_61..sm_121a`; `sanitize` runs all 4 `compute-sanitizer` tools; `codegen` synthesizes and auto-verifies target-SM `gemv`/`norm_quant`/`imma`/`attn_decode`/`moe_route`/`lm_head_screen` kernels from canonical templates.
+- **Formal, cross-arch proof & experimental codegen** — `faial` proves data-race and bank-conflict freedom in a pooled Docker container; `ptxas-matrix` compiles across `sm_61..sm_121a`; `sanitize` runs all 4 `compute-sanitizer` tools; `codegen` *(experimental, under active development)* synthesizes target-SM kernels from templates.
 
 ## How It Works
 
@@ -57,6 +57,7 @@ Real boundaries to know before adopting:
 - **Live profiling needs privileges** — `ncu-capture` and `--clocks` need either `NVreg_RestrictProfilingToAdminUsers=0` (with `--no-sudo`) or passwordless `sudo -n` for `ncu` and `nvidia-smi`. Offline trace parsing and static audits need no privileges.
 - **Docker for formal & legacy checks** — `faial` (DRF/BC/UA) and legacy `sm_61`/`sm_70` `ptxas-matrix` auto-build bundled Docker images on first run and reuse a warm TTL container.
 - **Upstream `faial-cost` limits** — loops with thread-local runtime bounds or some C++20 lambda captures cannot be unrolled symbolically; back up clean `faial --mode drf` with `sass-conflicts` and `sanitize`.
+- **`codegen` is under active development (experimental)** — `gpu_diag.py codegen` (kernel synthesis, multi-rung bundles, requant pipelines, and autotuning) is still WIP and does **not** guarantee satisfactory results, optimality, or production readiness across all ops, codecs, or GPUs. Treat generated output as experimental and verify correctness and performance end-to-end on target hardware.
 
 ---
 
