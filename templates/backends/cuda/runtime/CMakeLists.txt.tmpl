@@ -1,0 +1,149 @@
+cmake_minimum_required(VERSION 3.24)
+project(cg_multirung_bundle LANGUAGES C CXX)
+
+set(CG_SUPPORTED_RUNGS @@ALLOWED_RUNGS@@)
+set(CG_TARGET_RUNG "@@DEFAULT_RUNG@@" CACHE STRING "Target ISA rung (or auto to detect local GPU)")
+set_property(CACHE CG_TARGET_RUNG PROPERTY STRINGS auto ${CG_SUPPORTED_RUNGS})
+option(CG_BUILD_CUDA_TARGETS "Build CUDA kernel and fatbin targets (requires nvcc)" ON)
+
+# Pure-C11 multi-rung / multi-device CUDA Driver API loader (zero nvcc required).
+set(_CG_RT_SRCS
+    "${CMAKE_CURRENT_SOURCE_DIR}/common/cg_runtime_loader.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/common/cg_pipeline_exec.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/common/cg_codec_table.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/common/cg_requant_table.c"
+)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/common/cg_requant_plan.c")
+    list(APPEND _CG_RT_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/common/cg_requant_plan.c")
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/common/cg_moe_mixed_exec.c")
+    list(APPEND _CG_RT_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/common/cg_moe_mixed_exec.c")
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/common/cg_requant_exec.c")
+    list(APPEND _CG_RT_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/common/cg_requant_exec.c")
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/common/cg_cpu_exec_scalar.c")
+    list(APPEND _CG_RT_SRCS
+        "${CMAKE_CURRENT_SOURCE_DIR}/common/cg_cpu_exec_scalar.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/common/cg_cpu_exec_avx2.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/common/cg_cpu_exec_avx512.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/common/cg_cpu_exec_neon.c"
+    )
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        set_source_files_properties(
+            "${CMAKE_CURRENT_SOURCE_DIR}/common/cg_cpu_exec_avx2.c"
+            PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma"
+        )
+        set_source_files_properties(
+            "${CMAKE_CURRENT_SOURCE_DIR}/common/cg_cpu_exec_avx512.c"
+            PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni"
+        )
+    endif()
+endif()
+add_library(cg_runtime SHARED ${_CG_RT_SRCS})
+add_library(cg_runtime_static STATIC ${_CG_RT_SRCS})
+foreach(_cg_rt IN ITEMS cg_runtime cg_runtime_static)
+    target_include_directories(${_cg_rt} PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/common")
+    target_compile_options(${_cg_rt} PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(${_cg_rt} PUBLIC ${CMAKE_DL_LIBS})
+    set_target_properties(${_cg_rt} PROPERTIES
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+        POSITION_INDEPENDENT_CODE ON
+    )
+endforeach()
+set_target_properties(cg_runtime_static PROPERTIES OUTPUT_NAME "cg_runtime")
+
+if(NOT CG_BUILD_CUDA_TARGETS)
+    return()
+endif()
+
+if(CG_TARGET_RUNG STREQUAL "auto")
+    set(CG_TARGET_RUNG "@@DEFAULT_RUNG@@")
+    find_program(_CG_NVIDIA_SMI nvidia-smi)
+    if(_CG_NVIDIA_SMI)
+        execute_process(
+            COMMAND ${_CG_NVIDIA_SMI} --query-gpu=compute_cap --format=csv,noheader
+            OUTPUT_VARIABLE _cg_cc_raw
+            RESULT_VARIABLE _cg_cc_rc
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+        )
+        if(_cg_cc_rc EQUAL 0 AND _cg_cc_raw MATCHES "([0-9]+)\\.([0-9]+)")
+            math(EXPR _cg_sm_int "${CMAKE_MATCH_1} * 10 + ${CMAKE_MATCH_2}")
+@@AUTO_BRANCHES@@
+            endif()
+        endif()
+    endif()
+    message(STATUS "CG_TARGET_RUNG=auto resolved to ${CG_TARGET_RUNG}")
+endif()
+
+list(FIND CG_SUPPORTED_RUNGS "${CG_TARGET_RUNG}" _cg_rung_idx)
+if(_cg_rung_idx EQUAL -1)
+    message(FATAL_ERROR "Unsupported CG_TARGET_RUNG='${CG_TARGET_RUNG}' (supported: ${CG_SUPPORTED_RUNGS})")
+endif()
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/rungs/${CG_TARGET_RUNG}/rung.cmake")
+
+set(CMAKE_CUDA_ARCHITECTURES OFF)
+enable_language(CUDA)
+
+if(CG_RUNG_COMPILER_TRACK STREQUAL "legacy_12_4" AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "13.0")
+    message(FATAL_ERROR "Rung ${CG_TARGET_RUNG} (${CG_RUNG_ANCHOR_SM}) requires legacy CUDA 12.x (got ${CMAKE_CUDA_COMPILER_VERSION}).")
+endif()
+
+add_library(cg_kernels STATIC ${CG_RUNG_SOURCES} "${CMAKE_CURRENT_SOURCE_DIR}/common/cg_launcher.cu")
+target_include_directories(cg_kernels
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/common"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/rungs/${CG_TARGET_RUNG}"
+)
+target_compile_definitions(cg_kernels PUBLIC "${CG_RUNG_DEFINE}=1")
+target_compile_options(cg_kernels PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3;-std=c++20;-arch=${CG_RUNG_ANCHOR_SM}>
+)
+set_target_properties(cg_kernels PROPERTIES
+    CUDA_SEPARABLE_COMPILATION OFF
+    CUDA_ARCHITECTURES OFF
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CUDA_STANDARD 20
+    CUDA_STANDARD_REQUIRED ON
+)
+
+# Optional Driver-API / Rust / Python cubin/fatbin target: `cmake --build <dir> --target cg_fatbins`
+option(CG_FATBIN_WITH_PTX "Emit .fatbin with embedded compute_<sm> PTX alongside cubin for forward compatibility" ON)
+string(REGEX REPLACE "^sm_" "" _cg_arch_num "${CG_RUNG_ANCHOR_SM}")
+set(CG_CUBIN_OUTPUTS)
+foreach(_cg_src IN LISTS CG_RUNG_SOURCES)
+    get_filename_component(_cg_stem "${_cg_src}" NAME_WE)
+    if(CG_FATBIN_WITH_PTX)
+        set(_cg_out "${CMAKE_CURRENT_SOURCE_DIR}/rungs/${CG_TARGET_RUNG}/${_cg_stem}.fatbin")
+        add_custom_command(
+            OUTPUT "${_cg_out}"
+            COMMAND "${CMAKE_CUDA_COMPILER}" -fatbin -O3 -std=c++20
+                "-gencode" "arch=compute_${_cg_arch_num},code=${CG_RUNG_ANCHOR_SM}"
+                "-gencode" "arch=compute_${_cg_arch_num},code=compute_${_cg_arch_num}"
+                "-I${CMAKE_CURRENT_SOURCE_DIR}/common"
+                "-I${CMAKE_CURRENT_SOURCE_DIR}/rungs/${CG_TARGET_RUNG}"
+                "-D${CG_RUNG_DEFINE}=1"
+                "${_cg_src}" -o "${_cg_out}"
+            DEPENDS "${_cg_src}"
+            COMMENT "Compiling ${_cg_stem}.fatbin (cubin+PTX) for ${CG_TARGET_RUNG} (${CG_RUNG_ANCHOR_SM})"
+        )
+    else()
+        set(_cg_out "${CMAKE_CURRENT_SOURCE_DIR}/rungs/${CG_TARGET_RUNG}/${_cg_stem}.cubin")
+        add_custom_command(
+            OUTPUT "${_cg_out}"
+            COMMAND "${CMAKE_CUDA_COMPILER}" -cubin -O3 -std=c++20
+                "-gencode" "arch=compute_${_cg_arch_num},code=${CG_RUNG_ANCHOR_SM}"
+                "-I${CMAKE_CURRENT_SOURCE_DIR}/common"
+                "-I${CMAKE_CURRENT_SOURCE_DIR}/rungs/${CG_TARGET_RUNG}"
+                "-D${CG_RUNG_DEFINE}=1"
+                "${_cg_src}" -o "${_cg_out}"
+            DEPENDS "${_cg_src}"
+            COMMENT "Compiling ${_cg_stem}.cubin for ${CG_TARGET_RUNG} (${CG_RUNG_ANCHOR_SM})"
+        )
+    endif()
+    list(APPEND CG_CUBIN_OUTPUTS "${_cg_out}")
+endforeach()
+add_custom_target(cg_fatbins DEPENDS ${CG_CUBIN_OUTPUTS})

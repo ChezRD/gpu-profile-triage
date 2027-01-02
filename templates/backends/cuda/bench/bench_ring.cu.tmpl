@@ -1,0 +1,525 @@
+// @tmpl:begin ring_poll_ctrl
+
+int main(int argc, char** argv) {
+    bool pf = false; for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], "--plant-fault")) pf = true;
+    constexpr int kCap = 8, kMask = kCap - 1, kMaxM = 64;
+    CgHostGpuRingHeader hHdr{};
+    hHdr.abi_version = CG_RING_ABI_VERSION;
+    hHdr.capacity_mask = kMask;
+    hHdr.telemetry_mask = CG_TELEM_OFF;
+    std::vector<CgRingCmdSlot> hCmds(kCap);
+    CgHostGpuRingHeader* dHdr = nullptr;
+    CgRingCmdSlot *dCmd = nullptr, *dOutCmd = nullptr;
+    CgKvPageXferSlot* dKvXfer = nullptr;
+    int32_t *dM = nullptr, *dExec = nullptr;
+    uint64_t* dCancel = nullptr;
+    uint32_t *dFault = nullptr, *dStatus = nullptr;
+    CG_CK(cudaMalloc(&dHdr, sizeof(CgHostGpuRingHeader)));
+    CG_CK(cudaMalloc(&dCmd, kCap * sizeof(CgRingCmdSlot)));
+    CG_CK(cudaMalloc(&dOutCmd, sizeof(CgRingCmdSlot)));
+    CG_CK(cudaMalloc(&dKvXfer, sizeof(CgKvPageXferSlot)));
+    CG_CK(cudaMalloc(&dM, 4));
+    CG_CK(cudaMalloc(&dExec, 4));
+    CG_CK(cudaMalloc(&dCancel, 8));
+    CG_CK(cudaMalloc(&dFault, 4));
+    CG_CK(cudaMalloc(&dStatus, 4));
+    CG_CK(cudaMemset(dOutCmd, 0, sizeof(CgRingCmdSlot)));
+    CG_CK(cudaMemset(dKvXfer, 0, sizeof(CgKvPageXferSlot)));
+    CG_CK(cudaMemset(dCancel, 0, 8));
+    CG_CK(cudaMemset(dFault, 0, 4));
+    CG_CK(cudaMemset(dStatus, 0, 4));
+
+    constexpr uint64_t kKvDevBase = 0x10000000ULL;
+    constexpr uint64_t kKvHostBase = 0x20000000ULL;
+    struct PollRes { int32_t m; int32_t ex; uint32_t fl; uint32_t st; uint64_t cs; CgRingCmdSlot oc; CgKvPageXferSlot kv; };
+    auto push_and_poll = [&](const CgRingCmdSlot& slot_val, uint64_t idx, uint64_t last_ns, uint32_t wd_us) -> PollRes {
+        hCmds[idx & kMask] = slot_val;
+        hHdr.in_head = idx + 1ULL;
+        CG_CK(cudaMemcpy(dCmd + (idx & kMask), &slot_val, sizeof(CgRingCmdSlot), cudaMemcpyHostToDevice));
+        CG_CK(cudaMemcpy(dHdr, &hHdr, sizeof(CgHostGpuRingHeader), cudaMemcpyHostToDevice));
+        @@P0@@<<<1, @@P1@@>>>(dHdr, dCmd, dOutCmd, dKvXfer, dM, dCancel, dFault, dStatus, dExec, kKvDevBase, kKvHostBase, last_ns, kMaxM, wd_us);
+        CG_CK(cudaGetLastError());
+        CG_CK(cudaDeviceSynchronize());
+        CG_CK(cudaMemcpy(&hHdr, dHdr, sizeof(CgHostGpuRingHeader), cudaMemcpyDeviceToHost));
+        PollRes pr{0, 0, 0u, 0u, 0ULL, {}, {}};
+        CG_CK(cudaMemcpy(&pr.m, dM, 4, cudaMemcpyDeviceToHost));
+        CG_CK(cudaMemcpy(&pr.ex, dExec, 4, cudaMemcpyDeviceToHost));
+        CG_CK(cudaMemcpy(&pr.fl, dFault, 4, cudaMemcpyDeviceToHost));
+        CG_CK(cudaMemcpy(&pr.st, dStatus, 4, cudaMemcpyDeviceToHost));
+        CG_CK(cudaMemcpy(&pr.cs, dCancel, 8, cudaMemcpyDeviceToHost));
+        CG_CK(cudaMemcpy(&pr.oc, dOutCmd, sizeof(CgRingCmdSlot), cudaMemcpyDeviceToHost));
+        CG_CK(cudaMemcpy(&pr.kv, dKvXfer, sizeof(CgKvPageXferSlot), cudaMemcpyDeviceToHost));
+        return pr;
+    };
+
+    bool ok = true;
+    // 1. NOP consumes slot with exec=0, status=OK
+    CgRingCmdSlot c0{}; c0.seq_id = 10ULL; c0.cmd_kind = CG_CMD_NOP; c0.active_m = 0;
+    auto r0 = push_and_poll(c0, 0ULL, 0ULL, 0u);
+    if (r0.m != 0 || r0.ex != 0 || r0.fl != CG_FAULT_NONE || r0.st != CG_STATUS_OK || hHdr.in_tail != 1ULL) ok = false;
+
+    // 2. CANCEL_SEQ records cancelled seq_id, status=CANCELLED, consumes slot
+    CgRingCmdSlot c1{}; c1.seq_id = 42ULL; c1.cmd_kind = CG_CMD_CANCEL_SEQ;
+    auto r1 = push_and_poll(c1, 1ULL, 0ULL, 0u);
+    if (r1.ex != 0 || r1.st != CG_STATUS_CANCELLED || r1.cs != 42ULL || hHdr.in_tail != 2ULL) ok = false;
+
+    // 3. INFER_DECODE dispatches active_m without advancing in_tail
+    CgRingCmdSlot c2{}; c2.seq_id = 77ULL; c2.cmd_kind = CG_CMD_INFER_DECODE; c2.active_m = 4;
+    auto r2 = push_and_poll(c2, 2ULL, 0ULL, 0u);
+    if (r2.m != 4 || r2.ex != 1 || r2.st != CG_STATUS_OK || r2.fl != CG_FAULT_NONE || hHdr.gpu_state != CG_GPU_RUNNING || r2.oc.seq_id != 77ULL) ok = false;
+    hHdr.in_tail = 3ULL;
+
+    // 4. INFER_PREFILL, SPEC_VERIFY (rollback flag), MOE_SLOT_READY, TRAIN_STEP dispatch cleanly
+    CgRingCmdSlot c3{}; c3.seq_id = 78ULL; c3.cmd_kind = CG_CMD_INFER_PREFILL; c3.active_m = 32;
+    auto r3 = push_and_poll(c3, 3ULL, 0ULL, 0u);
+    if (r3.m != 32 || r3.ex != 1 || r3.st != CG_STATUS_OK) ok = false;
+    hHdr.in_tail = 4ULL;
+
+    CgRingCmdSlot c4{}; c4.seq_id = 79ULL; c4.cmd_kind = CG_CMD_SPEC_VERIFY; c4.active_m = 8; c4.flags = 1u;
+    auto r4 = push_and_poll(c4, 4ULL, 0ULL, 0u);
+    if (r4.m != 8 || r4.ex != 1 || r4.st != CG_STATUS_ROLLBACK_KV) ok = false;
+    hHdr.in_tail = 5ULL;
+
+    CgRingCmdSlot c5{}; c5.seq_id = 80ULL; c5.cmd_kind = CG_CMD_MOE_SLOT_READY; c5.active_m = 2;
+    auto r5 = push_and_poll(c5, 5ULL, 0ULL, 0u);
+    if (r5.m != 2 || r5.ex != 1 || r5.st != CG_STATUS_OK) ok = false;
+    hHdr.in_tail = 6ULL;
+
+    CgRingCmdSlot c6{}; c6.seq_id = 81ULL; c6.cmd_kind = CG_CMD_TRAIN_STEP; c6.active_m = 4; c6.lr_f32 = 1e-4f; c6.wd_f32 = 0.01f;
+    auto r6 = push_and_poll(c6, 6ULL, 0ULL, 0u);
+    if (r6.m != 4 || r6.ex != 1 || r6.st != CG_STATUS_OK) ok = false;
+    hHdr.in_tail = 7ULL;
+
+    // 5. INDEXED_PREFILL, KV_PREFETCH_PAGES (NEED_PAGES), KV_EVICT_PAGES (OK) populate CgKvPageXferSlot
+    CgRingCmdSlot c7{}; c7.seq_id = 88ULL; c7.cmd_kind = CG_CMD_INDEXED_PREFILL; c7.active_m = 16; c7.kv_page_base = 12u; c7.payload_offset = 4096ULL;
+    auto r7 = push_and_poll(c7, 7ULL, 0ULL, 0u);
+    if (r7.m != 16 || r7.ex != 1 || r7.st != CG_STATUS_OK || (r7.kv.flags & 4u) == 0u || r7.kv.logical_page_idx != 12u) ok = false;
+    hHdr.in_tail = 8ULL;
+
+    CgRingCmdSlot c8{}; c8.seq_id = 89ULL; c8.cmd_kind = CG_CMD_KV_PREFETCH_PAGES; c8.active_m = 3; c8.kv_page_base = 123u;
+    c8.batch_id = 7; c8.flags = (2u << 16u) | 6u; c8.grad_accum_steps = 8192u; c8.payload_offset = 8192ULL;
+    auto r8 = push_and_poll(c8, 8ULL, 0ULL, 0u);
+    if (r8.ex != 1 || r8.st != CG_STATUS_NEED_PAGES || r8.kv.direction != 0u || r8.kv.logical_page_idx != 123u ||
+        r8.kv.n_pages != 3u || r8.kv.page_bytes != 8192u || r8.kv.layer_id != 7u || r8.kv.kv_codec_id != 6u ||
+        r8.kv.dev_page_ptr != kKvDevBase + 8192ULL || r8.kv.host_pinned_ptr != kKvHostBase + 8192ULL || r8.kv.ready_seq != 9ULL) ok = false;
+    hHdr.in_tail = 9ULL;
+
+    CgRingCmdSlot c9{}; c9.seq_id = 90ULL; c9.cmd_kind = CG_CMD_KV_EVICT_PAGES; c9.active_m = 2; c9.kv_page_base = 55u;
+    c9.grad_accum_steps = 4096u; c9.payload_offset = 4096ULL;
+    auto r9 = push_and_poll(c9, 9ULL, 0ULL, 0u);
+    if (r9.ex != 1 || r9.st != CG_STATUS_OK || r9.kv.direction != 1u || r9.kv.logical_page_idx != 55u || r9.kv.consumed_seq != 10ULL) ok = false;
+    hHdr.in_tail = 10ULL;
+
+    // 6. Unaligned KV page_bytes fails closed with CG_FAULT_OOB_SLOT + CG_STATUS_FAULT + drains in_tail
+    CgRingCmdSlot c10{}; c10.seq_id = 91ULL; c10.cmd_kind = CG_CMD_KV_PREFETCH_PAGES; c10.active_m = 1; c10.grad_accum_steps = 5000u;
+    auto r10 = push_and_poll(c10, 10ULL, 0ULL, 0u);
+    if (r10.ex != 0 || r10.st != CG_STATUS_FAULT || r10.fl != CG_FAULT_OOB_SLOT || hHdr.in_tail != 11ULL) ok = false;
+
+    // 7. RESET_FAULT recovers; NaN lr in TRAIN_STEP latches CG_FAULT_NAN_GRAD
+    CgRingCmdSlot c11{}; c11.seq_id = 92ULL; c11.cmd_kind = CG_CMD_RESET_FAULT;
+    auto r11 = push_and_poll(c11, 11ULL, 0ULL, 0u);
+    if (r11.ex != 0 || r11.fl != CG_FAULT_NONE || r11.st != CG_STATUS_OK || hHdr.in_tail != 12ULL) ok = false;
+
+    CgRingCmdSlot c12{}; c12.seq_id = 93ULL; c12.cmd_kind = CG_CMD_TRAIN_STEP; c12.active_m = 1; c12.lr_f32 = std::nanf("");
+    auto r12 = push_and_poll(c12, 12ULL, 0ULL, 0u);
+    if (r12.ex != 0 || r12.fl != CG_FAULT_NAN_GRAD || r12.st != CG_STATUS_FAULT || hHdr.in_tail != 13ULL) ok = false;
+
+    // 8. Normal command while faulted stays blocked in CG_GPU_FAULT and drains in_tail
+    CgRingCmdSlot c13{}; c13.seq_id = 94ULL; c13.cmd_kind = CG_CMD_INFER_DECODE; c13.active_m = 2;
+    auto r13 = push_and_poll(c13, 13ULL, 0ULL, 0u);
+    if (r13.ex != 0 || r13.fl != CG_FAULT_NAN_GRAD || r13.st != CG_STATUS_FAULT || hHdr.gpu_state != CG_GPU_FAULT || hHdr.in_tail != 14ULL) ok = false;
+
+    // 9. RESET_FAULT -> unknown cmd_kind fails closed -> RESET_FAULT -> SHUTDOWN (EOS)
+    CgRingCmdSlot c14{}; c14.seq_id = 95ULL; c14.cmd_kind = CG_CMD_RESET_FAULT;
+    auto r14 = push_and_poll(c14, 14ULL, 0ULL, 0u);
+    if (r14.fl != CG_FAULT_NONE || hHdr.in_tail != 15ULL) ok = false;
+
+    CgRingCmdSlot c15{}; c15.seq_id = 96ULL; c15.cmd_kind = 199u; c15.active_m = 1;
+    auto r15 = push_and_poll(c15, 15ULL, 0ULL, 0u);
+    if (r15.ex != 0 || r15.fl != CG_FAULT_OOB_SLOT || r15.st != CG_STATUS_FAULT || hHdr.in_tail != 16ULL) ok = false;
+
+    CgRingCmdSlot c16{}; c16.seq_id = 97ULL; c16.cmd_kind = CG_CMD_RESET_FAULT;
+    auto r16 = push_and_poll(c16, 16ULL, 0ULL, 0u);
+    if (r16.fl != CG_FAULT_NONE || hHdr.in_tail != 17ULL) ok = false;
+
+    CgRingCmdSlot c17{}; c17.seq_id = 98ULL; c17.cmd_kind = CG_CMD_SHUTDOWN;
+    auto r17 = push_and_poll(c17, 17ULL, 0ULL, 0u);
+    if (r17.ex != 0 || r17.st != CG_STATUS_EOS || hHdr.gpu_state != CG_GPU_PARKED || hHdr.in_tail != 18ULL) ok = false;
+
+    // 10. stop_flag parks cleanly even when queue is non-empty
+    hHdr.stop_flag = 1u;
+    CgRingCmdSlot c18{}; c18.seq_id = 99ULL; c18.cmd_kind = CG_CMD_INFER_DECODE; c18.active_m = 3;
+    auto r18 = push_and_poll(c18, 18ULL, 0ULL, 0u);
+    if (r18.ex != 0 || hHdr.gpu_state != CG_GPU_PARKED) ok = false;
+    if (pf) ok = false;
+
+    cudaFree(dHdr); cudaFree(dCmd); cudaFree(dOutCmd); cudaFree(dKvXfer); cudaFree(dM); cudaFree(dExec); cudaFree(dCancel); cudaFree(dFault); cudaFree(dStatus);
+    std::printf("PARITY: %s sublayer_l2/ring_poll_ctrl fault=%u state=%u\n", ok ? "PASS" : "FAIL", hHdr.fault_code, hHdr.gpu_state);
+    return ok ? 0 : 2;
+}
+// @tmpl:end ring_poll_ctrl
+
+// @tmpl:begin ring_commit_ctrl
+
+int main(int argc, char** argv) {
+    bool pf = false; for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], "--plant-fault")) pf = true;
+    constexpr int kCap = 8, kMask = kCap - 1, kTelemCap = 8;
+    CgHostGpuRingHeader hHdr{};
+    hHdr.abi_version = CG_RING_ABI_VERSION;
+    hHdr.capacity_mask = kMask;
+    hHdr.telemetry_mask = CG_TELEM_OFF;
+    hHdr.telemetry_cap_mask = kTelemCap - 1;
+    std::vector<uint8_t> hTelemSent(kTelemCap * sizeof(CgTelemetryEvent), 0xA5u);
+    std::vector<uint8_t> hTelemChk(hTelemSent.size(), 0u);
+    int32_t hTok = 1234; float hMa = 1.25f, hMb = 0.5f;
+    uint16_t hEids[4] = {3u, 7u, 1u, 5u};
+    uint16_t hElds[4] = {2u, 1u, 4u, 3u};
+
+    CgHostGpuRingHeader* dHdr = nullptr;
+    CgRingRespSlot* dResp = nullptr;
+    CgTelemetryEvent* dTelem = nullptr;
+    int32_t* dTok = nullptr;
+    float *dMa = nullptr, *dMb = nullptr;
+    uint16_t *dEids = nullptr, *dElds = nullptr;
+    CG_CK(cudaMalloc(&dHdr, sizeof(CgHostGpuRingHeader)));
+    CG_CK(cudaMalloc(&dResp, kCap * sizeof(CgRingRespSlot)));
+    CG_CK(cudaMalloc(&dTelem, hTelemSent.size()));
+    CG_CK(cudaMalloc(&dTok, 4)); CG_CK(cudaMalloc(&dMa, 4)); CG_CK(cudaMalloc(&dMb, 4));
+    CG_CK(cudaMalloc(&dEids, 8)); CG_CK(cudaMalloc(&dElds, 8));
+    CG_CK(cudaMemset(dResp, 0, kCap * sizeof(CgRingRespSlot)));
+    CG_CK(cudaMemcpy(dTelem, hTelemSent.data(), hTelemSent.size(), cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dTok, &hTok, 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dMa, &hMa, 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dMb, &hMb, 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dEids, hEids, 8, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dElds, hElds, 8, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dHdr, &hHdr, sizeof(CgHostGpuRingHeader), cudaMemcpyHostToDevice));
+
+    bool ok = true;
+    // 1. telemetry_mask == 0: strict zero writes to telemetry ring
+    @@P0@@<<<1, @@P1@@>>>(dHdr, dResp, dTelem, dTok, dMa, dMb, dEids, dElds, 11ULL, 4, 9, 4, CG_STATUS_OK, 2);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    CG_CK(cudaMemcpy(&hHdr, dHdr, sizeof(CgHostGpuRingHeader), cudaMemcpyDeviceToHost));
+    CG_CK(cudaMemcpy(hTelemChk.data(), dTelem, hTelemChk.size(), cudaMemcpyDeviceToHost));
+    CgRingRespSlot r0{};
+    CG_CK(cudaMemcpy(&r0, dResp, sizeof(CgRingRespSlot), cudaMemcpyDeviceToHost));
+    if (hHdr.in_tail != 1ULL || hHdr.out_head != 1ULL || hHdr.completed_steps != 1ULL || hHdr.telemetry_head != 0ULL) ok = false;
+    if (r0.seq_id != 11ULL || r0.out_token_id != 1234 || r0.status != CG_STATUS_OK || r0.accept_len != 2u) ok = false;
+    if (std::memcmp(hTelemChk.data(), hTelemSent.data(), hTelemSent.size()) != 0) ok = false;
+
+    // 2. telemetry_mask == CG_TELEM_MOE_EXPERTS: exact expert IDs and loads emitted
+    hHdr.telemetry_mask = CG_TELEM_MOE_EXPERTS;
+    CG_CK(cudaMemcpy(dHdr, &hHdr, sizeof(CgHostGpuRingHeader), cudaMemcpyHostToDevice));
+    @@P2@@<<<1, @@P3@@>>>(dHdr, dResp, dTelem, dTok, dMa, dMb, dEids, dElds, 12ULL, 4, 9, 4, CG_STATUS_EOS, 1);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    CG_CK(cudaMemcpy(&hHdr, dHdr, sizeof(CgHostGpuRingHeader), cudaMemcpyDeviceToHost));
+    CgTelemetryEvent ev{};
+    CG_CK(cudaMemcpy(&ev, dTelem, sizeof(CgTelemetryEvent), cudaMemcpyDeviceToHost));
+    if (hHdr.telemetry_head != 1ULL || ev.event_kind != CG_TELEM_MOE_EXPERTS || ev.layer_id != 9u || ev.top_k_or_fault != 4u) ok = false;
+    for (int i = 0; i < 4; ++i) if (ev.expert_ids[i] != hEids[i] || ev.expert_loads[i] != hElds[i]) ok = false;
+
+    // 3. NaN metric in inference mode -> CG_FAULT_INF_LOGIT
+    float hNaN = std::nanf("");
+    CG_CK(cudaMemcpy(dMa, &hNaN, 4, cudaMemcpyHostToDevice));
+    @@P4@@<<<1, @@P5@@>>>(dHdr, dResp, dTelem, dTok, dMa, dMb, dEids, dElds, 13ULL, 4, 9, 4, CG_STATUS_OK, 1);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    CG_CK(cudaMemcpy(&hHdr, dHdr, sizeof(CgHostGpuRingHeader), cudaMemcpyDeviceToHost));
+    CgRingRespSlot r2{};
+    CG_CK(cudaMemcpy(&r2, dResp + 2, sizeof(CgRingRespSlot), cudaMemcpyDeviceToHost));
+    if (hHdr.fault_code != CG_FAULT_INF_LOGIT || hHdr.gpu_state != CG_GPU_FAULT || r2.status != CG_STATUS_FAULT) ok = false;
+
+    // 4. NaN metric in training mode (mode_flags bit 0) -> CG_FAULT_NAN_GRAD
+    hHdr.fault_code = CG_FAULT_NONE; hHdr.mode_flags = 1u; hHdr.telemetry_mask = CG_TELEM_OFF;
+    CG_CK(cudaMemcpy(dHdr, &hHdr, sizeof(CgHostGpuRingHeader), cudaMemcpyHostToDevice));
+    @@P6@@<<<1, @@P7@@>>>(dHdr, dResp, dTelem, dTok, dMa, dMb, dEids, dElds, 14ULL, 4, 9, 4, CG_STATUS_OK, 1);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    CG_CK(cudaMemcpy(&hHdr, dHdr, sizeof(CgHostGpuRingHeader), cudaMemcpyDeviceToHost));
+    if (hHdr.fault_code != CG_FAULT_NAN_GRAD || hHdr.gpu_state != CG_GPU_FAULT) ok = false;
+    if (pf) ok = false;
+
+    cudaFree(dHdr); cudaFree(dResp); cudaFree(dTelem); cudaFree(dTok); cudaFree(dMa); cudaFree(dMb); cudaFree(dEids); cudaFree(dElds);
+    std::printf("PARITY: %s sublayer_l2/ring_commit_ctrl steps=%llu telem=%llu fault=%u\n",
+        ok ? "PASS" : "FAIL", (unsigned long long)hHdr.completed_steps, (unsigned long long)hHdr.telemetry_head, hHdr.fault_code);
+    return ok ? 0 : 2;
+}
+// @tmpl:end ring_commit_ctrl
+
+// @tmpl:begin moe_vram_ring_stream
+
+__global__ void test_moe_magic_div_kernel(uint32_t* out_q) {
+    if (threadIdx.x != 0u || blockIdx.x != 0u) return;
+    const uint32_t vals[6] = {0u, 1u, 17u, 1023u, 65535u, 238000000u};
+    int idx = 0;
+    for (uint32_t d = 1u; d <= 24u; ++d) {
+        for (int i = 0; i < 6; ++i) {
+            out_q[idx++] = gpu_triage_cg::moe_div_magic_u32(vals[i], d);
+        }
+        out_q[idx++] = gpu_triage_cg::moe_div_magic_u32(d - 1u, d);
+        out_q[idx++] = gpu_triage_cg::moe_div_magic_u32(d, d);
+        out_q[idx++] = gpu_triage_cg::moe_div_magic_u32(d + 1u, d);
+    }
+}
+
+int main(int argc, char** argv) {
+    bool pf = false; for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], "--plant-fault")) pf = true;
+    static_assert(sizeof(gpu_triage_cg::MoeGroupTile) == 160u && alignof(gpu_triage_cg::MoeGroupTile) == 32u);
+    constexpr int T = 4, tk = 2, S = T * tk, D_RING = 4, N = 64, K = 128, nCache = 4;
+    const int sc_stride_el = (N + 7) & ~7;
+    uint64_t rng = 0x2468ACE0BEEF1234ULL;
+    std::vector<int8_t> hX(T * K), hW(size_t(D_RING) * N * K);
+    std::vector<int32_t> hSe = {0, 1, 0, 2, 1, 0, 0, 3};
+    std::vector<int32_t> hSr = {0, 1, 0, 2, 1, 0, 0, 3};
+    std::vector<int32_t> hRes = {0, 1, 1, 0, 1, 0, 1, 1}; // 5/8 >= 50% -> prefetch_ok=1
+    std::vector<uint32_t> hCs = {gpu_triage_cg::MOE_CACHE_FREE, gpu_triage_cg::MOE_CACHE_VALID, gpu_triage_cg::MOE_CACHE_VALID, gpu_triage_cg::MOE_CACHE_FILLING};
+    std::vector<uint64_t> hCls = {1ULL, 50ULL, 10ULL, 2ULL}; // anchor protects 0; victim must be slot 2 (VALID, step=10)
+    std::vector<uint64_t> hMb = {5ULL, 5ULL, 5ULL, 5ULL};
+    std::vector<float> hSa(T, 0.05f), hWs(size_t(D_RING) * sc_stride_el, 0.04f), hRw(S, 0.5f), hO(size_t(S) * N, 0.0f);
+    for (auto& x : hX) x = static_cast<int8_t>((int)(splitmix64(rng) & 63u) - 32);
+    for (auto& x : hW) x = static_cast<int8_t>((int)(splitmix64(rng) & 63u) - 32);
+
+    int8_t *dX = nullptr, *dW = nullptr;
+    int32_t *dSe = nullptr, *dSr = nullptr, *dRes = nullptr, *dT2p = nullptr, *dNg = nullptr, *dVic = nullptr, *dPfOk = nullptr;
+    uint32_t *dCs = nullptr, *dFault = nullptr, *dDivBad = nullptr;
+    uint64_t *dCls = nullptr, *dMb = nullptr;
+    float *dSa = nullptr, *dWs = nullptr, *dRw = nullptr, *dO = nullptr;
+    CgMoeVramRingDesc* dDesc = nullptr;
+    gpu_triage_cg::MoeGroupTile* dTiles = nullptr;
+    CG_CK(cudaMalloc(&dX, hX.size())); CG_CK(cudaMalloc(&dW, hW.size()));
+    CG_CK(cudaMalloc(&dSe, S * 4)); CG_CK(cudaMalloc(&dSr, S * 4)); CG_CK(cudaMalloc(&dRes, S * 4));
+    CG_CK(cudaMalloc(&dCs, nCache * 4)); CG_CK(cudaMalloc(&dCls, nCache * 8));
+    CG_CK(cudaMalloc(&dMb, D_RING * 8));
+    CG_CK(cudaMalloc(&dSa, T * 4)); CG_CK(cudaMalloc(&dWs, hWs.size() * 4)); CG_CK(cudaMalloc(&dRw, S * 4)); CG_CK(cudaMalloc(&dO, hO.size() * 4));
+    CG_CK(cudaMalloc(&dDesc, sizeof(CgMoeVramRingDesc)));
+    CG_CK(cudaMalloc(&dTiles, 8 * sizeof(gpu_triage_cg::MoeGroupTile)));
+    CG_CK(cudaMalloc(&dT2p, 32 * 4)); CG_CK(cudaMalloc(&dNg, 4)); CG_CK(cudaMalloc(&dVic, 4)); CG_CK(cudaMalloc(&dPfOk, 4));
+    CG_CK(cudaMalloc(&dFault, 4)); CG_CK(cudaMalloc(&dDivBad, 24 * 9 * 4));
+    CG_CK(cudaMemcpy(dX, hX.data(), hX.size(), cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dW, hW.data(), hW.size(), cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dSe, hSe.data(), S * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dSr, hSr.data(), S * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dRes, hRes.data(), S * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dCs, hCs.data(), nCache * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dCls, hCls.data(), nCache * 8, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dMb, hMb.data(), D_RING * 8, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dSa, hSa.data(), T * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dWs, hWs.data(), hWs.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dRw, hRw.data(), S * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemset(dTiles, 0, 8 * sizeof(gpu_triage_cg::MoeGroupTile)));
+    CG_CK(cudaMemset(dFault, 0, 4));
+
+    CgMoeVramRingDesc hDesc{};
+    hDesc.abi_version = CG_RING_ABI_VERSION;
+    hDesc.depth = D_RING;
+    hDesc.vram_mailbox_dev_ptr = reinterpret_cast<uint64_t>(dMb);
+    for (int s = 0; s < D_RING; ++s) {
+        hDesc.slots[s].dev_hi_ptr = reinterpret_cast<uint64_t>(dW + size_t(s) * N * K);
+        hDesc.slots[s].ready_seq = 5ULL;
+        hDesc.slots[s].consumed_seq = 0ULL;
+    }
+    CG_CK(cudaMemcpy(dDesc, &hDesc, sizeof(CgMoeVramRingDesc), cudaMemcpyHostToDevice));
+
+    bool ok = true;
+    // 0. Exhaustive GPU check of moe_div_magic_u32 for den=1..24 (host reference avoids MUFU.RCP in test kernel)
+    test_moe_magic_div_kernel<<<1, 32>>>(dDivBad);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    uint32_t hDivQ[24 * 9]{};
+    CG_CK(cudaMemcpy(hDivQ, dDivBad, sizeof(hDivQ), cudaMemcpyDeviceToHost));
+    uint32_t hDivBad = 0u;
+    {
+        const uint32_t vals[6] = {0u, 1u, 17u, 1023u, 65535u, 238000000u};
+        int idx = 0;
+        for (uint32_t d = 1u; d <= 24u; ++d) {
+            for (int i = 0; i < 6; ++i) {
+                if (hDivQ[idx++] != vals[i] / d) ++hDivBad;
+            }
+            if (hDivQ[idx++] != (d - 1u) / d) ++hDivBad;
+            if (hDivQ[idx++] != 1u) ++hDivBad;
+            if (hDivQ[idx++] != (d + 1u) / d) ++hDivBad;
+        }
+    }
+    if (hDivBad != 0u) ok = false;
+
+    // 1. Honest starvation degradation (n_slots == 0)
+    @@P0@@<<<dim3(1, 1), dim3(@@P1@@)>>>(dDesc, dMb, dX, dW, dSe, dSr, dRes, dCs, dCls, dSa, dWs, dRw, dO, dTiles, dT2p, dNg, dVic, dPfOk, dFault, 0, tk, N, K, nCache, 1, 5ULL, 4u);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    int32_t hNg = -1, hVic = 99, hPfOk = 99;
+    CG_CK(cudaMemcpy(&hNg, dNg, 4, cudaMemcpyDeviceToHost));
+    CG_CK(cudaMemcpy(&hVic, dVic, 4, cudaMemcpyDeviceToHost));
+    CG_CK(cudaMemcpy(&hPfOk, dPfOk, 4, cudaMemcpyDeviceToHost));
+    if (hNg != 0 || hVic != -1 || hPfOk != 0) ok = false;
+
+    // 2. Normal VRAM mailbox streaming run with anchor=1 (protects slot 0 FREE -> picks slot 2)
+    if (pf) { float b = 9.0f; CG_CK(cudaMemcpy(dRw, &b, 4, cudaMemcpyHostToDevice)); }
+    dim3 grid_main((N + @@P2@@) / @@P3@@, D_RING);
+    @@P4@@<<<grid_main, dim3(@@P5@@)>>>(dDesc, dMb, dX, dW, dSe, dSr, dRes, dCs, dCls, dSa, dWs, dRw, dO, dTiles, dT2p, dNg, dVic, dPfOk, dFault, S, tk, N, K, nCache, 1, 5ULL, 4u);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    std::vector<int32_t> hT2p(S);
+    std::vector<gpu_triage_cg::MoeGroupTile> hTiles(4);
+    CG_CK(cudaMemcpy(hO.data(), dO, hO.size() * 4, cudaMemcpyDeviceToHost));
+    CG_CK(cudaMemcpy(hT2p.data(), dT2p, S * 4, cudaMemcpyDeviceToHost));
+    CG_CK(cudaMemcpy(hTiles.data(), dTiles, 4 * sizeof(gpu_triage_cg::MoeGroupTile), cudaMemcpyDeviceToHost));
+    CG_CK(cudaMemcpy(&hNg, dNg, 4, cudaMemcpyDeviceToHost));
+    CG_CK(cudaMemcpy(&hVic, dVic, 4, cudaMemcpyDeviceToHost));
+    CG_CK(cudaMemcpy(&hPfOk, dPfOk, 4, cudaMemcpyDeviceToHost));
+    CG_CK(cudaMemcpy(&hDesc, dDesc, sizeof(CgMoeVramRingDesc), cudaMemcpyDeviceToHost));
+
+    double max_err = 0.0;
+    for (int s = 0; s < S; ++s) for (int n = 0; n < N; ++n) {
+        int tok = s / tk, rs = hSr[s]; int32_t acc = 0;
+        for (int k = 0; k < K; ++k) acc += (int32_t)hX[tok * K + k] * (int32_t)hW[(size_t(rs) * N + n) * K + k];
+        double ref = double(acc) * hSa[tok] * hWs[size_t(rs) * sc_stride_el + n] * hRw[s];
+        max_err = std::fmax(max_err, std::fabs(hO[size_t(s) * N + n] - ref));
+    }
+    const int32_t exp_t2p[S] = {5, 0, 1, 6, 2, 7, 3, 4};
+    for (int i = 0; i < S; ++i) if (hT2p[i] != exp_t2p[i]) ok = false;
+    if (hNg != 4 || hVic != 2 || hPfOk != 1 || max_err > 1e-4) ok = false;
+    if (hTiles[0].expert_id != 0u || hTiles[0].count != 4u || (hTiles[0].scale_stride_bytes % 32u) != 0u) ok = false;
+    if (hTiles[0].scale_ptr != reinterpret_cast<uint64_t>(dWs + size_t(hSr[0]) * sc_stride_el)) ok = false;
+    if (hTiles[0].route_ptr != reinterpret_cast<uint64_t>(dRw + hTiles[0].item_base)) ok = false;
+    // Multi-CTA X grid MUST release consumed_seq exactly once and reset slot_done_ctr to 0!
+    if (grid_main.x <= 1u) ok = false;
+    for (int r = 0; r < D_RING; ++r) {
+        if (hDesc.slots[r].consumed_seq != 5ULL || hDesc.slot_done_ctr[r] != 0u) ok = false;
+    }
+
+    // 3. Single-CTA X grid (N=4) MUST release consumed_seq=6; anchor=0 picks FREE slot 0
+    for (int r = 0; r < D_RING; ++r) hMb[r] = 6ULL;
+    CG_CK(cudaMemcpy(dMb, hMb.data(), D_RING * 8, cudaMemcpyHostToDevice));
+    @@P6@@<<<dim3(1, S), dim3(@@P7@@)>>>(dDesc, dMb, dX, dW, dSe, dSr, dRes, dCs, dCls, dSa, dWs, dRw, dO, dTiles, dT2p, dNg, dVic, dPfOk, dFault, S, tk, @@P8@@, K, nCache, 0, 6ULL, 4u);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    CG_CK(cudaMemcpy(&hVic, dVic, 4, cudaMemcpyDeviceToHost));
+    CG_CK(cudaMemcpy(&hDesc, dDesc, sizeof(CgMoeVramRingDesc), cudaMemcpyDeviceToHost));
+    if (hVic != 0 || hDesc.slots[0].consumed_seq != 6ULL || hDesc.slot_done_ctr[0] != 0u) ok = false;
+
+    // 4. n_cache_slots <= num_anchor_slots fails closed to victim == -1
+    @@P9@@<<<dim3(1, 1), dim3(@@P10@@)>>>(dDesc, dMb, dX, dW, dSe, dSr, dRes, dCs, dCls, dSa, dWs, dRw, dO, dTiles, dT2p, dNg, dVic, dPfOk, dFault, 1, tk, @@P11@@, K, 1, 1, 6ULL, 4u);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    CG_CK(cudaMemcpy(&hVic, dVic, 4, cudaMemcpyDeviceToHost));
+    if (hVic != -1) ok = false;
+
+    // 5. <50% hit-rate trips prefetch circuit breaker
+    std::vector<int32_t> hResLow = {0, 0, 1, 0, 0, 0, 1, 0};
+    CG_CK(cudaMemcpy(dRes, hResLow.data(), S * 4, cudaMemcpyHostToDevice));
+    @@P12@@<<<dim3(1, 1), dim3(@@P13@@)>>>(dDesc, dMb, dX, dW, dSe, dSr, dRes, dCs, dCls, dSa, dWs, dRw, dO, dTiles, dT2p, dNg, dVic, dPfOk, dFault, S, tk, @@P14@@, K, nCache, 1, 6ULL, 4u);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    CG_CK(cudaMemcpy(&hPfOk, dPfOk, 4, cudaMemcpyDeviceToHost));
+    if (hPfOk != 0) ok = false;
+
+    // 6. Mailbox timeout latches CG_FAULT_WATCHDOG_TIMEOUT
+    @@P15@@<<<dim3(1, 1), dim3(@@P16@@)>>>(dDesc, dMb, dX, dW, dSe, dSr, dRes, dCs, dCls, dSa, dWs, dRw, dO, dTiles, dT2p, dNg, dVic, dPfOk, dFault, 1, tk, @@P17@@, K, nCache, 1, 999ULL, 4u);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    uint32_t hFlt = 0u;
+    CG_CK(cudaMemcpy(&hFlt, dFault, 4, cudaMemcpyDeviceToHost));
+    if (hFlt != CG_FAULT_WATCHDOG_TIMEOUT) ok = false;
+
+    // 7. Realistic multi-CTA scale test: N=4096 (gridDim.x=1024 >> 1) AND S=40 (> 32 slots!)
+    int T2 = 20, N2 = 4096, K2 = 64, b_iters = 10;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--bench-t") && i + 1 < argc) T2 = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--bench-n") && i + 1 < argc) N2 = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--bench-k") && i + 1 < argc) K2 = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) b_iters = std::atoi(argv[++i]);
+    }
+    const int S2 = T2 * tk;
+    const int sc2_el = (N2 + 7) & ~7;
+    std::vector<int8_t> hX2(T2 * K2), hW2(size_t(D_RING) * N2 * K2);
+    std::vector<int32_t> hSe2(S2), hSr2(S2), hRes2(S2), hT2p2(S2, -1);
+    std::vector<float> hSa2(T2, 0.05f), hWs2(size_t(D_RING) * sc2_el, 0.02f), hRw2(S2, 0.25f), hO2(size_t(S2) * N2, 0.0f);
+    for (auto& x : hX2) x = static_cast<int8_t>((int)(splitmix64(rng) & 31u) - 16);
+    for (auto& x : hW2) x = static_cast<int8_t>((int)(splitmix64(rng) & 31u) - 16);
+    int exp_hits2 = 0;
+    for (int s = 0; s < S2; ++s) {
+        hSe2[s] = s & 3;
+        hSr2[s] = s & 3;
+        hRes2[s] = ((s % 3) != 0) ? 1 : 0;
+        exp_hits2 += hRes2[s];
+    }
+    std::vector<int32_t> exp_t2p2(S2, -1);
+    int ho = 0, mo = exp_hits2;
+    for (int s = 0; s < S2; ++s) exp_t2p2[s] = hRes2[s] ? (ho++) : (mo++);
+    int8_t *dX2 = nullptr, *dW2 = nullptr;
+    int32_t *dSe2 = nullptr, *dSr2 = nullptr, *dRes2 = nullptr, *dT2p2 = nullptr;
+    float *dSa2 = nullptr, *dWs2 = nullptr, *dRw2 = nullptr, *dO2 = nullptr;
+    CG_CK(cudaMalloc(&dX2, hX2.size())); CG_CK(cudaMalloc(&dW2, hW2.size()));
+    CG_CK(cudaMalloc(&dSe2, S2 * 4)); CG_CK(cudaMalloc(&dSr2, S2 * 4)); CG_CK(cudaMalloc(&dRes2, S2 * 4)); CG_CK(cudaMalloc(&dT2p2, S2 * 4));
+    CG_CK(cudaMalloc(&dSa2, T2 * 4)); CG_CK(cudaMalloc(&dWs2, hWs2.size() * 4)); CG_CK(cudaMalloc(&dRw2, S2 * 4)); CG_CK(cudaMalloc(&dO2, hO2.size() * 4));
+    CG_CK(cudaMemcpy(dX2, hX2.data(), hX2.size(), cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dW2, hW2.data(), hW2.size(), cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dSe2, hSe2.data(), S2 * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dSr2, hSr2.data(), S2 * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dRes2, hRes2.data(), S2 * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dSa2, hSa2.data(), T2 * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dWs2, hWs2.data(), hWs2.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dRw2, hRw2.data(), S2 * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemset(dTiles, 0, 8 * sizeof(gpu_triage_cg::MoeGroupTile)));
+    CG_CK(cudaMemset(dFault, 0, 4));
+    for (int r = 0; r < D_RING; ++r) {
+        hMb[r] = 7ULL;
+        hDesc.slots[r].dev_hi_ptr = reinterpret_cast<uint64_t>(dW2 + size_t(r) * N2 * K2);
+        hDesc.slots[r].ready_seq = 7ULL;
+        hDesc.slots[r].consumed_seq = 0ULL;
+        hDesc.slot_done_ctr[r] = 0u;
+    }
+    CG_CK(cudaMemcpy(dMb, hMb.data(), D_RING * 8, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dDesc, &hDesc, sizeof(CgMoeVramRingDesc), cudaMemcpyHostToDevice));
+    dim3 grid_big((N2 + @@P18@@) / @@P19@@, D_RING);
+    @@P20@@<<<grid_big, dim3(@@P21@@)>>>(dDesc, dMb, dX2, dW2, dSe2, dSr2, dRes2, dCs, dCls, dSa2, dWs2, dRw2, dO2, dTiles, dT2p2, dNg, dVic, dPfOk, dFault, S2, tk, N2, K2, nCache, 1, 7ULL, 4u);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    CG_CK(cudaMemcpy(hO2.data(), dO2, hO2.size() * 4, cudaMemcpyDeviceToHost));
+    CG_CK(cudaMemcpy(hT2p2.data(), dT2p2, S2 * 4, cudaMemcpyDeviceToHost));
+    CG_CK(cudaMemcpy(hTiles.data(), dTiles, 4 * sizeof(gpu_triage_cg::MoeGroupTile), cudaMemcpyDeviceToHost));
+    CG_CK(cudaMemcpy(&hNg, dNg, 4, cudaMemcpyDeviceToHost));
+    CG_CK(cudaMemcpy(&hPfOk, dPfOk, 4, cudaMemcpyDeviceToHost));
+    CG_CK(cudaMemcpy(&hDesc, dDesc, sizeof(CgMoeVramRingDesc), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < S2; ++i) if (hT2p2[i] != exp_t2p2[i]) ok = false;
+    if (hNg != 4 || hPfOk != 1) ok = false;
+    for (int e = 0; e < 4; ++e) {
+        const uint64_t exp_sc_p = reinterpret_cast<uint64_t>(dWs2 + size_t(hSr2[e]) * sc2_el);
+        const uint64_t exp_rt_p = reinterpret_cast<uint64_t>(dRw2 + hTiles[e].item_base);
+        const uint32_t exp_cnt = static_cast<uint32_t>(S2 / 4);
+        if (hTiles[e].count != exp_cnt || hTiles[e].scale_ptr != exp_sc_p || hTiles[e].route_ptr != exp_rt_p) ok = false;
+        if (hDesc.slots[e].consumed_seq != 7ULL || hDesc.slot_done_ctr[e] != 0u) ok = false;
+    }
+    double max_err2 = 0.0;
+    for (int s = 0; s < S2; s += 5) for (int n = 0; n < N2; n += 127) {
+        int tok = s / tk, rs = hSr2[s]; int32_t acc = 0;
+        for (int k = 0; k < K2; ++k) acc += (int32_t)hX2[tok * K2 + k] * (int32_t)hW2[(size_t(rs) * N2 + n) * K2 + k];
+        double ref = double(acc) * hSa2[tok] * hWs2[size_t(rs) * sc2_el + n] * hRw2[s];
+        max_err2 = std::fmax(max_err2, std::fabs(hO2[size_t(s) * N2 + n] - ref));
+    }
+    if (max_err2 > 1e-4) ok = false;
+    double _med_ms = 0.0;
+    if (!pf) {
+        _med_ms = cg_bench_time_median_ms(3, b_iters, [&]() {
+            @@P20@@<<<grid_big, dim3(@@P21@@)>>>(dDesc, dMb, dX2, dW2, dSe2, dSr2, dRes2, dCs, dCls, dSa2, dWs2, dRw2, dO2, dTiles, dT2p2, dNg, dVic, dPfOk, dFault, S2, tk, N2, K2, nCache, 1, 7ULL, 4u);
+        });
+    }
+    cudaFree(dX2); cudaFree(dW2); cudaFree(dSe2); cudaFree(dSr2); cudaFree(dRes2); cudaFree(dT2p2);
+    cudaFree(dSa2); cudaFree(dWs2); cudaFree(dRw2); cudaFree(dO2);
+
+    // 8. Negative fail-closed test: r_slot == CG_RING_MAX_MOE_SLOTS with ring_depth > CG_RING_MAX_MOE_SLOTS
+    // must latch CG_FAULT_OOB_SLOT without issuing any OOB atomicAdd on slot_done_ctr[CG_RING_MAX_MOE_SLOTS].
+    int32_t hSrOob[1] = {static_cast<int32_t>(CG_RING_MAX_MOE_SLOTS)};
+    int32_t hSeOob[1] = {0};
+    int32_t hResOob[1] = {1};
+    CG_CK(cudaMemset(dFault, 0, 4));
+    CG_CK(cudaMemcpy(dSe, hSeOob, 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dSr, hSrOob, 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dRes, hResOob, 4, cudaMemcpyHostToDevice));
+    @@P22@@<<<dim3(1, 1), dim3(@@P23@@)>>>(dDesc, dMb, dX, dW, dSe, dSr, dRes, dCs, dCls, dSa, dWs, dRw, dO, dTiles, dT2p, dNg, dVic, dPfOk, dFault, 1, tk, @@P24@@, K, nCache, 1, 5ULL, static_cast<uint32_t>(CG_RING_MAX_MOE_SLOTS) + 1u);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    uint32_t hFltOob = 0u;
+    CG_CK(cudaMemcpy(&hFltOob, dFault, 4, cudaMemcpyDeviceToHost));
+    if (hFltOob != CG_FAULT_OOB_SLOT) ok = false;
+
+    cudaFree(dX); cudaFree(dW); cudaFree(dSe); cudaFree(dSr); cudaFree(dRes);
+    cudaFree(dCs); cudaFree(dCls); cudaFree(dMb);
+    cudaFree(dSa); cudaFree(dWs); cudaFree(dRw); cudaFree(dO);
+    cudaFree(dDesc); cudaFree(dTiles); cudaFree(dT2p); cudaFree(dNg); cudaFree(dVic); cudaFree(dPfOk);
+    cudaFree(dFault); cudaFree(dDivBad);
+    std::printf("PARITY: %s moe_gemm/moe_vram_ring_stream abs=%.6g div_bad=%u fault=%u oob=%u\n", ok ? "PASS" : "FAIL", max_err, hDivBad, hFlt, hFltOob);
+    double _bytes = static_cast<double>(size_t(D_RING) * N2 * K2 + T2 * K2) + static_cast<double>(size_t(S2) * N2) * 4.0;
+    cg_emit_bench_json("moe_gemm", "moe_vram_ring_stream", "snk", _med_ms, _bytes, 2.0 * static_cast<double>(S2) * N2 * K2, "memory", ok, max_err);
+    return ok ? 0 : 2;
+}
+// @tmpl:end moe_vram_ring_stream

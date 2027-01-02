@@ -1,0 +1,118 @@
+// C++ Policy_* struct templates for `codegen_tool` (`policy_render.py`).
+// @tmpl:begin struct_open
+struct @@STRUCT_NAME@@ {
+// @tmpl:end struct_open
+// @tmpl:begin field_int
+    static constexpr int @@FIELD@@ = @@VALUE@@;
+// @tmpl:end field_int
+// @tmpl:begin field_bool
+    static constexpr bool @@FIELD@@ = @@VALUE@@;
+// @tmpl:end field_bool
+// @tmpl:begin struct_close
+};
+// @tmpl:end struct_close
+// @tmpl:begin tpl_imma
+template <int Bm, int Bn, int Bk, int St, int Wm, int Wn, int Th, int Mc, int Qm, int Ss, int Sm, int Mr, int Gm>
+struct ImmaPolicy {
+    static constexpr int kBm = Bm, kBn = Bn, kBk = Bk, kStages = St, kWarpsM = Wm, kWarpsN = Wn;
+    static constexpr int kThreads = Th, kMinCtas = Mc, kQuantMode = Qm, kSwizzleShift = Ss, kSwizzleMask = Sm, kMaxRegs = Mr, kGroupM = Gm;
+};
+// @tmpl:end tpl_imma
+// @tmpl:begin tpl_imma_lut
+template <int Bm, int Bn, int Bk, int St, int Wm, int Wn, int Th, int Mc, int Qm, int Ss, int Sm, int Mr, int Gm, int Lm, bool Us>
+struct ImmaLutPolicy {
+    static constexpr int kBm = Bm, kBn = Bn, kBk = Bk, kStages = St, kWarpsM = Wm, kWarpsN = Wn;
+    static constexpr int kThreads = Th, kMinCtas = Mc, kQuantMode = Qm, kSwizzleShift = Ss, kSwizzleMask = Sm, kMaxRegs = Mr, kGroupM = Gm, kLutMode = Lm;
+    static constexpr bool kUnrollSb = Us;
+};
+// @tmpl:end tpl_imma_lut
+// @tmpl:begin tpl_gemv
+template <int Th, int Mc, int Qm, int Rpw, int Mr>
+struct GemvPolicy {
+    static constexpr int kThreads = Th, kMinCtas = Mc, kQuantMode = Qm, kRowsPerWarp = Rpw, kMaxRegs = Mr;
+};
+// @tmpl:end tpl_gemv
+// @tmpl:begin tpl_gemv_bc
+template <int Th, int Mc, int Qm, int Rpw, int Mr, bool Bc>
+struct GemvBcastPolicy {
+    static constexpr int kThreads = Th, kMinCtas = Mc, kQuantMode = Qm, kRowsPerWarp = Rpw, kMaxRegs = Mr;
+    static constexpr bool kBroadcastHdr = Bc;
+};
+// @tmpl:end tpl_gemv_bc
+// @tmpl:begin tpl_norm
+template <int Th, int Mc, int Em, int Mr>
+struct NormPolicy {
+    static constexpr int kThreads = Th, kMinCtas = Mc, kEpiMode = Em, kMaxRegs = Mr;
+};
+// @tmpl:end tpl_norm
+// @tmpl:begin tpl_norm_kv
+template <int Th, int Mc, int Em, int Mr, int Hd, int Pt, int Up, int Fm, int Ul>
+struct NormKvPolicy {
+    static constexpr int kThreads = Th, kMinCtas = Mc, kEpiMode = Em, kMaxRegs = Mr;
+    static constexpr int kHeadDim = Hd, kPageTokens = Pt, kUsePaged4k = Up, kFwhtMode = Fm, kUseLloydMax = Ul;
+};
+// @tmpl:end tpl_norm_kv
+// @tmpl:begin tpl_attn_decode
+template <int Th, int Mc, int Hd, int Pt, int Qm, int Mr>
+struct AttnDecodePolicy {
+    static constexpr int kThreads = Th, kMinCtas = Mc, kHeadDim = Hd, kPageTokens = Pt, kQuantMode = Qm, kMaxRegs = Mr;
+};
+// @tmpl:end tpl_attn_decode
+// @tmpl:begin tpl_attn_prefill
+template <int Th, int Mc, int Hd, int Qm, int Mr, int Tk = 64, bool Hw = true>
+struct AttnPrefillPolicy {
+    static constexpr int kThreads = Th, kMinCtas = Mc, kHeadDim = Hd, kQuantMode = Qm, kMaxRegs = Mr, kTileKv = Tk;
+    static constexpr bool kUseHwEx2 = Hw;
+};
+// @tmpl:end tpl_attn_prefill
+// @tmpl:begin tpl_attn_prefill_imma
+template <int Th, int Mc, int Hd, int Qm, int Mr, bool Ui, int Tk = 64, bool Hw = true>
+struct AttnPrefillImmaPolicy {
+    static constexpr int kThreads = Th, kMinCtas = Mc, kHeadDim = Hd, kQuantMode = Qm, kMaxRegs = Mr, kTileKv = Tk;
+    static constexpr bool kUseImma = Ui, kUseHwEx2 = Hw;
+};
+// @tmpl:end tpl_attn_prefill_imma
+// @tmpl:begin tpl_moe_route
+template <int Th, int Mc, int Tk, int Mm, int Mr>
+struct MoeRoutePolicy {
+    static constexpr int kThreads = Th, kMinCtas = Mc, kTopK = Tk, kMoeMode = Mm, kMaxRegs = Mr;
+};
+// @tmpl:end tpl_moe_route
+// @tmpl:begin tpl_lm_head
+template <int Th, int Mc, int Rpc, int Qm, int Mr>
+struct LmHeadPolicy {
+    static constexpr int kThreads = Th, kMinCtas = Mc, kRowsPerCta = Rpc, kQuantMode = Qm, kMaxRegs = Mr;
+};
+// @tmpl:end tpl_lm_head
+// @tmpl:begin tpl_generic
+template <int Th, int Mc, int Qm, int Mr>
+struct GenericPolicy {
+    static constexpr int kThreads = Th, kMinCtas = Mc, kQuantMode = Qm, kMaxRegs = Mr;
+};
+// @tmpl:end tpl_generic
+// @tmpl:begin tpl_attn_verify
+template <int Th, int Mc, int Qm, int Mr, int Bm, int Hd, int Pt, int Up, int Pm>
+struct AttnVerifyPolicy {
+    static constexpr int kThreads = Th, kMinCtas = Mc, kQuantMode = Qm, kMaxRegs = Mr;
+    static constexpr int kBmmaMode = Bm, kHeadDim = Hd, kPageTokens = Pt, kUsePaged4k = Up, kPartMode = Pm;
+};
+// @tmpl:end tpl_attn_verify
+// @tmpl:begin tpl_gdn
+template <int Th, int Mc, int Qm, int Mr, int Dkg, int Spt>
+struct GdnPolicy {
+    static constexpr int kThreads = Th, kMinCtas = Mc, kQuantMode = Qm, kMaxRegs = Mr, kDkGroup = Dkg, kSlotsPerThr = Spt;
+};
+// @tmpl:end tpl_gdn
+// @tmpl:begin tpl_moe_gemm
+template <int Th, int Mc, int Qm, int Mr, int Ui>
+struct MoeGemmPolicy {
+    static constexpr int kThreads = Th, kMinCtas = Mc, kQuantMode = Qm, kMaxRegs = Mr, kUseImma = Ui;
+};
+// @tmpl:end tpl_moe_gemm
+// @tmpl:begin tpl_trellis
+template <int Th, int Mc, int St, int Br, int Bb, int Sp, int Dm, int Sn, int Mr>
+struct TrellisPolicy {
+    static constexpr int kThreads = Th, kMinCtas = Mc, kStates = St, kBranch = Br, kBranchBits = Bb;
+    static constexpr int kSteps = Sp, kDpMode = Dm, kSmNum = Sn, kMaxRegs = Mr;
+};
+// @tmpl:end tpl_trellis

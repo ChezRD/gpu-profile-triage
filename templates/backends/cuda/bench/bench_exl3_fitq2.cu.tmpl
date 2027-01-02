@@ -1,0 +1,313 @@
+
+static inline uint32_t host_get_bits(const uint32_t* w, int bit_pos, int b) {
+    int wi = bit_pos >> 5; uint32_t bo = static_cast<uint32_t>(bit_pos & 31); uint32_t mask = (1u << b) - 1u;
+    uint32_t lo = w[wi] >> bo; uint32_t hi = (bo + static_cast<uint32_t>(b) > 32u) ? (w[wi + 1] << (32u - bo)) : 0u;
+    return (lo | hi) & mask;
+}
+static inline uint32_t host_sya_k(uint32_t ph) { uint32_t i = ph & 3u; return i == 0 ? 0x229C08B7u : (i == 1 ? 0x1721C301u : (i == 2 ? 0x1CBE79B1u : 0xEF93FDEDu)); }
+static inline uint32_t host_fitq2_u8x4(int fam, int v, int l, int ksc, int wc, int fb, int sc, int dl, const uint32_t* tile, int r, int tg) {
+    int idx = r * 16 + tg * 4, step = idx / v, qi = (idx - step * v) >> 2;
+    uint32_t b_tot = static_cast<uint32_t>(wc) * 32u;
+    uint32_t first = static_cast<uint32_t>(step + 1) * static_cast<uint32_t>(ksc) + (b_tot - static_cast<uint32_t>(l));
+    if (first >= b_tot) first -= b_tot;
+    uint32_t wi = first >> 5u, off = first & 31u;
+    uint64_t comb = (static_cast<uint64_t>(tile[wi]) << 32u) | static_cast<uint64_t>(tile[(wi + 1u == static_cast<uint32_t>(wc)) ? 0u : (wi + 1u)]);
+    uint32_t state = static_cast<uint32_t>((comb >> (64u - off - static_cast<uint32_t>(l))) & ((1ULL << l) - 1ULL));
+    uint32_t ph = static_cast<uint32_t>(step) & 3u, cw = 0u;
+    if (fam == 6) { uint32_t r1 = state * host_sya_k(ph); cw = r1 + (r1 & 0x87878787u) * 17u; }
+    else {
+        uint32_t k0 = host_trellis_k0(ph), k1 = host_trellis_k1(ph);
+        uint32_t a = state * k0, b = state * k1;
+        if (fam == 0) cw = (a >> (2 * qi)) & 0x03030303u;
+        else if (fam == 1) { uint32_t s = a - ((a >> 1u) & 0x55555555u); cw = (s >> (2 * qi)) & 0x03030303u; }
+        else if (fam == 2) cw = (qi == 0) ? (a & 0x0F0F0F0Fu) : ((a >> 4u) & 0x0F0F0F0Fu);
+        else if (fam == 3) { uint32_t x = (qi == 0) ? a : b; cw = x - 15u * ((x >> 4u) & 0x0F0F0F0Fu); }
+        else if (fam == 4) cw = host_q3(state, k0, k1);
+        else cw = host_q4(state, k0, k1);
+    }
+    if (fb > 0) {
+        const uint32_t* fw = tile + wc; uint32_t fl = 0u;
+        if (fb == 3) {
+            uint32_t g = 3u * (static_cast<uint32_t>(step) >> 3u), i = static_cast<uint32_t>(step) & 7u;
+            if (i < 6u) fl = (fw[g + (i >> 1u)] >> (3u * (i & 1u))) & 0x07070707u;
+            else if (i == 6u) fl = ((fw[g] >> 6u) & 0x03030303u) | ((fw[g + 1u] >> 4u) & 0x04040404u);
+            else fl = ((fw[g + 1u] >> 7u) & 0x01010101u) | ((fw[g + 2u] >> 5u) & 0x06060606u);
+        } else {
+            uint32_t pw = 8u / static_cast<uint32_t>(fb), msk = ((1u << fb) - 1u) * 0x01010101u;
+            fl = (fw[static_cast<uint32_t>(step) / pw] >> (static_cast<uint32_t>(fb) * (static_cast<uint32_t>(step) % pw))) & msk;
+        }
+        return static_cast<uint32_t>(sc) * cw + static_cast<uint32_t>(dl) * fl;
+    }
+    return cw;
+}
+static inline int8_t host_e2m1_x2(uint32_t n) {
+    static const int8_t t[8] = {0, 1, 2, 3, 4, 6, 8, 12};
+    int8_t v = t[n & 7u]; return (n & 8u) ? static_cast<int8_t>(-v) : v;
+}
+static inline uint32_t host_bytesum(uint32_t p) { return (p & 0xFFu) + ((p >> 8) & 0xFFu) + ((p >> 16) & 0xFFu) + (p >> 24); }
+int main(int argc, char** argv) {
+    int M = @@P0@@, N = @@P1@@, K = @@P2@@;
+    int n_splits = 1, active_m = -1, layers = 0, warmup = 5, iters = 20;
+    bool use_graph = true, plant_fault = false;
+    cg_bench_parse_gemm_cli(argc, argv, M, N, K, n_splits, active_m, layers, warmup, iters, use_graph, plant_fault);
+    constexpr int IS_GEMV = @@P3@@, IS_EXL3 = @@P4@@, IS_FQ = @@P5@@, HAS_FWHT = @@P6@@, IOID = @@P7@@;
+    constexpr int B = @@P8@@, FAM = @@P9@@, V = @@P10@@, L = @@P11@@, KSC = @@P12@@, WC = @@P13@@, WF = @@P14@@, FB = @@P15@@, SC = @@P16@@, DL = @@P17@@, C256 = @@P18@@, DIDX = @@P19@@, DW64 = @@P20@@;
+    constexpr uint32_t UNIT_HEX = 0x@@P21@@u;
+    float unit_f = 1.0f; std::memcpy(&unit_f, &UNIT_HEX, 4);
+    if (IS_GEMV) M = 1;
+    if (layers <= 0) layers = (IS_GEMV && static_cast<size_t>(N) * K >= (4096u * 4096u)) ? 32 : 1;
+    if (IS_GEMV && IOID == 2 && (N <= 0 || (N % 128) != 0)) {
+        std::fprintf(stderr, "INVALID_SHAPE N=%d K=%d (must be multiple of 128)\n", N, K);
+        return 1;
+    }
+    uint64_t rng = 0x9B4F2C1E7A5D3801ULL;
+    size_t w_words = IS_EXL3 ? (static_cast<size_t>(N) * (K / 32) * B) : (IS_FQ ? (static_cast<size_t>(N / 16) * (K / 16) * (WC + WF)) : (static_cast<size_t>(N) * (K / 64) * DW64));
+    std::vector<uint32_t> hW(w_words), hLut(8192);
+    for (auto& w : hW) w = static_cast<uint32_t>(splitmix64(rng));
+    for (auto& l : hLut) {
+        uint32_t v = 0;
+        for (int j = 0; j < 4; ++j) v |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int>(splitmix64(rng) % 121u) - 60)) << (j * 8);
+        l = v;
+    }
+    if (DIDX == 5 || DIDX == 6) {
+        for (auto& w : hW) {
+            uint32_t v = 0;
+            for (int j = 0; j < 4; ++j) v |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int>(splitmix64(rng) % 81u) - 40)) << (j * 8);
+            w = v;
+        }
+    }
+    std::vector<uint16_t> hGs(static_cast<size_t>(N) * (K / 32));
+    for (auto& s : hGs) s = (DIDX == 7) ? static_cast<uint16_t>(124u + (splitmix64(rng) & 7u)) : static_cast<uint16_t>(0x3E80u + (splitmix64(rng) & 0x00FFu));
+    std::vector<float> hRs(N), hSa(M), hXf(K), hY(static_cast<size_t>(M) * N, 0.0f);
+    std::vector<int8_t> hXi8(static_cast<size_t>(M) * K);
+    std::vector<int32_t> hXSum(M, 0);
+    for (int n = 0; n < N; ++n) hRs[n] = 0.05f + 0.01f * static_cast<float>(splitmix64(rng) & 7u);
+    for (int m = 0; m < M; ++m) {
+        hSa[m] = 0.05f + 0.01f * static_cast<float>(splitmix64(rng) & 7u);
+        int32_t xs = 0;
+        for (int k = 0; k < K; ++k) {
+            int8_t xv = static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 21u) - 10);
+            hXi8[static_cast<size_t>(m) * K + k] = xv;
+            xs += xv;
+        }
+        hXSum[m] = xs;
+    }
+    for (int k = 0; k < K; ++k) hXf[k] = (static_cast<int>(splitmix64(rng) % 63u) - 31) * 0.03125f;
+    size_t n_grp = static_cast<size_t>(N / 128);
+    std::vector<uint32_t> hResQ(static_cast<size_t>(N / 4 > 0 ? N / 4 : 1), 0u);
+    std::vector<uint16_t> hResSc(n_grp ? n_grp : 1, 0u);
+    std::vector<double> hResRef(static_cast<size_t>(N), 0.0);
+    if constexpr (IS_GEMV && IOID == 2) {
+        for (size_t g = 0; g < n_grp; ++g) {
+            const uint16_t sc = f32_to_ue8m7_host(0.05f + 0.02f * static_cast<float>(g & 7u));
+            hResSc[g] = sc;
+            const double scale_d = static_cast<double>(ue8m7_to_f32_host(sc));
+            int8_t* dst_b = reinterpret_cast<int8_t*>(hResQ.data() + g * 32u);
+            for (int e = 0; e < 128; ++e) {
+                const int qv = static_cast<int>(splitmix64(rng) % 121u) - 60;
+                dst_b[e] = static_cast<int8_t>(qv);
+                hResRef[g * 128u + static_cast<size_t>(e)] = static_cast<double>(qv) * scale_d;
+            }
+        }
+    }
+    uint32_t *dW = nullptr, *dLut = nullptr, *dResQ = nullptr;
+    uint16_t *dGs = nullptr, *dResSc = nullptr, *dOutSc = nullptr;
+    float *dRs = nullptr, *dSa = nullptr, *dXf = nullptr, *dY = nullptr, *dPart = nullptr;
+    int8_t *dXi8 = nullptr, *dOutI8 = nullptr; int16_t* dOutI16 = nullptr; int32_t* dXSum = nullptr; int* dM = nullptr;
+    CG_CK(cudaMalloc(&dW, hW.size() * 4)); CG_CK(cudaMalloc(&dLut, hLut.size() * 4)); CG_CK(cudaMalloc(&dGs, hGs.size() * 2));
+    CG_CK(cudaMalloc(&dRs, hRs.size() * 4)); CG_CK(cudaMalloc(&dSa, hSa.size() * 4)); CG_CK(cudaMalloc(&dXf, hXf.size() * 4));
+    CG_CK(cudaMalloc(&dXi8, hXi8.size())); CG_CK(cudaMalloc(&dXSum, hXSum.size() * 4)); CG_CK(cudaMalloc(&dY, hY.size() * 4));
+    CG_CK(cudaMalloc(&dPart, hY.size() * 8)); CG_CK(cudaMalloc(&dM, 4));
+    CG_CK(cudaMalloc(&dResQ, hResQ.size() * 4)); CG_CK(cudaMalloc(&dResSc, hResSc.size() * 2));
+    CG_CK(cudaMalloc(&dOutI16, hY.size() * 2)); CG_CK(cudaMalloc(&dOutI8, hY.size())); CG_CK(cudaMalloc(&dOutSc, static_cast<size_t>(M) * (n_grp ? n_grp : 1) * 2));
+    CG_CK(cudaMemcpy(dW, hW.data(), hW.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dLut, hLut.data(), hLut.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dGs, hGs.data(), hGs.size() * 2, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dRs, hRs.data(), hRs.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dSa, hSa.data(), hSa.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dXf, hXf.data(), hXf.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dXi8, hXi8.data(), hXi8.size(), cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dXSum, hXSum.data(), hXSum.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dResQ, hResQ.data(), hResQ.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dResSc, hResSc.data(), hResSc.size() * 2, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dM, &M, 4, cudaMemcpyHostToDevice));
+    auto compute_ref_mn = [&](int m, int n) -> double {
+        double acc = 0.0;
+        if (IS_EXL3) {
+            int n_ch = K / 32;
+            for (int ch = 0; ch < n_ch; ++ch) {
+                const uint32_t* cw = IS_GEMV ? (hW.data() + (static_cast<size_t>(n) * n_ch + ch) * B) : (hW.data() + (static_cast<size_t>(n / 16) * n_ch + ch) * (16 * B) + (n & 15) * B);
+                uint32_t st = static_cast<uint32_t>((ch * 0x9E37u + 0x1357u) & 0xFFFFu);
+                for (int i = 0; i < 32; ++i) {
+                    st = ((st << B) | host_get_bits(cw, i * B, B)) & 0xFFFFu;
+                    uint32_t q8 = (host_bytesum(st * 0x83DCD12Du) + 2u) >> 2u;
+                    double wv = (4.0 / 147.7) * static_cast<double>(q8) + (1024.0 / 147.7 - 10.39);
+                    double xv = (IS_GEMV && IOID == 0) ? hXf[ch * 32 + i] : static_cast<double>(hXi8[static_cast<size_t>(m) * K + ch * 32 + i]);
+                    acc += wv * xv;
+                }
+            }
+        } else if (IS_FQ) {
+            double ctr = static_cast<double>(C256) / 256.0;
+            for (int tk = 0; tk < K / 16; ++tk) {
+                const uint32_t* tw = hW.data() + (static_cast<size_t>(n / 16) * (K / 16) + tk) * (WC + WF);
+                for (int tg = 0; tg < 4; ++tg) {
+                    uint32_t u4 = host_fitq2_u8x4(FAM, V, L, KSC, WC, FB, SC, DL, tw, n & 15, tg);
+                    for (int j = 0; j < 4; ++j) {
+                        double wv = static_cast<double>((u4 >> (j * 8)) & 0xFFu) - ctr;
+                        double xv = (IS_GEMV && IOID == 0) ? hXf[tk * 16 + tg * 4 + j] : static_cast<double>(hXi8[static_cast<size_t>(m) * K + tk * 16 + tg * 4 + j]);
+                        acc += wv * xv;
+                    }
+                }
+            }
+            acc *= static_cast<double>(unit_f);
+        } else {
+            int n_g = K / 32;
+            const uint32_t* wr = hW.data() + static_cast<size_t>(n) * (K / 64) * DW64;
+            for (int g = 0; g < n_g; ++g) {
+                const uint32_t* bw = (DIDX == 4) ? (wr + static_cast<size_t>(g >> 1) * 3u) : (wr + static_cast<size_t>(g) * (DW64 / 2));
+                double gs = (DIDX == 5) ? ue8m7_to_f32_host(hGs[static_cast<size_t>(n) * n_g + g]) : ((DIDX == 6) ? ue8m7_to_f32_host(hGs[static_cast<size_t>(n) * (K / 512) + (g >> 4)]) : ((DIDX == 7) ? e8m0_to_f32_host(static_cast<uint8_t>(hGs[static_cast<size_t>(n) * n_g + g] & 0xFFu)) * 0.5 : 1.0));
+                double sub = 0.0;
+                for (int tg = 0; tg < 4; ++tg) {
+                    uint32_t lo = 0, hi = 0;
+                    if (DIDX == 0) {
+                        uint32_t pk = bw[tg];
+                        lo = (hLut[pk & 0xFFu] & 0xFFFFu) | ((hLut[(pk >> 8) & 0xFFu] & 0xFFFFu) << 16u);
+                        hi = (hLut[(pk >> 16) & 0xFFu] & 0xFFFFu) | ((hLut[pk >> 24] & 0xFFFFu) << 16u);
+                    } else if (DIDX == 1) {
+                        uint32_t c = ((tg & 2) ? bw[1] : bw[0]) >> ((tg & 1) * 16);
+                        lo = host_sym64(hLut[c & 63u], ((c >> 6) & 3u) << 3u, (bw[2] >> (tg * 4)) & 15u);
+                        hi = host_sym64(hLut[(c >> 8) & 63u], ((c >> 14) & 3u) << 3u, (bw[2] >> (16 + tg * 4)) & 15u);
+                    } else if (DIDX == 2) {
+                        uint32_t pk = bw[tg], h0 = pk & 0xFFFFu, h1 = pk >> 16;
+                        lo = host_sym64(hLut[h0 & 1023u], ((h0 >> 10) & 3u) << 3u, (h0 >> 12) & 15u);
+                        hi = host_sym64(hLut[h1 & 1023u], ((h1 >> 10) & 3u) << 3u, (h1 >> 12) & 15u);
+                    } else if (DIDX == 3) {
+                        uint32_t pk = bw[tg], h0 = pk & 0xFFFFu, h1 = pk >> 16;
+                        lo = host_sym64(hLut[((h0 >> 9) ^ h0) & 1023u], ((h0 >> 11) & 3u) << 3u, (h0 >> 10) & 15u);
+                        hi = host_sym64(hLut[((h1 >> 9) ^ h1) & 1023u], ((h1 >> 11) & 3u) << 3u, (h1 >> 10) & 15u);
+                    } else if (DIDX == 4) {
+                        uint32_t bit = static_cast<uint32_t>(((g & 1) << 2) + tg) * 12u;
+                        uint32_t wi = bit >> 5u, bo = bit & 31u;
+                        uint32_t lo_w = bw[wi], hi_w = (wi < 2u) ? bw[wi + 1u] : 0u;
+                        uint32_t idx = ((lo_w >> bo) | ((bo > 0u) ? (hi_w << (32u - bo)) : 0u)) & 0x0FFFu;
+                        lo = hLut[idx * 2u]; hi = hLut[idx * 2u + 1u];
+                    } else if (DIDX == 5 || DIDX == 6) {
+                        lo = bw[tg]; hi = bw[tg + 4];
+                    } else {
+                        uint32_t wl = bw[tg & 1], wh = bw[2 + (tg & 1)];
+                        uint32_t nl = (tg >= 2) ? (wl >> 4) : wl, nh = (tg >= 2) ? (wh >> 4) : wh;
+                        for (int j = 0; j < 4; ++j) {
+                            lo |= static_cast<uint32_t>(static_cast<uint8_t>(host_e2m1_x2((nl >> (j * 8)) & 15u))) << (j * 8);
+                            hi |= static_cast<uint32_t>(static_cast<uint8_t>(host_e2m1_x2((nh >> (j * 8)) & 15u))) << (j * 8);
+                        }
+                    }
+                    for (int j = 0; j < 4; ++j) {
+                        double x0 = (IS_GEMV && IOID == 0) ? hXf[g * 32 + tg * 4 + j] : static_cast<double>(hXi8[static_cast<size_t>(m) * K + g * 32 + tg * 4 + j]);
+                        double x1 = (IS_GEMV && IOID == 0) ? hXf[g * 32 + 16 + tg * 4 + j] : static_cast<double>(hXi8[static_cast<size_t>(m) * K + g * 32 + 16 + tg * 4 + j]);
+                        sub += static_cast<double>(static_cast<int8_t>((lo >> (j * 8)) & 0xFFu)) * x0;
+                        sub += static_cast<double>(static_cast<int8_t>((hi >> (j * 8)) & 0xFFu)) * x1;
+                    }
+                }
+                acc += gs * sub;
+            }
+        }
+        acc *= hRs[n];
+        if (!IS_GEMV || IOID == 2) acc *= hSa[m];
+        return acc;
+    };
+    bool ok = true;
+    double err_metric = 0.0;
+    auto run_once = [&](uint32_t* w_ptr, int mode, float mix, cudaStream_t st) {
+        (void)mode; (void)mix; (void)st;
+        @@P22@@
+    };
+    if constexpr (IS_GEMV && IOID == 2) {
+        std::vector<int8_t> hOq(static_cast<size_t>(N), 0);
+        std::vector<uint16_t> hOs(n_grp, 0u);
+        double worst_cos = 1.0;
+        int n_chk = (N < 256) ? N : 256;
+        std::vector<double> base_ref(static_cast<size_t>(n_chk), 0.0);
+        for (int n = 0; n < n_chk; ++n) base_ref[n] = compute_ref_mn(0, n);
+        for (int mode = 0; mode < 2; ++mode) {
+            float mix = (mode == 0) ? 0.75f : 0.65f;
+            run_once(dW, mode, mix, nullptr);
+            CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+            CG_CK(cudaMemcpy(hOq.data(), dOutI8, hOq.size(), cudaMemcpyDeviceToHost));
+            CG_CK(cudaMemcpy(hOs.data(), dOutSc, hOs.size() * 2, cudaMemcpyDeviceToHost));
+            if (plant_fault && mode == 0) hOq[0] = static_cast<int8_t>(hOq[0] ^ 0x7F);
+            double num = 0.0, ref_ss = 0.0, got_ss = 0.0;
+            for (int n = 0; n < n_chk; ++n) {
+                const double expect_v = base_ref[n] * static_cast<double>(mix) + (mode == 0 ? 0.0 : hResRef[n]);
+                const double actual_v = static_cast<double>(hOq[n]) * static_cast<double>(ue8m7_to_f32_host(hOs[n >> 7]));
+                num = std::fma(expect_v, actual_v, num);
+                ref_ss = std::fma(expect_v, expect_v, ref_ss);
+                got_ss = std::fma(actual_v, actual_v, got_ss);
+            }
+            const double cos_m = (ref_ss > 0.0 && got_ss > 0.0) ? (num / (std::sqrt(ref_ss) * std::sqrt(got_ss))) : 0.0;
+            if (cos_m < worst_cos) worst_cos = cos_m;
+        }
+        err_metric = 1.0 - worst_cos;
+        ok = std::isfinite(worst_cos) && worst_cos >= 0.999;
+        if (!ok) { std::fprintf(stderr, "PARITY: FAIL @@P23@@/@@P24@@(i8_ue8m7) cos=%.8f\n", worst_cos); return plant_fault ? 2 : 1; }
+        std::printf("PARITY: PASS @@P25@@/@@P26@@(i8_ue8m7) cos=%.8f\n", worst_cos);
+    } else {
+        run_once(dW, 0, 1.0f, nullptr);
+        CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+        if (!IS_GEMV && IOID == 1) {
+            std::vector<int16_t> hOq(hY.size()); std::vector<uint16_t> hOs(static_cast<size_t>(M) * (n_grp ? n_grp : 1));
+            CG_CK(cudaMemcpy(hOq.data(), dOutI16, hOq.size() * 2, cudaMemcpyDeviceToHost));
+            CG_CK(cudaMemcpy(hOs.data(), dOutSc, hOs.size() * 2, cudaMemcpyDeviceToHost));
+            for (int m = 0; m < M; ++m) for (int n = 0; n < N; ++n) hY[static_cast<size_t>(m) * N + n] = static_cast<float>(hOq[static_cast<size_t>(m) * N + n]) * ue8m7_to_f32_host(hOs[static_cast<size_t>(m) * n_grp + (n >> 7)]);
+        } else if (!IS_GEMV && IOID == 2) {
+            std::vector<int8_t> hOq(hY.size()); std::vector<uint16_t> hOs(static_cast<size_t>(M) * (n_grp ? n_grp : 1));
+            CG_CK(cudaMemcpy(hOq.data(), dOutI8, hOq.size(), cudaMemcpyDeviceToHost));
+            CG_CK(cudaMemcpy(hOs.data(), dOutSc, hOs.size() * 2, cudaMemcpyDeviceToHost));
+            for (int m = 0; m < M; ++m) for (int n = 0; n < N; ++n) hY[static_cast<size_t>(m) * N + n] = static_cast<float>(hOq[static_cast<size_t>(m) * N + n]) * ue8m7_to_f32_host(hOs[static_cast<size_t>(m) * n_grp + (n >> 7)]);
+        } else {
+            CG_CK(cudaMemcpy(hY.data(), dY, hY.size() * 4, cudaMemcpyDeviceToHost));
+        }
+        if (plant_fault) cg_bench_plant_signed_peak(hY, M, N, 5.25f);
+        double max_e = 0.0, max_r = 1e-6;
+        int m_chk = (M < 8) ? M : 8, n_chk = (!IS_GEMV && (HAS_FWHT || IOID > 0)) ? ((N < 128) ? N : 128) : ((N < 32) ? N : 32);
+        for (int m = 0; m < m_chk; ++m) {
+            std::vector<double> ref_row(n_chk, 0.0);
+            for (int n = 0; n < n_chk; ++n) ref_row[n] = compute_ref_mn(m, n);
+            if (HAS_FWHT) host_fwht128(ref_row.data());
+            for (int n = 0; n < n_chk; ++n) {
+                max_r = std::fmax(max_r, std::fabs(ref_row[n]));
+                max_e = std::fmax(max_e, std::fabs(static_cast<double>(hY[static_cast<size_t>(m) * N + n]) - ref_row[n]));
+            }
+        }
+        double rel = max_e / max_r;
+        double tol = (!IS_GEMV && IOID == 2) ? 2e-2 : ((!IS_GEMV && IOID == 1) ? 2e-4 : ((IS_EXL3 && IS_GEMV && IOID == 0) ? 2e-4 : 5e-4));
+        err_metric = rel;
+        ok = std::isfinite(rel) && rel <= tol;
+        if (!ok) { std::fprintf(stderr, "PARITY: FAIL @@P23@@/@@P24@@ rel=%.6g\n", rel); return plant_fault ? 2 : 1; }
+        std::printf("PARITY: PASS @@P25@@/@@P26@@ rel=%.6g\n", rel);
+    }
+    std::vector<uint32_t*> dW_layers(static_cast<size_t>(layers), dW);
+    for (int l = 1; l < layers; ++l) {
+        CG_CK(cudaMalloc(&dW_layers[l], hW.size() * 4));
+        CG_CK(cudaMemcpy(dW_layers[l], hW.data(), hW.size() * 4, cudaMemcpyHostToDevice));
+    }
+    cudaStream_t st = nullptr;
+    CG_CK(cudaStreamCreate(&st));
+    float med_ms = cg_bench_time_graph(st, use_graph, warmup, iters, [&]() {
+        for (int l = 0; l < layers; ++l) run_once(dW_layers[l], 0, 1.0f, st);
+    }, true);
+    CG_CK(cudaStreamDestroy(st));
+    for (int l = 1; l < layers; ++l) cudaFree(dW_layers[l]);
+    double bytes_w = static_cast<double>(hW.size() * 4u);
+    double bytes_meta = static_cast<double>(hRs.size() * 4u + ((IS_EXL3 || IS_FQ) ? 0u : hGs.size() * 2u));
+    double bytes_x = static_cast<double>((IS_GEMV && IOID == 0) ? hXf.size() * 4u : hXi8.size());
+    double bytes_y = static_cast<double>(IOID == 2 ? (hY.size() + static_cast<size_t>(M) * n_grp * 2u) : (IOID == 1 ? (hY.size() * 2u + static_cast<size_t>(M) * n_grp * 2u) : hY.size() * 4u));
+    double bytes_layer = bytes_w + bytes_meta + bytes_x + bytes_y;
+    double ops_layer = 2.0 * static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
+    double ms_per_l = static_cast<double>(med_ms) / static_cast<double>(layers);
+    double us_per_l = ms_per_l * 1000.0;
+    double gbs = (ms_per_l > 0.0) ? (bytes_layer / (ms_per_l * 1e6)) : 0.0;
+    double tops = (ms_per_l > 0.0) ? (ops_layer / (ms_per_l * 1e9)) : 0.0;
+    std::printf("BENCH: @@P23@@/@@P24@@ M=%d N=%d K=%d L=%d | %.2f us/L | %.1f GB/s | %.2f TOPS\n", M, N, K, layers, us_per_l, gbs, tops);
+    cg_emit_bench_json("@@P23@@", "@@P24@@", IS_GEMV ? "nk" : "mnk", ms_per_l, bytes_layer, ops_layer, IS_GEMV ? "memory" : "compute", ok, err_metric);
+    return 0;
+}

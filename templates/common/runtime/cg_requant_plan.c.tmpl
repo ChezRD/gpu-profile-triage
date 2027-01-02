@@ -1,0 +1,440 @@
+/* Auto-generated from config/codecs.toml [plan_tops_floors] by codegen_abi_gen.py. */
+#include "cg_requant_abi.h"
+
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct CgPlanCodecMeta {
+    uint32_t codec_id;
+    uint8_t tier;
+    uint8_t is_asymmetric;
+    uint8_t is_l24;
+    uint8_t _pad0;
+} CgPlanCodecMeta;
+
+typedef struct CgDominatedPair {
+    uint32_t dominated_id;
+    uint32_t dominator_id;
+} CgDominatedPair;
+
+typedef struct CgCand {
+    double eff_ear;
+    double eff_obj;
+    uint64_t est_bytes;
+    uint32_t codec_id;
+    int32_t svd_rank;
+} CgCand;
+
+static const CgPlanCodecMeta k_plan_codec_meta[] = {
+@@PLAN_CODEC_META_ROWS@@
+};
+
+static const CgDominatedPair k_dominated_pairs[] = {
+@@PLAN_DOMINATED_ROWS@@
+};
+
+static const double k_sym_mse_penalty = @@PLAN_SYM_MSE_PENALTY@@;
+static const uint32_t k_asym_penalty_tier_mask = @@PLAN_ASYM_PENALTY_TIER_MASK@@u;
+static const double k_l24_ear_bonus = @@PLAN_L24_EAR_BONUS@@;
+static const int32_t k_l24_max_dim = @@PLAN_L24_MAX_DIM@@;
+
+static int cg_plan_is_finite_f32(float v) {
+    return (v == v) && ((v - v) == 0.0f);
+}
+
+static int cg_plan_is_finite_f64(double v) {
+    return (v == v) && ((v - v) == 0.0);
+}
+
+static const CgPlanCodecMeta* cg_plan_find_meta(uint32_t codec_id) {
+    uint32_t n = (uint32_t)(sizeof(k_plan_codec_meta) / sizeof(k_plan_codec_meta[0]));
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (k_plan_codec_meta[i].codec_id == codec_id) {
+            return &k_plan_codec_meta[i];
+        }
+    }
+    return NULL;
+}
+
+static int32_t cg_plan_codec_allowed(uint32_t cid, const uint32_t* allowed, int32_t n_allowed) {
+    for (int32_t i = 0; i < n_allowed; ++i) {
+        if (allowed[i] == cid) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int32_t cg_plan_is_dominated(uint32_t cid, const uint32_t* allowed, int32_t n_allowed) {
+    uint32_t n = (uint32_t)(sizeof(k_dominated_pairs) / sizeof(k_dominated_pairs[0]));
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (k_dominated_pairs[i].dominated_id == cid &&
+            cg_plan_codec_allowed(k_dominated_pairs[i].dominator_id, allowed, n_allowed) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int32_t cg_plan_query_bpw(uint32_t codec_id, uint32_t* out_bpw) {
+    CgCodecInfo info;
+    memset(&info, 0, sizeof(info));
+    info.struct_size = (uint32_t)sizeof(CgCodecInfo);
+    info.abi_version = CG_CODEC_ABI_VERSION;
+    int32_t rc = cg_codec_query(codec_id, &info);
+    if (rc != CG_ERR_OK) return rc;
+    *out_bpw = info.bpw_x1000;
+    return CG_ERR_OK;
+}
+
+static int32_t cg_plan_est_bytes(
+    int32_t n_rows, int32_t k_cols, uint32_t bpw_x1000, int32_t svd_rank, uint64_t* out_bytes
+) {
+    uint64_t nr = (uint64_t)n_rows;
+    uint64_t kc = (uint64_t)k_cols;
+    if (nr != 0u && kc > UINT64_MAX / nr) return CG_ERR_OVERFLOW;
+    uint64_t elems = nr * kc;
+    if (elems != 0u && (uint64_t)bpw_x1000 > (UINT64_MAX - 7999u) / elems) return CG_ERR_OVERFLOW;
+    uint64_t base_b = (elems * (uint64_t)bpw_x1000 + 7999u) / 8000u;
+    uint64_t extra_b = 0u;
+    if (svd_rank > 0) {
+        uint64_t rk_sum = nr + kc;
+        if (rk_sum > UINT64_MAX / (uint64_t)svd_rank) return CG_ERR_OVERFLOW;
+        uint64_t uv = rk_sum * (uint64_t)svd_rank;
+        if (uv > UINT64_MAX / 2u) return CG_ERR_OVERFLOW;
+        extra_b = uv * 2u;
+    }
+    if (base_b > UINT64_MAX - extra_b) return CG_ERR_OVERFLOW;
+    *out_bytes = base_b + extra_b;
+    return CG_ERR_OK;
+}
+
+static double cg_plan_adjust_cost(
+    double raw_cost,
+    double interaction_adj,
+    const CgPlanCodecMeta* meta,
+    int32_t n_rows,
+    int32_t k_cols,
+    uint32_t flags
+) {
+    double e = raw_cost + (((flags & CG_PLAN_USE_SHAPLEY_INTERACTION) != 0u) ? interaction_adj : 0.0);
+    if (e < 0.0) e = 0.0;
+    if ((flags & CG_PLAN_PREFER_ASYMMETRIC) != 0u &&
+        meta->is_asymmetric == 0u &&
+        (k_asym_penalty_tier_mask & (1u << meta->tier)) != 0u) {
+        e *= k_sym_mse_penalty;
+    }
+    if ((flags & CG_PLAN_ENFORCE_TOPS_FLOOR) != 0u &&
+        meta->is_l24 != 0u) {
+        int32_t min_d = (n_rows < k_cols) ? n_rows : k_cols;
+        if (min_d <= k_l24_max_dim) {
+            e -= k_l24_ear_bonus;
+            if (e < 0.0) e = 0.0;
+        }
+    }
+    return e;
+}
+
+int32_t cg_requant_plan_mixed_bpw(
+    const CgTensorSensitivity* tensors, int32_t n_tensors,
+    const CgTensorCodecCost* costs_opt, int32_t n_costs,
+    const CgPlanBudget* budget,
+    const uint32_t* allowed_codecs, int32_t n_allowed,
+    CgTensorCodecChoice* out_choices
+) {
+    if (tensors == NULL || n_tensors <= 0 || budget == NULL ||
+        allowed_codecs == NULL || n_allowed <= 0 || out_choices == NULL ||
+        n_costs < 0 || (n_costs > 0 && costs_opt == NULL)) {
+        return CG_ERR_INVALID_ARG;
+    }
+    if (budget->struct_size != (uint32_t)sizeof(CgPlanBudget) ||
+        budget->abi_version != CG_CODEC_ABI_VERSION) {
+        return CG_ERR_ABI_MISMATCH;
+    }
+    if (!cg_plan_is_finite_f32(budget->target_ear_floor) ||
+        !cg_plan_is_finite_f32(budget->max_cvar10_tv) ||
+        budget->target_ear_floor < 0.0f ||
+        budget->max_cvar10_tv < 0.0f) {
+        return CG_ERR_INVALID_ARG;
+    }
+    if (budget->target_bytes == 0u && budget->target_ear_floor <= 0.0f) {
+        return CG_ERR_INVALID_ARG;
+    }
+
+    for (int32_t i = 0; i < n_allowed; ++i) {
+        uint32_t bpw_tmp = 0u;
+        int32_t qrc = cg_plan_query_bpw(allowed_codecs[i], &bpw_tmp);
+        if (qrc != CG_ERR_OK) return qrc;
+        if (cg_plan_find_meta(allowed_codecs[i]) == NULL) return CG_ERR_INVALID_CODEC;
+    }
+    for (int32_t i = 0; i < n_costs; ++i) {
+        if (costs_opt[i].struct_size != (uint32_t)sizeof(CgTensorCodecCost) ||
+            costs_opt[i].abi_version != CG_CODEC_ABI_VERSION) {
+            return CG_ERR_ABI_MISMATCH;
+        }
+        if (cg_plan_find_meta(costs_opt[i].codec_id) == NULL) return CG_ERR_INVALID_CODEC;
+        if (costs_opt[i].svd_rank < 0 ||
+            !cg_plan_is_finite_f32(costs_opt[i].delta_ear) ||
+            !cg_plan_is_finite_f32(costs_opt[i].delta_kl) ||
+            !cg_plan_is_finite_f32(costs_opt[i].delta_cvar10_tv) ||
+            !cg_plan_is_finite_f32(costs_opt[i].interaction_adj)) {
+            return CG_ERR_INVALID_ARG;
+        }
+    }
+    for (int32_t t = 0; t < n_tensors; ++t) {
+        if (tensors[t].struct_size != (uint32_t)sizeof(CgTensorSensitivity) ||
+            tensors[t].abi_version != CG_CODEC_ABI_VERSION) {
+            return CG_ERR_ABI_MISMATCH;
+        }
+        if (tensors[t].n_rows <= 0 || tensors[t].k_cols <= 0 ||
+            !cg_plan_is_finite_f64(tensors[t].sensitivity_kl_per_bit) ||
+            tensors[t].sensitivity_kl_per_bit < 0.0) {
+            return CG_ERR_INVALID_ARG;
+        }
+        if (tensors[t].cost_count > 0u) {
+            if (costs_opt == NULL ||
+                tensors[t].cost_offset > (uint32_t)n_costs ||
+                tensors[t].cost_count > (uint32_t)n_costs - tensors[t].cost_offset) {
+                return CG_ERR_INVALID_ARG;
+            }
+            for (uint32_t j = 0u; j < tensors[t].cost_count; ++j) {
+                if (costs_opt[tensors[t].cost_offset + j].tensor_id != tensors[t].tensor_id) {
+                    return CG_ERR_INVALID_ARG;
+                }
+            }
+        }
+        if (tensors[t].min_codec_id > 0u) {
+            uint32_t bpw_min = 0u;
+            int32_t qrc = cg_plan_query_bpw(tensors[t].min_codec_id, &bpw_min);
+            if (qrc != CG_ERR_OK) return qrc;
+        }
+        if (tensors[t].max_codec_id > 0u) {
+            uint32_t bpw_max = 0u;
+            int32_t qrc = cg_plan_query_bpw(tensors[t].max_codec_id, &bpw_max);
+            if (qrc != CG_ERR_OK) return qrc;
+        }
+    }
+
+    int32_t enforce_tops = ((budget->flags & CG_PLAN_ENFORCE_TOPS_FLOOR) != 0u) ? 1 : 0;
+    int32_t optimize_ear = ((budget->flags & CG_PLAN_OPTIMIZE_EAR) != 0u) ? 1 : 0;
+    CgCand** cands = (CgCand**)calloc((size_t)n_tensors, sizeof(CgCand*));
+    int32_t* cand_n = (int32_t*)calloc((size_t)n_tensors, sizeof(int32_t));
+    int32_t* chosen_idx = (int32_t*)calloc((size_t)n_tensors, sizeof(int32_t));
+    if (cands == NULL || cand_n == NULL || chosen_idx == NULL) {
+        free(cands);
+        free(cand_n);
+        free(chosen_idx);
+        return CG_ERR_INVALID_ARG;
+    }
+
+    int32_t rc = CG_ERR_OK;
+    for (int32_t t = 0; t < n_tensors; ++t) {
+        const CgTensorSensitivity* ts = &tensors[t];
+        uint32_t min_bpw = 0u;
+        uint32_t max_bpw = 0u;
+        if (ts->min_codec_id > 0u) {
+            rc = cg_plan_query_bpw(ts->min_codec_id, &min_bpw);
+            if (rc != CG_ERR_OK) goto cleanup;
+        }
+        if (ts->max_codec_id > 0u) {
+            rc = cg_plan_query_bpw(ts->max_codec_id, &max_bpw);
+            if (rc != CG_ERR_OK) goto cleanup;
+        }
+        if (min_bpw > 0u && max_bpw > 0u && min_bpw > max_bpw) {
+            rc = CG_ERR_INVALID_ARG;
+            goto cleanup;
+        }
+        int32_t cap = (ts->cost_count > 0u) ? (int32_t)ts->cost_count : n_allowed;
+        cands[t] = (CgCand*)calloc((size_t)cap, sizeof(CgCand));
+        if (cands[t] == NULL) {
+            rc = CG_ERR_INVALID_ARG;
+            goto cleanup;
+        }
+        int32_t count = 0;
+        if (ts->cost_count > 0u) {
+            for (uint32_t j = 0u; j < ts->cost_count; ++j) {
+                const CgTensorCodecCost* cc = &costs_opt[ts->cost_offset + j];
+                if (cg_plan_codec_allowed(cc->codec_id, allowed_codecs, n_allowed) == 0) continue;
+                uint32_t cid_bpw = 0u;
+                rc = cg_plan_query_bpw(cc->codec_id, &cid_bpw);
+                if (rc != CG_ERR_OK) goto cleanup;
+                if (min_bpw > 0u && cid_bpw < min_bpw) continue;
+                if (max_bpw > 0u && cid_bpw > max_bpw) continue;
+                if (enforce_tops != 0 && cg_plan_is_dominated(cc->codec_id, allowed_codecs, n_allowed) != 0) continue;
+                if (budget->max_cvar10_tv > 0.0f && cc->delta_cvar10_tv > budget->max_cvar10_tv) continue;
+                uint64_t eb = 0u;
+                rc = cg_plan_est_bytes(ts->n_rows, ts->k_cols, cid_bpw, cc->svd_rank, &eb);
+                if (rc != CG_ERR_OK) goto cleanup;
+                const CgPlanCodecMeta* meta = cg_plan_find_meta(cc->codec_id);
+                if (meta == NULL) {
+                    rc = CG_ERR_INVALID_CODEC;
+                    goto cleanup;
+                }
+                double eff_ear = cg_plan_adjust_cost(
+                    (double)cc->delta_ear, (double)cc->interaction_adj, meta, ts->n_rows, ts->k_cols, budget->flags
+                );
+                double raw_obj = (optimize_ear != 0)
+                    ? (double)cc->delta_ear
+                    : ((cc->delta_kl > 0.0f) ? (double)cc->delta_kl : (double)cc->delta_ear);
+                double eff_obj = (optimize_ear != 0)
+                    ? eff_ear
+                    : cg_plan_adjust_cost(raw_obj, (double)cc->interaction_adj, meta, ts->n_rows, ts->k_cols, budget->flags);
+                cands[t][count].codec_id = cc->codec_id;
+                cands[t][count].svd_rank = cc->svd_rank;
+                cands[t][count].est_bytes = eb;
+                cands[t][count].eff_ear = eff_ear;
+                cands[t][count].eff_obj = eff_obj;
+                count++;
+            }
+        } else {
+            for (int32_t j = 0; j < n_allowed; ++j) {
+                uint32_t cid = allowed_codecs[j];
+                uint32_t cid_bpw = 0u;
+                rc = cg_plan_query_bpw(cid, &cid_bpw);
+                if (rc != CG_ERR_OK) goto cleanup;
+                if (min_bpw > 0u && cid_bpw < min_bpw) continue;
+                if (max_bpw > 0u && cid_bpw > max_bpw) continue;
+                if (enforce_tops != 0 && cg_plan_is_dominated(cid, allowed_codecs, n_allowed) != 0) continue;
+                double bpw = (double)cid_bpw / 1000.0;
+                double dkl = ts->sensitivity_kl_per_bit * ((16.0 > bpw) ? (16.0 - bpw) : 0.0);
+                double dear = dkl * 0.5;
+                if (dear > 1.0) dear = 1.0;
+                double dcvar = dear * 1.5;
+                if (dcvar > 1.0) dcvar = 1.0;
+                if (budget->max_cvar10_tv > 0.0f && dcvar > (double)budget->max_cvar10_tv) continue;
+                uint64_t eb = 0u;
+                rc = cg_plan_est_bytes(ts->n_rows, ts->k_cols, cid_bpw, 0, &eb);
+                if (rc != CG_ERR_OK) goto cleanup;
+                const CgPlanCodecMeta* meta = cg_plan_find_meta(cid);
+                if (meta == NULL) {
+                    rc = CG_ERR_INVALID_CODEC;
+                    goto cleanup;
+                }
+                double eff_ear = cg_plan_adjust_cost(dear, 0.0, meta, ts->n_rows, ts->k_cols, budget->flags);
+                double eff_obj = (optimize_ear != 0)
+                    ? eff_ear
+                    : cg_plan_adjust_cost((dkl > 0.0) ? dkl : dear, 0.0, meta, ts->n_rows, ts->k_cols, budget->flags);
+                cands[t][count].codec_id = cid;
+                cands[t][count].svd_rank = 0;
+                cands[t][count].est_bytes = eb;
+                cands[t][count].eff_ear = eff_ear;
+                cands[t][count].eff_obj = eff_obj;
+                count++;
+            }
+        }
+        if (count == 0) {
+            rc = CG_ERR_BUDGET_INFEASIBLE;
+            goto cleanup;
+        }
+        cand_n[t] = count;
+        int32_t best = 0;
+        for (int32_t j = 1; j < count; ++j) {
+            const CgCand* a = &cands[t][j];
+            const CgCand* b = &cands[t][best];
+            if (a->est_bytes < b->est_bytes ||
+                (a->est_bytes == b->est_bytes && a->eff_obj < b->eff_obj) ||
+                (a->est_bytes == b->est_bytes && a->eff_obj == b->eff_obj && a->codec_id < b->codec_id) ||
+                (a->est_bytes == b->est_bytes && a->eff_obj == b->eff_obj && a->codec_id == b->codec_id && a->svd_rank < b->svd_rank)) {
+                best = j;
+            }
+        }
+        chosen_idx[t] = best;
+    }
+
+    uint64_t total_bytes = 0u;
+    double total_ear_drop = 0.0;
+    for (int32_t t = 0; t < n_tensors; ++t) {
+        const CgCand* cur = &cands[t][chosen_idx[t]];
+        if (total_bytes > UINT64_MAX - cur->est_bytes) {
+            rc = CG_ERR_OVERFLOW;
+            goto cleanup;
+        }
+        total_bytes += cur->est_bytes;
+        total_ear_drop += cur->eff_ear;
+    }
+    if (budget->target_bytes > 0u && total_bytes > budget->target_bytes) {
+        rc = CG_ERR_BUDGET_INFEASIBLE;
+        goto cleanup;
+    }
+
+    for (;;) {
+        int32_t ear_ok = (budget->target_ear_floor <= 0.0f) || ((1.0 - total_ear_drop) >= (double)budget->target_ear_floor);
+        if (budget->target_bytes == 0u && ear_ok != 0) break;
+
+        int32_t best_t = -1;
+        int32_t best_j = -1;
+        double best_score = -1.0;
+        double best_gain = -1.0;
+        for (int32_t t = 0; t < n_tensors; ++t) {
+            const CgCand* cur = &cands[t][chosen_idx[t]];
+            for (int32_t j = 0; j < cand_n[t]; ++j) {
+                if (j == chosen_idx[t]) continue;
+                const CgCand* nxt = &cands[t][j];
+                double gain = cur->eff_obj - nxt->eff_obj;
+                if (gain <= 1e-12) continue;
+                uint64_t new_total = total_bytes - cur->est_bytes + nxt->est_bytes;
+                if (budget->target_bytes > 0u && new_total > budget->target_bytes) continue;
+                uint64_t dbytes = (nxt->est_bytes > cur->est_bytes) ? (nxt->est_bytes - cur->est_bytes) : 0u;
+                double score = gain / (double)((dbytes > 0u) ? dbytes : 1u);
+                int32_t take = 0;
+                if (best_t < 0) {
+                    take = 1;
+                } else if (score > best_score + 1e-15) {
+                    take = 1;
+                } else if (score >= best_score - 1e-15 && score <= best_score + 1e-15) {
+                    if (gain > best_gain + 1e-15) {
+                        take = 1;
+                    } else if (gain >= best_gain - 1e-15 && gain <= best_gain + 1e-15) {
+                        const CgCand* prev = &cands[best_t][best_j];
+                        if (t < best_t || (t == best_t && nxt->codec_id < prev->codec_id) ||
+                            (t == best_t && nxt->codec_id == prev->codec_id && nxt->svd_rank < prev->svd_rank)) {
+                            take = 1;
+                        }
+                    }
+                }
+                if (take != 0) {
+                    best_t = t;
+                    best_j = j;
+                    best_score = score;
+                    best_gain = gain;
+                }
+            }
+        }
+        if (best_t < 0) break;
+        const CgCand* cur = &cands[best_t][chosen_idx[best_t]];
+        const CgCand* nxt = &cands[best_t][best_j];
+        total_bytes = total_bytes - cur->est_bytes + nxt->est_bytes;
+        total_ear_drop = total_ear_drop - cur->eff_ear + nxt->eff_ear;
+        chosen_idx[best_t] = best_j;
+    }
+
+    if (budget->target_bytes > 0u && total_bytes > budget->target_bytes) {
+        rc = CG_ERR_BUDGET_INFEASIBLE;
+        goto cleanup;
+    }
+    if (budget->target_ear_floor > 0.0f && (1.0 - total_ear_drop) < (double)budget->target_ear_floor) {
+        rc = CG_ERR_BUDGET_INFEASIBLE;
+        goto cleanup;
+    }
+
+    for (int32_t t = 0; t < n_tensors; ++t) {
+        const CgCand* ch = &cands[t][chosen_idx[t]];
+        out_choices[t].struct_size = (uint32_t)sizeof(CgTensorCodecChoice);
+        out_choices[t].abi_version = CG_CODEC_ABI_VERSION;
+        out_choices[t].tensor_id = tensors[t].tensor_id;
+        out_choices[t].chosen_codec_id = ch->codec_id;
+        out_choices[t].svd_rank = ch->svd_rank;
+        out_choices[t].est_delta_ear = (float)ch->eff_ear;
+        out_choices[t].est_bytes = ch->est_bytes;
+    }
+
+cleanup:
+    for (int32_t t = 0; t < n_tensors; ++t) {
+        free(cands[t]);
+    }
+    free(cands);
+    free(cand_n);
+    free(chosen_idx);
+    return rc;
+}

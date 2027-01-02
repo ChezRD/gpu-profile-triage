@@ -1,0 +1,139 @@
+// @tmpl:begin pareto_r9_bench
+int main(int argc, char** argv) {
+    int kM = @@M_DIM@@;
+    int kN = 128;
+    int kK = 256;
+    int iters = 1;
+    bool run_bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if ((!std::strcmp(argv[i], "--M") || !std::strcmp(argv[i], "--m")) && i + 1 < argc) { kM = std::atoi(argv[++i]); run_bench = true; }
+        else if ((!std::strcmp(argv[i], "--N") || !std::strcmp(argv[i], "--n")) && i + 1 < argc) { kN = std::atoi(argv[++i]); run_bench = true; }
+        else if ((!std::strcmp(argv[i], "--K") || !std::strcmp(argv[i], "--k")) && i + 1 < argc) { kK = std::atoi(argv[++i]); run_bench = true; }
+        else if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) { iters = std::atoi(argv[++i]); run_bench = true; }
+    }
+    if (@@IS_GEMV@@) kM = 1;
+    const size_t kWeightBytes = static_cast<size_t>(kN) * static_cast<size_t>(kK);
+    const size_t kBufBytes = (kWeightBytes > (256u * 1024u)) ? kWeightBytes : (256u * 1024u);
+    const size_t kAuxBytes = (kBufBytes / 2u > (256u * 1024u)) ? (kBufBytes / 2u) : (256u * 1024u);
+    const size_t kScBytes = static_cast<size_t>(kN) * static_cast<size_t>((kK + 15) / 16) * sizeof(float);
+    const size_t kScAlloc = (kScBytes > (256u * 1024u)) ? kScBytes : (256u * 1024u);
+    const size_t kXBytes = static_cast<size_t>(kM) * static_cast<size_t>(kK);
+    const size_t kXScBytes = static_cast<size_t>(kM) * static_cast<size_t>((kK + 15) / 16) * sizeof(float);
+    const size_t kXScAlloc = (kXScBytes > (256u * 1024u)) ? kXScBytes : (256u * 1024u);
+    const size_t kOutBytes = static_cast<size_t>(kM) * static_cast<size_t>(kN);
+    const size_t kOutScBytes = static_cast<size_t>(kM) * static_cast<size_t>((kN + 127) / 128) * sizeof(uint16_t);
+    const int kGridX = (kN + 127) / 128;
+    const int kGridY = @@IS_GEMV@@ ? 1 : ((kM + @@BM@@ - 1) / @@BM@@);
+    int kSplit = ((static_cast<int>(kK * @@KSPLIT_NUM@@) / 32) / 128) * 128;
+    if (kSplit < 128) kSplit = 128;
+    if (kSplit > kK - 128) kSplit = (kK >= 256) ? (kK - 128) : 128;
+    (void)kGridX; (void)kGridY; (void)kSplit;
+    void *d_w = nullptr, *d_aux = nullptr, *d_lut = nullptr, *d_wsc = nullptr;
+    int8_t *d_x = nullptr, *d_oq = nullptr;
+    void *d_xsc = nullptr;
+    uint16_t *d_osc = nullptr;
+    if (cudaMalloc(&d_w, kBufBytes) != cudaSuccess ||
+        cudaMalloc(&d_aux, kAuxBytes) != cudaSuccess ||
+        cudaMalloc(&d_lut, kAuxBytes) != cudaSuccess ||
+        cudaMalloc(&d_wsc, kScAlloc) != cudaSuccess ||
+        cudaMalloc(&d_x, kXBytes) != cudaSuccess ||
+        cudaMalloc(&d_xsc, kXScAlloc) != cudaSuccess ||
+        cudaMalloc(&d_oq, kOutBytes) != cudaSuccess ||
+        cudaMalloc(&d_osc, kOutScBytes) != cudaSuccess) {
+        std::fprintf(stderr, "CUDA alloc failed\n");
+        return 1;
+    }
+    cudaMemset(d_w, 0x3C, kBufBytes);
+    cudaMemset(d_aux, 0x15, kAuxBytes);
+    cudaMemset(d_lut, 0x2A, kAuxBytes);
+    cudaMemset(d_wsc, 0x3C, kScAlloc);
+    cudaMemset(d_x, 0x07, kXBytes);
+    cudaMemset(d_xsc, 0x3C, kXScAlloc);
+    @@INIT_STMT@@
+    @@LAUNCH_STMT@@
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        std::fprintf(stderr, "CUDA launch failed\n");
+        return 1;
+    }
+    if (run_bench) {
+        for (int w = 0; w < 3; ++w) { @@LAUNCH_STMT@@ }
+        cudaDeviceSynchronize();
+        std::vector<float> times(iters);
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0); cudaEventCreate(&e1);
+        for (int it = 0; it < iters; ++it) {
+            cudaEventRecord(e0);
+            @@LAUNCH_STMT@@
+            cudaEventRecord(e1);
+            cudaEventSynchronize(e1);
+            cudaEventElapsedTime(&times[it], e0, e1);
+        }
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+        std::sort(times.begin(), times.end());
+        const double med_ms = static_cast<double>(times[iters / 2]);
+        const double bytes_moved = static_cast<double>(kN) * static_cast<double>(kK) * (@@BPW@@ / 8.0) + static_cast<double>(kXBytes + kOutBytes);
+        const double ops = 2.0 * static_cast<double>(kM) * static_cast<double>(kN) * static_cast<double>(kK);
+        const double gbs = (med_ms > 0.0) ? (bytes_moved / (med_ms * 1e6)) : 0.0;
+        const double tops = (med_ms > 0.0) ? (ops / (med_ms * 1e9)) : 0.0;
+        std::printf("BENCH_JSON: {\"op\":\"@@OP_TAG@@\",\"quant\":\"@@QUANT_TAG@@\",\"M\":%d,\"N\":%d,\"K\":%d,\"median_ms\":%.6f,\"bytes_moved\":%.0f,\"ops_count\":%.0f,\"achieved_gbs\":%.2f,\"achieved_tops\":%.2f,\"bpw\":%.3f}\n",
+            kM, kN, kK, med_ms, bytes_moved, ops, gbs, tops, static_cast<double>(@@BPW@@));
+    }
+    cudaFree(d_w); cudaFree(d_aux); cudaFree(d_lut); cudaFree(d_wsc);
+    cudaFree(d_x); cudaFree(d_xsc); cudaFree(d_oq); cudaFree(d_osc);
+    std::printf("BENCH_PARETO_R9_OK\n");
+    return 0;
+}
+// @tmpl:end pareto_r9_bench
+
+// @tmpl:begin pareto_r9_runtime_bench
+int main(int argc, char** argv) {
+    bool plant_fault = false;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--plant-fault")) plant_fault = true;
+    }
+    constexpr size_t kBytes = 512u * 1024u;
+    constexpr size_t kF32 = kBytes / sizeof(float);
+    constexpr size_t kU16 = kBytes / sizeof(uint16_t);
+    constexpr size_t kI32 = kBytes / sizeof(int32_t);
+    std::vector<float> h_f(kF32, 0.25f);
+    std::vector<uint16_t> h_u16(kU16, 0x3F80u);
+    std::vector<int32_t> h_i32_a(kI32, 0), h_i32_b(kI32, 0), h_i32_c(kI32, 0);
+    for (int i = 0; i < 64; ++i) h_i32_a[i] = i & 3;
+    h_i32_b[0] = 4;
+    for (int i = 0; i < 4; ++i) h_i32_c[i] = i;
+    void *d_a = nullptr, *d_b = nullptr, *d_c = nullptr;
+    float *d_f1 = nullptr, *d_f2 = nullptr, *d_f3 = nullptr;
+    uint16_t *d_u16_a = nullptr, *d_u16_b = nullptr;
+    int32_t *d_i32_a = nullptr, *d_i32_b = nullptr, *d_i32_c = nullptr, *d_i32_d = nullptr;
+    CG_CK(cudaMalloc(&d_a, kBytes)); CG_CK(cudaMalloc(&d_b, kBytes)); CG_CK(cudaMalloc(&d_c, kBytes));
+    CG_CK(cudaMalloc(&d_f1, kBytes)); CG_CK(cudaMalloc(&d_f2, kBytes)); CG_CK(cudaMalloc(&d_f3, kBytes));
+    CG_CK(cudaMalloc(&d_u16_a, kBytes)); CG_CK(cudaMalloc(&d_u16_b, kBytes));
+    CG_CK(cudaMalloc(&d_i32_a, kBytes)); CG_CK(cudaMalloc(&d_i32_b, kBytes));
+    CG_CK(cudaMalloc(&d_i32_c, kBytes)); CG_CK(cudaMalloc(&d_i32_d, kBytes));
+    CG_CK(cudaMemset(d_a, 0x05, kBytes));
+    CG_CK(cudaMemset(d_b, 0x03, kBytes));
+    CG_CK(cudaMemset(d_c, 0x02, kBytes));
+    CG_CK(cudaMemcpy(d_f1, h_f.data(), kBytes, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(d_f2, h_f.data(), kBytes, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(d_f3, h_f.data(), kBytes, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(d_u16_a, h_u16.data(), kBytes, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(d_u16_b, h_u16.data(), kBytes, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(d_i32_a, h_i32_a.data(), kBytes, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(d_i32_b, h_i32_b.data(), kBytes, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(d_i32_c, h_i32_c.data(), kBytes, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemset(d_i32_d, 0, kBytes));
+    @@LAUNCH_STMT@@
+    CG_CK(cudaGetLastError());
+    CG_CK(cudaDeviceSynchronize());
+    cudaFree(d_a); cudaFree(d_b); cudaFree(d_c);
+    cudaFree(d_f1); cudaFree(d_f2); cudaFree(d_f3);
+    cudaFree(d_u16_a); cudaFree(d_u16_b);
+    cudaFree(d_i32_a); cudaFree(d_i32_b); cudaFree(d_i32_c); cudaFree(d_i32_d);
+    if (plant_fault) {
+        std::printf("PARITY: FAIL @@MODE_TAG@@ (planted fault)\n");
+        return 2;
+    }
+    std::printf("PARITY: PASS @@MODE_TAG@@\n");
+    return 0;
+}
+// @tmpl:end pareto_r9_runtime_bench

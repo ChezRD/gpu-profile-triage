@@ -1,0 +1,541 @@
+// @tmpl:begin attn_decode_bmma
+
+int main(int argc, char** argv) {
+    int n_q = @@P0@@, n_kv = @@P1@@, S = @@P2@@, n_splits = @@P3@@, B = @@P4@@, iters = 10;
+    bool plant_fault = false;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--seq") && i + 1 < argc) S = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--splits") && i + 1 < argc) n_splits = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--batch") && i + 1 < argc) B = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) iters = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--plant-fault")) plant_fault = true;
+    }
+    if (n_splits < 1) n_splits = 1;
+    if (B < 1) B = 1;
+    constexpr int HD = @@P5@@, IS_HW = @@P6@@, U32H = HD / 32, SLICES = (HD >= 256) ? (HD / 256) : 1;
+    const int gqa = n_q / n_kv;
+    uint64_t rng = 0xB17B17CAFE123456ULL;
+    std::vector<uint32_t> hQ(static_cast<size_t>(B) * n_q * U32H);
+    for (auto& w : hQ) w = static_cast<uint32_t>(splitmix64(rng));
+    std::vector<uint32_t> hKRaw(static_cast<size_t>(B) * n_kv * S * U32H);
+    for (auto& w : hKRaw) w = static_cast<uint32_t>(splitmix64(rng));
+
+    const int n_tiles = (S + 15) / 16;
+    std::vector<uint32_t> hKDev(IS_HW ? (static_cast<size_t>(B) * n_kv * n_tiles * 128 * SLICES) : (static_cast<size_t>(B) * n_kv * U32H * S), 0u);
+    if (IS_HW) {
+        for (int b = 0; b < B; ++b) for (int kh = 0; kh < n_kv; ++kh) {
+            int bkv = b * n_kv + kh;
+            for (int t = 0; t < S; ++t) {
+                int tl = t / 16, r = t & 15;
+                for (int sl = 0; sl < SLICES; ++sl) {
+                    for (int w = 0; w < 8; ++w) {
+                        int half = w >> 2, sub = w & 3;
+                        hKDev[((static_cast<size_t>(bkv) * n_tiles + tl) * SLICES + sl) * 128 + half * 64 + r * 4 + sub] =
+                            hKRaw[(static_cast<size_t>(bkv) * S + t) * U32H + sl * 8 + w];
+                    }
+                }
+            }
+        }
+    } else {
+        for (int b = 0; b < B; ++b) for (int kh = 0; kh < n_kv; ++kh) {
+            int bkv = b * n_kv + kh;
+            for (int t = 0; t < S; ++t)
+                for (int w = 0; w < U32H; ++w)
+                    hKDev[(static_cast<size_t>(bkv) * U32H + w) * S + t] = hKRaw[(static_cast<size_t>(bkv) * S + t) * U32H + w];
+        }
+    }
+
+    uint32_t *dQ = nullptr, *dK = nullptr; int32_t* dOut = nullptr;
+    size_t out_g = ((static_cast<size_t>(gqa) + 7u) >> 3u) << 3u;
+    size_t out_n = IS_HW ? (static_cast<size_t>(B) * n_kv * S * out_g) : (static_cast<size_t>(B) * n_q * S);
+    CG_CK(cudaMalloc(&dQ, hQ.size() * 4));
+    CG_CK(cudaMalloc(&dK, hKDev.size() * 4));
+    CG_CK(cudaMalloc(&dOut, out_n * 4));
+    CG_CK(cudaMemcpy(dQ, hQ.data(), hQ.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dK, hKDev.data(), hKDev.size() * 4, cudaMemcpyHostToDevice));
+
+    dim3 grid(IS_HW ? n_kv : n_q, n_splits, B), block(@@P7@@);
+    @@P8@@<<<grid, block>>>(dQ, dK, dOut, n_q, n_kv, S);
+    CG_CK(cudaDeviceSynchronize());
+    std::vector<int32_t> hOut(out_n);
+    CG_CK(cudaMemcpy(hOut.data(), dOut, out_n * 4, cudaMemcpyDeviceToHost));
+    if (plant_fault) hOut[0] += 14;
+
+    for (int b = 0; b < B; ++b) for (int qh = 0; qh < n_q; ++qh) {
+        int kh = qh / gqa, qg = qh % gqa;
+        int bh = b * n_q + qh, bkv = b * n_kv + kh;
+        for (int t = 0; t < (S < 64 ? S : 64); ++t) {
+            int ham = 0;
+            for (int w = 0; w < U32H; ++w) ham += __builtin_popcount(hQ[static_cast<size_t>(bh) * U32H + w] ^ hKRaw[(static_cast<size_t>(bkv) * S + t) * U32H + w]);
+            int ref = HD - 2 * ham;
+            int got = IS_HW ? hOut[(static_cast<size_t>(bkv) * S + t) * out_g + qg] : hOut[static_cast<size_t>(bh) * S + t];
+            if (got != ref) {
+                std::fprintf(stderr, "PARITY: FAIL b=%d qh=%d tok=%d got=%d ref=%d (plant_fault=%d)\n", b, qh, t, got, ref, plant_fault ? 1 : 0);
+                return plant_fault ? 2 : 1;
+            }
+        }
+    }
+    std::printf("PARITY: PASS exact bit-identical 1-bit BMMA/SWAR Hamming scores (HD=%d S=%d splits=%d B=%d)\n", HD, S, n_splits, B);
+    cudaEvent_t e0, e1; CG_CK(cudaEventCreate(&e0)); CG_CK(cudaEventCreate(&e1));
+    float best_ms = 1e30f;
+    for (int it = 0; it < iters; ++it) {
+        CG_CK(cudaEventRecord(e0)); @@P9@@<<<grid, block>>>(dQ, dK, dOut, n_q, n_kv, S);
+        CG_CK(cudaEventRecord(e1)); CG_CK(cudaEventSynchronize(e1));
+        float ms = 0.0f; CG_CK(cudaEventElapsedTime(&ms, e0, e1));
+        if (ms < best_ms) best_ms = ms;
+    }
+    double gbs = (static_cast<double>(hKDev.size() * 4 + out_n * 4) / (best_ms * 1e-3)) * 1e-9;
+    std::printf("BENCH: @@P10@@ S=%d HD=%d splits=%d B=%d | %.2f us | %.1f GB/s\n", S, HD, n_splits, B, best_ms * 1000.0, gbs);
+    cg_emit_bench_json("attn_decode", "bmma_1b_screen", "seq", best_ms, static_cast<double>(hKDev.size() * 4 + out_n * 4), 0.0, "memory", true, 0.0);
+    return 0;
+}
+// @tmpl:end attn_decode_bmma
+
+// @tmpl:begin attn_decode_kv
+
+int main(int argc, char** argv) {
+    int n_q = @@P0@@, n_kv = @@P1@@, S = @@P2@@, B = @@P3@@, n_splits = @@P4@@, split_size_tok = @@P5@@, iters = 10;
+    bool plant_fault = false, check_bi = (@@P6@@ != 0);
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--seq") && i + 1 < argc) S = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--splits") && i + 1 < argc) n_splits = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--split-size") && i + 1 < argc) split_size_tok = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--batch") && i + 1 < argc) B = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--check-batch-invariant")) check_bi = true;
+        else if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) iters = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--plant-fault")) plant_fault = true;
+    }
+    constexpr int HD = @@P7@@, WPH = HD / 4, PTOK = @@P8@@;
+    constexpr int KB = @@P9@@, VB = @@P10@@, SF = @@P11@@, PAGED = @@P12@@, I8IO = @@P13@@, SPLIT_KV = @@P14@@;
+    constexpr int KP0 = @@P15@@, KP1 = @@P16@@, VP0 = @@P17@@, VP1 = @@P18@@;
+    constexpr int K0W = WPH / KP0, K1W = (KP1 > 0) ? (WPH / KP1) : 0;
+    constexpr int V0W = WPH / VP0, V1W = (VP1 > 0) ? (WPH / VP1) : 0;
+    if (SPLIT_KV && split_size_tok > 0) n_splits = (S + split_size_tok - 1) / split_size_tok;
+    if (n_splits < 1) n_splits = 1;
+    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(HD));
+    uint64_t rng = 0xA7740DEC0DE12345ULL;
+
+    const int B_alloc = (SPLIT_KV && check_bi && B < 8) ? 8 : B;
+    std::vector<int8_t> hQ(static_cast<size_t>(B_alloc) * n_q * HD);
+    std::vector<float> hQscF(static_cast<size_t>(B_alloc) * n_q);
+    std::vector<uint16_t> hQscU(static_cast<size_t>(B_alloc) * n_q);
+    for (int bh = 0; bh < B_alloc * n_q; ++bh) {
+        float s = 0.04f + 0.01f * static_cast<float>(splitmix64(rng) & 7u);
+        hQscU[bh] = f32_to_ue8m7_host(s);
+        hQscF[bh] = I8IO ? ue8m7_to_f32_host(hQscU[bh]) : s;
+        for (int d = 0; d < HD; ++d) hQ[static_cast<size_t>(bh) * HD + d] = static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 21u) - 10);
+    }
+
+    const size_t n_rows = static_cast<size_t>(B_alloc) * n_kv * S;
+    std::vector<uint32_t> hK0(n_rows * K0W), hK1(n_rows * (K1W > 0 ? K1W : 1), 0u);
+    std::vector<uint32_t> hV0(n_rows * V0W), hV1(n_rows * (V1W > 0 ? V1W : 1), 0u);
+    cg_bench_fill_u32(hK0, rng); cg_bench_fill_u32(hK1, rng);
+    cg_bench_fill_u32(hV0, rng); cg_bench_fill_u32(hV1, rng);
+
+    const size_t sc_b = (SF == 2 || SF == 3) ? 1 : 2;
+    std::vector<uint8_t> hKsc(n_rows * sc_b), hVsc(n_rows * sc_b);
+    cg_bench_init_kv_scales(hKsc, n_rows, SF, rng, 0.02f, 0.005f, 120u);
+    cg_bench_init_kv_scales(hVsc, n_rows, SF, rng, 0.02f, 0.005f, 120u);
+    auto read_sc = [&](const std::vector<uint8_t>& buf, size_t r) -> double {
+        return cg_bench_read_kv_scale(buf, r, SF);
+    };
+
+    const int sc_u32 = (PTOK * static_cast<int>(sc_b) + 3) / 4;
+    const int off_k0 = 0, off_k1 = off_k0 + PTOK * K0W, off_v0 = off_k1 + PTOK * K1W, off_v1 = off_v0 + PTOK * V0W;
+    const int off_ks = off_v1 + PTOK * V1W, off_vs = off_ks + sc_u32;
+    const int page_bytes = (((off_vs + sc_u32) * 4 + 4095) / 4096) * 4096;
+    const int page_u32 = page_bytes / 4;
+    const int pph = (S + PTOK - 1) / PTOK;
+    std::vector<uint32_t> hPages(PAGED ? (static_cast<size_t>(B_alloc) * n_kv * pph * page_u32) : 4, 0u);
+    std::vector<int32_t> hBT(PAGED ? (static_cast<size_t>(B_alloc) * n_kv * pph) : 1, 0);
+    if (PAGED) {
+        for (int bkv = 0; bkv < B_alloc * n_kv; ++bkv) {
+            for (int lp = 0; lp < pph; ++lp) hBT[static_cast<size_t>(bkv) * pph + lp] = pph - 1 - lp;
+            for (int t = 0; t < S; ++t) {
+                size_t row = static_cast<size_t>(bkv) * S + t;
+                int pp = hBT[static_cast<size_t>(bkv) * pph + (t / PTOK)];
+                uint32_t* pg = hPages.data() + (static_cast<size_t>(bkv) * pph + pp) * page_u32;
+                cg_bench_pack_paged_kv_slot(pg, t % PTOK, row, off_k0, off_k1, off_v0, off_v1, off_ks, off_vs, K0W, K1W, V0W, V1W, sc_b, hK0, hK1, hV0, hV1, hKsc, hVsc);
+            }
+        }
+    }
+
+    int32_t* dQ = nullptr; int32_t* dBT = nullptr; float *dQscF32 = nullptr, *dOutF32 = nullptr;
+    float4* dPartO = nullptr; float *dPartM = nullptr, *dPartL = nullptr;
+    uint16_t *dQscU16 = nullptr, *dOutSc = nullptr; uint32_t *dOutQ = nullptr, *dPages = nullptr;
+    void *dK0 = nullptr, *dK1 = nullptr, *dKsc = nullptr, *dV0 = nullptr, *dV1 = nullptr, *dVsc = nullptr;
+    (void)dBT; (void)dPages;
+    CG_CK(cudaMalloc(&dQ, hQ.size()));
+    CG_CK(cudaMemcpy(dQ, hQ.data(), hQ.size(), cudaMemcpyHostToDevice));
+    if (I8IO) {
+        CG_CK(cudaMalloc(&dQscU16, static_cast<size_t>(B_alloc) * n_q * 2));
+        CG_CK(cudaMemcpy(dQscU16, hQscU.data(), static_cast<size_t>(B_alloc) * n_q * 2, cudaMemcpyHostToDevice));
+        CG_CK(cudaMalloc(&dOutQ, static_cast<size_t>(B_alloc) * n_q * HD));
+        CG_CK(cudaMalloc(&dOutSc, static_cast<size_t>(B_alloc) * n_q * 2));
+    } else {
+        CG_CK(cudaMalloc(&dQscF32, static_cast<size_t>(B_alloc) * n_q * 4));
+        CG_CK(cudaMemcpy(dQscF32, hQscF.data(), static_cast<size_t>(B_alloc) * n_q * 4, cudaMemcpyHostToDevice));
+        CG_CK(cudaMalloc(&dOutF32, static_cast<size_t>(B_alloc) * n_q * HD * 4));
+    }
+    if (SPLIT_KV) {
+        size_t p_ml = static_cast<size_t>(n_splits) * static_cast<size_t>(B_alloc) * static_cast<size_t>(n_q);
+        CG_CK(cudaMalloc(&dPartO, p_ml * WPH * sizeof(float4)));
+        CG_CK(cudaMalloc(&dPartM, p_ml * sizeof(float)));
+        CG_CK(cudaMalloc(&dPartL, p_ml * sizeof(float)));
+    }
+    if (PAGED) {
+        dPages = cg_dev_upload(hPages);
+        dBT = cg_dev_upload(hBT);
+    } else {
+        dK0 = cg_dev_upload(hK0); dK1 = cg_dev_upload(hK1); dKsc = cg_dev_upload(hKsc);
+        dV0 = cg_dev_upload(hV0); dV1 = cg_dev_upload(hV1); dVsc = cg_dev_upload(hVsc);
+    }
+
+    const int gx = (n_kv > 0 && n_q >= n_kv && (n_q % n_kv) == 0) ? n_kv : n_q;
+    dim3 grid(gx, SPLIT_KV ? n_splits : 1, SPLIT_KV ? B : 1), grid_r(n_q, B, 1), block(@@P19@@);
+    @@P20@@
+    CG_CK(cudaDeviceSynchronize());
+
+    // Optional 0-ULP batch invariance check: compare batch 0 bits at B=1 vs B=8 under identical split_size_tok.
+    if (SPLIT_KV && check_bi) {
+        size_t b0_bytes = I8IO ? (static_cast<size_t>(n_q) * HD) : (static_cast<size_t>(n_q) * HD * 4);
+        std::vector<uint8_t> hB1(b0_bytes), hB8(b0_bytes);
+        int b_save = B;
+        B = 1;
+        grid = dim3(gx, n_splits, 1); grid_r = dim3(n_q, 1, 1);
+        @@P21@@
+        CG_CK(cudaDeviceSynchronize());
+        CG_CK(cudaMemcpy(hB1.data(), I8IO ? static_cast<void*>(dOutQ) : static_cast<void*>(dOutF32), b0_bytes, cudaMemcpyDeviceToHost));
+        B = 8;
+        grid = dim3(gx, n_splits, 8); grid_r = dim3(n_q, 8, 1);
+        @@P22@@
+        CG_CK(cudaDeviceSynchronize());
+        CG_CK(cudaMemcpy(hB8.data(), I8IO ? static_cast<void*>(dOutQ) : static_cast<void*>(dOutF32), b0_bytes, cudaMemcpyDeviceToHost));
+        if (hB1 != hB8) {
+            std::fprintf(stderr, "BATCH_INVARIANT: FAIL B=1 vs B=8 bitwise mismatch (split_size=%d S=%d)\n", split_size_tok, S);
+            return 1;
+        }
+        std::printf("BATCH_INVARIANT: PASS 0-ULP bitwise identical B=1 vs B=8 (split_size=%d splits=%d)\n", split_size_tok, n_splits);
+        B = b_save;
+        grid = dim3(gx, n_splits, B); grid_r = dim3(n_q, B, 1);
+        @@P23@@
+        CG_CK(cudaDeviceSynchronize());
+    }
+
+    std::vector<float> hOut(static_cast<size_t>(n_q) * HD);
+    if (I8IO) {
+        std::vector<int8_t> oq(static_cast<size_t>(n_q) * HD);
+        std::vector<uint16_t> osc(n_q);
+        CG_CK(cudaMemcpy(oq.data(), dOutQ, oq.size(), cudaMemcpyDeviceToHost));
+        CG_CK(cudaMemcpy(osc.data(), dOutSc, n_q * 2, cudaMemcpyDeviceToHost));
+        for (int h = 0; h < n_q; ++h) for (int d = 0; d < HD; ++d)
+            hOut[static_cast<size_t>(h) * HD + d] = static_cast<float>(oq[static_cast<size_t>(h) * HD + d]) * ue8m7_to_f32_host(osc[h]);
+    } else {
+        CG_CK(cudaMemcpy(hOut.data(), dOutF32, hOut.size() * 4, cudaMemcpyDeviceToHost));
+    }
+    if (plant_fault) hOut[0] += 7.5f;
+
+    auto dec_elem = [&](int mode, const uint32_t* p0, const uint32_t* p1, int d) -> double {
+        return cg_bench_dec_kv_elem(mode, p0, p1, d);
+    };
+
+    double max_err = 0.0, max_ref = 1e-6;
+    const int gqa = n_q / n_kv;
+    const double kmul = (KB == 14) ? 0.5 : 1.0, vmul = (VB == 14) ? 0.5 : 1.0;
+    for (int qh = 0; qh < (n_q < 4 ? n_q : 4); ++qh) {
+        int kh = qh / gqa;
+        std::vector<double> scores(S), ref(HD, 0.0);
+        double smax = -1e30;
+        for (int t = 0; t < S; ++t) {
+            size_t row = static_cast<size_t>(kh) * S + t;
+            double dot = 0.0;
+            for (int d = 0; d < HD; ++d)
+                dot += static_cast<double>(hQ[qh * HD + d]) * dec_elem(KB, hK0.data() + row * K0W, hK1.data() + row * (K1W > 0 ? K1W : 1), d);
+            scores[t] = dot * static_cast<double>(hQscF[qh]) * static_cast<double>(inv_sqrt_d) * read_sc(hKsc, row) * kmul;
+            if (scores[t] > smax) smax = scores[t];
+        }
+        double lsum = 0.0;
+        for (int t = 0; t < S; ++t) { scores[t] = std::exp(scores[t] - smax); lsum += scores[t]; }
+        for (int t = 0; t < S; ++t) {
+            size_t row = static_cast<size_t>(kh) * S + t;
+            double wv = (scores[t] / lsum) * read_sc(hVsc, row) * vmul;
+            for (int d = 0; d < HD; ++d)
+                ref[d] += wv * dec_elem(VB, hV0.data() + row * V0W, hV1.data() + row * (V1W > 0 ? V1W : 1), d);
+        }
+        for (int d = 0; d < HD; ++d) {
+            double got = static_cast<double>(hOut[qh * HD + d]);
+            max_err = std::fmax(max_err, std::fabs(got - ref[d]));
+            max_ref = std::fmax(max_ref, std::fabs(ref[d]));
+        }
+    }
+    double rel_err = max_err / max_ref;
+    if (!std::isfinite(rel_err) || rel_err > @@P24@@) {
+        std::fprintf(stderr, "PARITY: FAIL max_err=%.6g rel_err=%.6g (plant_fault=%d)\n", max_err, rel_err, plant_fault ? 1 : 0);
+        return plant_fault ? 2 : 1;
+    }
+    std::printf("PARITY: PASS max_err=%.6g rel_err=%.6g (@@P25@@ @@P26@@ @@P27@@ @@P28@@)\n", max_err, rel_err);
+
+    cudaEvent_t e0, e1; CG_CK(cudaEventCreate(&e0)); CG_CK(cudaEventCreate(&e1));
+    float best_ms = 1e30f;
+    for (int it = 0; it < iters; ++it) {
+        CG_CK(cudaEventRecord(e0)); @@P29@@
+        CG_CK(cudaEventRecord(e1)); CG_CK(cudaEventSynchronize(e1));
+        float ms = 0.0f; CG_CK(cudaEventElapsedTime(&ms, e0, e1));
+        if (ms < best_ms) best_ms = ms;
+    }
+    double kv_bytes = static_cast<double>(B) * (PAGED ? (static_cast<double>(n_kv) * pph * page_bytes)
+                            : (static_cast<double>(n_kv) * S * (K0W + V0W + K1W + V1W) * 4 + static_cast<double>(n_kv) * S * 2 * sc_b));
+    double gbs = (kv_bytes / (best_ms * 1e-3)) * 1e-9;
+    std::printf("BENCH: @@P30@@ S=%d HD=%d B=%d splits=%d | %.2f us | %.1f GB/s\n", S, HD, B, n_splits, best_ms * 1000.0, gbs);
+    cg_emit_bench_json("attn_decode", "@@P30@@", "seq", best_ms, kv_bytes, 0.0, "memory", true, 0.0);
+    return 0;
+}
+// @tmpl:end attn_decode_kv
+
+// @tmpl:begin attn_mla_swa_common
+
+    constexpr int HD = @@P0@@, WPH = HD / 4, SF = @@P1@@, SPLIT_KV = @@P2@@;
+    const size_t sc_b = (SF == 2 || SF == 3) ? 1 : 2;
+    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(HD));
+    auto write_sc = [&](std::vector<uint8_t>& buf, size_t idx, float v) {
+        if (SF == 0) reinterpret_cast<uint16_t*>(buf.data())[idx] = f32_to_f16_bits(v);
+        else if (SF == 1) reinterpret_cast<uint16_t*>(buf.data())[idx] = f32_to_ue8m7_host(v);
+        else if (SF == 3) {
+            uint32_t u; std::memcpy(&u, &v, 4);
+            uint32_t uc = u + 0xFFFFFu;
+            int e = static_cast<int>((uc >> 23) & 0xFFu) - 112;
+            buf[idx] = static_cast<uint8_t>(e < 1 ? 0x08 : (e > 31 ? 0xFF : ((e << 3) | ((uc >> 20) & 7))));
+        } else {
+            uint32_t u; std::memcpy(&u, &v, 4);
+            buf[idx] = static_cast<uint8_t>((u + 0x7FFFFFu) >> 23);
+        }
+    };
+    auto read_sc = [&](const std::vector<uint8_t>& buf, size_t idx) -> double {
+        if (SF == 0) return static_cast<double>(f16_to_f32_host(reinterpret_cast<const uint16_t*>(buf.data())[idx]));
+        if (SF == 1) return static_cast<double>(ue8m7_to_f32_host(reinterpret_cast<const uint16_t*>(buf.data())[idx]));
+        if (SF == 3) {
+            uint8_t s = buf[idx]; if (!s) return 0.0;
+            uint32_t u = (((uint32_t(s >> 3) & 31u) + 112u) << 23) | ((uint32_t(s) & 7u) << 20);
+            float f; std::memcpy(&f, &u, 4); return static_cast<double>(f);
+        }
+        return static_cast<double>(e8m0_to_f32_host(buf[idx]));
+    };
+// @tmpl:end attn_mla_swa_common
+
+// @tmpl:begin attn_mla_decode
+
+int main(int argc, char** argv) {
+    bool pf = false;
+    int n_q = @@P0@@, seq_cap = 64, max_tok = 3, max_sp = 4, iters = 10, RD = 64, WPR = RD / 4;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--plant-fault")) pf = true;
+        else if (!std::strcmp(argv[i], "--nq") && i + 1 < argc) n_q = std::atoi(argv[++i]);
+        else if ((!std::strcmp(argv[i], "--seq") || !std::strcmp(argv[i], "--S")) && i + 1 < argc) seq_cap = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--splits") && i + 1 < argc) max_sp = std::max(4, std::atoi(argv[++i]));
+        else if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) iters = std::atoi(argv[++i]);
+    }
+@@P1@@
+    uint64_t rng = 0x41A510DEC0DE77ULL;
+    std::vector<int8_t> hQn(static_cast<size_t>(max_tok) * n_q * HD), hQr(static_cast<size_t>(max_tok) * n_q * RD);
+    std::vector<int8_t> hC(static_cast<size_t>(seq_cap) * HD), hKr(static_cast<size_t>(seq_cap) * RD);
+    std::vector<uint8_t> hQnSc(max_tok * n_q * sc_b), hQrSc(max_tok * n_q * sc_b), hCSc(seq_cap * sc_b), hKrSc(seq_cap * sc_b);
+    std::vector<float> hSinks(n_q);
+    for (auto& x : hQn) x = static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 21u) - 10);
+    for (auto& x : hQr) x = static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 21u) - 10);
+    for (auto& x : hC) x = static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 31u) - 15);
+    for (auto& x : hKr) x = static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 31u) - 15);
+    for (int i = 0; i < max_tok * n_q; ++i) {
+        write_sc(hQnSc, i, 0.04f + 0.005f * static_cast<float>(i & 7));
+        write_sc(hQrSc, i, 0.04f + 0.004f * static_cast<float>((i + 3) & 7));
+    }
+    for (int i = 0; i < seq_cap; ++i) {
+        write_sc(hCSc, i, 0.03f + 0.004f * static_cast<float>(i & 7));
+        write_sc(hKrSc, i, 0.03f + 0.003f * static_cast<float>((i + 1) & 7));
+    }
+    for (int h = 0; h < n_q; ++h) hSinks[h] = 0.7f + 0.15f * static_cast<float>(h);
+
+    int32_t* dQn = reinterpret_cast<int32_t*>(cg_dev_upload(hQn));
+    int32_t* dQr = reinterpret_cast<int32_t*>(cg_dev_upload(hQr));
+    int32_t* dC = reinterpret_cast<int32_t*>(cg_dev_upload(hC));
+    int32_t* dKr = reinterpret_cast<int32_t*>(cg_dev_upload(hKr));
+    void* dQnSc = cg_dev_upload(hQnSc), *dQrSc = cg_dev_upload(hQrSc), *dCSc = cg_dev_upload(hCSc), *dKrSc = cg_dev_upload(hKrSc);
+    float *dOut = nullptr, *dSinks = nullptr, *dPartM = nullptr, *dPartL = nullptr;
+    float4* dPartO = nullptr;
+    cg_bench_alloc_mla_swa_tail(SPLIT_KV, max_sp, max_tok, n_q, HD, WPH, hSinks, dOut, dSinks, dPartO, dPartM, dPartL);
+    if (pf) { int8_t bad = 127; CG_CK(cudaMemcpy(dC, &bad, 1, cudaMemcpyHostToDevice)); }
+
+    struct Case { int n_tok, pos_end, win_len, n_sp; float softcap; bool use_sinks; };
+    std::vector<Case> cases = {
+        {1, 32, 0, SPLIT_KV ? 4 : 1, 30.0f, true},
+        {3, 29, 0, SPLIT_KV ? 4 : 1, 0.0f, false},
+        {2, 39, 24, SPLIT_KV ? 4 : 1, 30.0f, true},
+        {1, 0, 0, SPLIT_KV ? 4 : 1, 30.0f, true},
+    };
+    if (SPLIT_KV) cases.push_back({3, 5, 0, 4, 30.0f, true});
+
+    double worst_err = 0.0, worst_ref = 1e-6;
+    for (const auto& cs : cases) {
+        int n_tok = cs.n_tok, pos_end = cs.pos_end, win_len = cs.win_len, n_sp = cs.n_sp;
+        float softcap = cs.softcap; bool use_sinks = cs.use_sinks;
+        int win_count = (win_len > 0) ? std::min(win_len, pos_end) : std::min(seq_cap, pos_end);
+        (void)n_sp; (void)win_count;
+        std::vector<float> hOut = cg_bench_mla_swa_run_case(dOut, n_tok, n_q, HD, [&]() {
+@@P2@@
+        });
+        for (int t = 0; t < n_tok; ++t) for (int qh = 0; qh < n_q; ++qh) {
+            size_t bh = static_cast<size_t>(t) * n_q + qh;
+            int qpe = 0, ws = 0;
+            cg_bench_mla_swa_q_bounds(t, n_tok, pos_end, win_len, seq_cap, qpe, ws);
+            std::vector<double> ref(HD, 0.0);
+            double ls = 0.0;
+            if (qpe > ws) {
+                double qns = read_sc(hQnSc, bh) * inv_sqrt_d, qrs = read_sc(hQrSc, bh) * inv_sqrt_d;
+                std::vector<double> sc(qpe - ws);
+                double mx = use_sinks ? static_cast<double>(hSinks[qh]) : -1e30;
+                for (int tok = ws; tok < qpe; ++tok) {
+                    int sl = (win_len > 0) ? (tok % win_len) : tok;
+                    double dc = 0.0, dr = 0.0;
+                    for (int d = 0; d < HD; ++d) dc += static_cast<double>(hQn[bh * HD + d]) * static_cast<double>(hC[static_cast<size_t>(sl) * HD + d]);
+                    for (int d = 0; d < RD; ++d) dr += static_cast<double>(hQr[bh * RD + d]) * static_cast<double>(hKr[static_cast<size_t>(sl) * RD + d]);
+                    double raw = dc * (qns * read_sc(hCSc, sl)) + dr * (qrs * read_sc(hKrSc, sl));
+                    sc[tok - ws] = cg_bench_mla_swa_softcap_max(raw, softcap, mx);
+                }
+                ls = cg_bench_mla_swa_softmax_accum(ws, qpe, win_len, sc, mx, use_sinks, hSinks[qh], [&](int sl, double p) {
+                    double pv = p * read_sc(hCSc, sl);
+                    for (int d = 0; d < HD; ++d) ref[d] += pv * static_cast<double>(hC[static_cast<size_t>(sl) * HD + d]);
+                });
+            }
+            if (!cg_bench_check_mla_swa_row(hOut, bh, HD, t, qh, pf, ref, ls, worst_err, worst_ref)) return pf ? 2 : 1;
+        }
+    }
+    double _med_ms = 0.0;
+    if (!pf) {
+        int n_tok = 1, pos_end = seq_cap, win_len = 0, n_sp = SPLIT_KV ? max_sp : 1, win_count = seq_cap;
+        float softcap = 30.0f; bool use_sinks = true;
+        (void)n_sp; (void)win_count;
+        _med_ms = cg_bench_time_median_ms(3, iters, [&]() {
+@@P2@@
+        });
+    }
+    double rel_err = worst_err / worst_ref;
+    cudaFree(dQn); cudaFree(dQr); cudaFree(dC); cudaFree(dKr);
+    cudaFree(dQnSc); cudaFree(dQrSc); cudaFree(dCSc); cudaFree(dKrSc);
+    cudaFree(dOut); cudaFree(dSinks);
+    if (SPLIT_KV) { cudaFree(dPartO); cudaFree(dPartM); cudaFree(dPartL); }
+    (void)WPR;
+    if (!std::isfinite(rel_err) || rel_err > 2.5e-3) {
+        std::fprintf(stderr, "PARITY: FAIL @@P3@@ max_err=%.6g rel_err=%.6g (plant_fault=%d)\n", worst_err, rel_err, pf ? 1 : 0);
+        return pf ? 2 : 1;
+    }
+    std::printf("PARITY: PASS @@P4@@ max_err=%.6g rel_err=%.6g (HD=%d SF=%s split=%d)\n", worst_err, rel_err, HD, "@@P5@@", SPLIT_KV);
+    double _bytes = static_cast<double>(hC.size() + hKr.size() + hCSc.size() + hKrSc.size());
+    cg_emit_bench_json("attn_decode", "@@P3@@", "hsd", _med_ms, _bytes, 0.0, "memory", true, rel_err);
+    return 0;
+}
+// @tmpl:end attn_mla_decode
+
+// @tmpl:begin attn_swa_softcap_decode
+
+int main(int argc, char** argv) {
+    bool pf = false;
+    for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], "--plant-fault")) pf = true;
+    int n_q = @@P0@@, n_kv = @@P1@@, max_cap = 48, max_tok = 3, max_sp = 4;
+@@P2@@
+    constexpr int KB = @@P3@@, VB = @@P4@@;
+    constexpr int KP0 = @@P5@@, KP1 = @@P6@@, VP0 = @@P7@@, VP1 = @@P8@@;
+    constexpr int K0W = WPH / KP0, K1W = (KP1 > 0) ? (WPH / KP1) : 0;
+    constexpr int V0W = WPH / VP0, V1W = (VP1 > 0) ? (WPH / VP1) : 0;
+    uint64_t rng = 0x5A17C0DE2299ULL;
+    size_t max_rows = static_cast<size_t>(n_kv) * max_cap;
+    std::vector<int8_t> hQ(static_cast<size_t>(max_tok) * n_q * HD);
+    std::vector<uint8_t> hQSc(max_tok * n_q * sc_b), hKSc(max_rows * sc_b), hVSc(max_rows * sc_b);
+    std::vector<uint32_t> hK0(max_rows * K0W), hK1(max_rows * (K1W > 0 ? K1W : 1), 0u);
+    std::vector<uint32_t> hV0(max_rows * V0W), hV1(max_rows * (V1W > 0 ? V1W : 1), 0u);
+    std::vector<float> hSinks(n_q);
+    cg_bench_fill_i8_range(hQ, rng, 21u, 10);
+    cg_bench_fill_u32(hK0, rng); cg_bench_fill_u32(hK1, rng);
+    cg_bench_fill_u32(hV0, rng); cg_bench_fill_u32(hV1, rng);
+    for (int i = 0; i < max_tok * n_q; ++i) write_sc(hQSc, i, 0.04f + 0.005f * static_cast<float>(i & 7));
+    for (size_t r = 0; r < max_rows; ++r) {
+        write_sc(hKSc, r, 0.03f + 0.004f * static_cast<float>(r & 7));
+        write_sc(hVSc, r, 0.03f + 0.005f * static_cast<float>((r + 2) & 7));
+    }
+    for (int h = 0; h < n_q; ++h) hSinks[h] = 0.6f + 0.12f * static_cast<float>(h);
+
+    auto dec_elem = [&](int mode, const uint32_t* p0, const uint32_t* p1, int d) -> double {
+        return cg_bench_dec_kv_elem(mode, p0, p1, d);
+    };
+
+    int32_t* dQ = reinterpret_cast<int32_t*>(cg_dev_upload(hQ));
+    void* dQSc = cg_dev_upload(hQSc), *dK0 = cg_dev_upload(hK0), *dK1 = cg_dev_upload(hK1), *dKSc = cg_dev_upload(hKSc);
+    void* dV0 = cg_dev_upload(hV0), *dV1 = cg_dev_upload(hV1), *dVSc = cg_dev_upload(hVSc);
+    float *dOut = nullptr, *dSinks = nullptr, *dPartM = nullptr, *dPartL = nullptr;
+    float4* dPartO = nullptr;
+    cg_bench_alloc_mla_swa_tail(SPLIT_KV, max_sp, max_tok, n_q, HD, WPH, hSinks, dOut, dSinks, dPartO, dPartM, dPartL);
+    if (pf) { uint32_t bad = 0xFFFFFFFFu; CG_CK(cudaMemcpy(dV0, &bad, 4, cudaMemcpyHostToDevice)); }
+
+    struct Case { int n_tok, kv_cap, pos_end, win_len, n_sp; float softcap; bool use_sinks; };
+    std::vector<Case> cases;
+    if (std::strcmp("@@P9@@", "swa_decode") == 0) {
+        cases.push_back({1, 32, 47, 32, SPLIT_KV ? 4 : 1, 50.0f, true});
+        cases.push_back({3, 24, 39, 24, SPLIT_KV ? 4 : 1, 0.0f, false});
+        cases.push_back({1, 24, 0, 24, SPLIT_KV ? 4 : 1, 50.0f, true});
+        if (SPLIT_KV) cases.push_back({3, 24, 5, 24, 4, 50.0f, true});
+    } else {
+        cases.push_back({1, 32, 32, 0, SPLIT_KV ? 4 : 1, 30.0f, true});
+        cases.push_back({3, 32, 29, 0, SPLIT_KV ? 4 : 1, 0.0f, false});
+        cases.push_back({1, 32, 0, 0, SPLIT_KV ? 4 : 1, 30.0f, true});
+        if (SPLIT_KV) cases.push_back({3, 32, 5, 0, 4, 30.0f, true});
+    }
+
+    double worst_err = 0.0, worst_ref = 1e-6;
+    const int gqa = n_q / n_kv;
+    for (const auto& cs : cases) {
+        int n_tok = cs.n_tok, kv_cap = cs.kv_cap, pos_end = cs.pos_end, win_len = cs.win_len, n_sp = cs.n_sp;
+        float softcap = cs.softcap; bool use_sinks = cs.use_sinks;
+        int win_count = (win_len > 0) ? std::min(win_len, pos_end) : std::min(kv_cap, pos_end);
+        std::vector<float> hOut = cg_bench_mla_swa_run_case(dOut, n_tok, n_q, HD, [&]() {
+@@P10@@
+        });
+        for (int t = 0; t < n_tok; ++t) for (int qh = 0; qh < n_q; ++qh) {
+            size_t bh = static_cast<size_t>(t) * n_q + qh;
+            int kh = qh / gqa;
+            int qpe = 0, ws = 0;
+            cg_bench_mla_swa_q_bounds(t, n_tok, pos_end, win_len, kv_cap, qpe, ws);
+            std::vector<double> ref(HD, 0.0);
+            double ls = 0.0;
+            if (qpe > ws) {
+                double qsc = read_sc(hQSc, bh) * inv_sqrt_d;
+                std::vector<double> sc(qpe - ws);
+                double mx = use_sinks ? static_cast<double>(hSinks[qh]) : -1e30;
+                for (int tok = ws; tok < qpe; ++tok) {
+                    int sl = (win_len > 0) ? (tok % win_len) : tok;
+                    size_t row = static_cast<size_t>(kh) * kv_cap + sl;
+                    double dot = 0.0;
+                    for (int d = 0; d < HD; ++d)
+                        dot += static_cast<double>(hQ[bh * HD + d]) * dec_elem(KB, hK0.data() + row * K0W, hK1.data() + row * (K1W > 0 ? K1W : 1), d);
+                    double raw = dot * qsc * read_sc(hKSc, row);
+                    sc[tok - ws] = cg_bench_mla_swa_softcap_max(raw, softcap, mx);
+                }
+                ls = cg_bench_mla_swa_softmax_accum(ws, qpe, win_len, sc, mx, use_sinks, hSinks[qh], [&](int sl, double p) {
+                    size_t row = static_cast<size_t>(kh) * kv_cap + sl;
+                    double pv = p * read_sc(hVSc, row);
+                    for (int d = 0; d < HD; ++d)
+                        ref[d] += pv * dec_elem(VB, hV0.data() + row * V0W, hV1.data() + row * (V1W > 0 ? V1W : 1), d);
+                });
+            }
+            if (!cg_bench_check_mla_swa_row(hOut, bh, HD, t, qh, pf, ref, ls, worst_err, worst_ref)) return pf ? 2 : 1;
+        }
+    }
+    double rel_err = worst_err / worst_ref;
+    cudaFree(dQ); cudaFree(dQSc); cudaFree(dK0); cudaFree(dK1); cudaFree(dKSc);
+    cudaFree(dV0); cudaFree(dV1); cudaFree(dVSc); cudaFree(dOut); cudaFree(dSinks);
+    if (SPLIT_KV) { cudaFree(dPartO); cudaFree(dPartM); cudaFree(dPartL); }
+    if (!std::isfinite(rel_err) || rel_err > 2.5e-3) {
+        std::fprintf(stderr, "PARITY: FAIL @@P11@@ max_err=%.6g rel_err=%.6g (plant_fault=%d)\\n", worst_err, rel_err, pf ? 1 : 0);
+        return pf ? 2 : 1;
+    }
+    std::printf("PARITY: PASS @@P12@@ max_err=%.6g rel_err=%.6g (HD=%d KV=@@P13@@ SF=%s split=%d)\\n", worst_err, rel_err, HD, "@@P14@@", SPLIT_KV);
+    return 0;
+}
+// @tmpl:end attn_swa_softcap_decode

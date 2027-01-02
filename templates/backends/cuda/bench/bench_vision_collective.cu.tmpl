@@ -1,0 +1,289 @@
+// @tmpl:begin vision_patch_embed
+
+int main(int argc, char** argv) {
+    bool pf=false;
+    int b_imgs=0, b_gh=28, b_gw=28, b_ph=14, b_pw=14, b_dout=1152, iters=10;
+    for(int i=1;i<argc;++i) {
+        if(!std::strcmp(argv[i],"--plant-fault")) pf=true;
+        else if(!std::strcmp(argv[i],"--bench-imgs") && i+1<argc) b_imgs=std::atoi(argv[++i]);
+        else if(!std::strcmp(argv[i],"--bench-gh") && i+1<argc) b_gh=std::atoi(argv[++i]);
+        else if(!std::strcmp(argv[i],"--bench-gw") && i+1<argc) b_gw=std::atoi(argv[++i]);
+        else if(!std::strcmp(argv[i],"--bench-ph") && i+1<argc) b_ph=std::atoi(argv[++i]);
+        else if(!std::strcmp(argv[i],"--bench-pw") && i+1<argc) b_pw=std::atoi(argv[++i]);
+        else if(!std::strcmp(argv[i],"--bench-dout") && i+1<argc) b_dout=std::atoi(argv[++i]);
+        else if(!std::strcmp(argv[i],"--iters") && i+1<argc) iters=std::atoi(argv[++i]);
+    }
+    int n_imgs=2, c_in=3, pt=2, ph=2, pw=2;
+    const int d_outs[2]={37, 128};
+    std::vector<int32_t> hGrid={1,2,4, 2,2,2};
+    std::vector<int32_t> hCu={0, 8, 16};
+    int total_tok=16, max_tok=8, k_vol=c_in*pt*ph*pw;
+    size_t pix_cnt=0;
+    for (int i=0;i<n_imgs;++i) pix_cnt+=(size_t)(hGrid[i*3]*pt)*(hGrid[i*3+1]*ph)*(hGrid[i*3+2]*pw)*c_in;
+    uint64_t rng=0x1111222233334444ULL;
+    double max_err=0.0;
+    double _med_ms = 0.0, _bytes = 0.0, _ops = 0.0;
+    for (int di=0; di<2; ++di) {
+        int d_out=d_outs[di];
+        std::vector<float> hPix(pix_cnt), hW((size_t)k_vol*d_out), hB(d_out), hOut((size_t)total_tok*d_out, 0.0f);
+        for (auto& x:hPix) x=((float)((int)(splitmix64(rng)&31u)-16))*0.05f;
+        for (auto& x:hW) x=((float)((int)(splitmix64(rng)&31u)-16))*0.04f;
+        for (auto& x:hB) x=((float)((int)(splitmix64(rng)&15u)-8))*0.02f;
+        float *dPix,*dW,*dB,*dOut; int32_t *dGrid,*dCu;
+        CG_CK(cudaMalloc(&dPix,hPix.size()*4)); CG_CK(cudaMalloc(&dW,hW.size()*4));
+        CG_CK(cudaMalloc(&dB,hB.size()*4)); CG_CK(cudaMalloc(&dOut,hOut.size()*4));
+        CG_CK(cudaMalloc(&dGrid,hGrid.size()*4)); CG_CK(cudaMalloc(&dCu,hCu.size()*4));
+        CG_CK(cudaMemcpy(dPix,hPix.data(),hPix.size()*4,cudaMemcpyHostToDevice));
+        CG_CK(cudaMemcpy(dW,hW.data(),hW.size()*4,cudaMemcpyHostToDevice));
+        CG_CK(cudaMemcpy(dB,hB.data(),hB.size()*4,cudaMemcpyHostToDevice));
+        CG_CK(cudaMemcpy(dGrid,hGrid.data(),hGrid.size()*4,cudaMemcpyHostToDevice));
+        CG_CK(cudaMemcpy(dCu,hCu.data(),hCu.size()*4,cudaMemcpyHostToDevice));
+        if (pf && di==1) { float b=9.0f; CG_CK(cudaMemcpy(dPix,&b,4,cudaMemcpyHostToDevice)); }
+        @@P0@@<<<dim3((d_out+@@P1@@)/@@P2@@, max_tok, n_imgs), dim3(@@P3@@)>>>(dPix,dW,dB,dGrid,dCu,dOut,n_imgs,c_in,pt,ph,pw,d_out);
+        CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+        CG_CK(cudaMemcpy(hOut.data(),dOut,hOut.size()*4,cudaMemcpyDeviceToHost));
+        size_t img_base=0;
+        for (int i=0;i<n_imgs;++i) {
+            int gt=hGrid[i*3], gh=hGrid[i*3+1], gw=hGrid[i*3+2], tok0=hCu[i];
+            int hf=gh*ph, wf=gw*pw, n_tok=gt*gh*gw;
+            for (int p=0;p<n_tok;++p) {
+                int wg=p%gw, hg=(p/gw)%gh, tg=p/(gw*gh);
+                for (int oc=0;oc<d_out;++oc) {
+                    double acc=(double)hB[oc]; int k=0;
+                    for (int c=0;c<c_in;++c) for (int dt=0;dt<pt;++dt) for (int dh=0;dh<ph;++dh) for (int dw=0;dw<pw;++dw) {
+                        size_t off=img_base+(((size_t)(tg*pt+dt)*hf+(hg*ph+dh))*wf+(wg*pw+dw))*c_in+c;
+                        acc+=(double)hPix[off]*(double)hW[(size_t)k*d_out+oc]; ++k;
+                    }
+                    max_err=std::max(max_err, std::fabs((double)hOut[(size_t)(tok0+p)*d_out+oc]-acc));
+                }
+            }
+            img_base+=(size_t)(gt*pt)*hf*wf*c_in;
+        }
+        if (di == 1 && !pf && b_imgs <= 0) {
+            _med_ms = cg_bench_time_median_ms(3, iters, [&]() {
+                @@P0@@<<<dim3((d_out+@@P1@@)/@@P2@@, max_tok, n_imgs), dim3(@@P3@@)>>>(dPix,dW,dB,dGrid,dCu,dOut,n_imgs,c_in,pt,ph,pw,d_out);
+            });
+            _bytes = static_cast<double>(hPix.size() + hW.size() + hOut.size()) * 4.0;
+            _ops = 2.0 * static_cast<double>(total_tok) * k_vol * d_out;
+        }
+        cudaFree(dPix);cudaFree(dW);cudaFree(dB);cudaFree(dOut);cudaFree(dGrid);cudaFree(dCu);
+    }
+    if (!pf && b_imgs > 0) {
+        int b_pt = 2, b_kvol = c_in * b_pt * b_ph * b_pw, b_mtok = b_gh * b_gw, b_ttok = b_imgs * b_mtok;
+        std::vector<int32_t> bGrid, bCu(b_imgs + 1, 0);
+        for (int i = 0; i < b_imgs; ++i) { bGrid.push_back(1); bGrid.push_back(b_gh); bGrid.push_back(b_gw); bCu[i + 1] = (i + 1) * b_mtok; }
+        size_t b_pix = (size_t)b_imgs * b_pt * (b_gh * b_ph) * (b_gw * b_pw) * c_in;
+        std::vector<float> hPix(b_pix, 0.05f), hW((size_t)b_kvol * b_dout, 0.02f), hB(b_dout, 0.01f);
+        float *dPix = cg_dev_upload(hPix), *dW = cg_dev_upload(hW), *dB = cg_dev_upload(hB);
+        float *dOut = cg_dev_alloc<float>((size_t)b_ttok * b_dout);
+        int32_t *dGrid = cg_dev_upload(bGrid), *dCu = cg_dev_upload(bCu);
+        _med_ms = cg_bench_time_median_ms(2, iters, [&]() {
+            @@P0@@<<<dim3((b_dout + @@P1@@) / @@P2@@, b_mtok, b_imgs), dim3(@@P3@@)>>>(dPix, dW, dB, dGrid, dCu, dOut, b_imgs, c_in, b_pt, b_ph, b_pw, b_dout);
+        });
+        _bytes = static_cast<double>(hPix.size() + hW.size() + (size_t)b_ttok * b_dout) * 4.0;
+        _ops = 2.0 * static_cast<double>(b_ttok) * b_kvol * b_dout;
+        cudaFree(dPix); cudaFree(dW); cudaFree(dB); cudaFree(dOut); cudaFree(dGrid); cudaFree(dCu);
+    }
+    bool ok=(max_err<=1e-5);
+    std::printf("PARITY: %s vision/patch_embed_conv abs=%.6g\n",ok?"PASS":"FAIL",max_err);
+    cg_emit_bench_json("vision", "patch_embed_conv", "thwd", _med_ms, _bytes, _ops, "compute", ok, max_err);
+    return ok?0:2;
+}
+// @tmpl:end vision_patch_embed
+
+// @tmpl:begin vision_mrope_2d
+
+int main(int argc, char** argv) {
+    bool pf=false; for(int i=1;i<argc;++i) if(!std::strcmp(argv[i],"--plant-fault")) pf=true;
+    int n_imgs=5, n_heads=4, hd=64;
+    const int mts[2]={8, 4}, mhs[2]={12, 6}, mws[2]={12, 6};
+    std::vector<int32_t> hGrid={1,2,4, 2,2,2, 1,2,2, 1,4,2, 1,2,3};
+    std::vector<int32_t> hCu={0, 8, 16, 20, 28, 34};
+    int total_tok=34; double theta=10000.0;
+    double neg_b=-2.0*std::log2(theta)/(double)hd;
+    uint64_t rng=0x2222333344445555ULL;
+    size_t ne=(size_t)total_tok*n_heads*hd;
+    double max_err=0.0; int half_d=hd/2;
+    for (int ci=0; ci<2; ++ci) {
+        int mt=mts[ci], mh=mhs[ci], mw=mws[ci];
+        std::vector<float> hX(ne), hOut(ne, 0.0f);
+        for (auto& x:hX) x=((float)((int)(splitmix64(rng)&31u)-16))*0.05f;
+        float *dX,*dOut; int32_t *dGrid,*dCu;
+        CG_CK(cudaMalloc(&dX,ne*4)); CG_CK(cudaMalloc(&dOut,ne*4));
+        CG_CK(cudaMalloc(&dGrid,hGrid.size()*4)); CG_CK(cudaMalloc(&dCu,hCu.size()*4));
+        CG_CK(cudaMemcpy(dX,hX.data(),ne*4,cudaMemcpyHostToDevice));
+        CG_CK(cudaMemcpy(dGrid,hGrid.data(),hGrid.size()*4,cudaMemcpyHostToDevice));
+        CG_CK(cudaMemcpy(dCu,hCu.data(),hCu.size()*4,cudaMemcpyHostToDevice));
+        if (pf && ci==1) { float b=7.0f; CG_CK(cudaMemcpy(dX,&b,4,cudaMemcpyHostToDevice)); }
+        @@P0@@<<<dim3(total_tok), dim3(@@P1@@)>>>(dX,dGrid,dCu,dOut,n_imgs,total_tok,n_heads,hd,mt,mh,mw,neg_b);
+        CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+        CG_CK(cudaMemcpy(hOut.data(),dOut,ne*4,cudaMemcpyDeviceToHost));
+        for (int i=0;i<n_imgs;++i) {
+            int gh=hGrid[i*3+1], gw=hGrid[i*3+2], tok0=hCu[i], n_tok=hGrid[i*3]*gh*gw;
+            for (int p=0;p<n_tok;++p) {
+                int wp=p%gw, hp=(p/gw)%gh, tp=p/(gw*gh);
+                for (int h=0;h<n_heads;++h) {
+                    size_t base=((size_t)(tok0+p)*n_heads+h)*hd;
+                    for (int pair=0;pair<half_d;++pair) {
+                        double x0=hX[base+pair], x1=hX[base+pair+half_d];
+                        double r0=x0, r1=x1;
+                        if (pair<mt+mh+mw) {
+                            int pos=(pair<mt)?tp:((pair<mt+mh)?hp:wp);
+                            double ang=(double)pos*std::pow(theta,-2.0*(double)pair/(double)hd);
+                            double s=std::sin(ang), c=std::cos(ang);
+                            r0=x0*c-x1*s; r1=x0*s+x1*c;
+                        }
+                        max_err=std::max(max_err, std::max(std::fabs(hOut[base+pair]-r0), std::fabs(hOut[base+pair+half_d]-r1)));
+                    }
+                }
+            }
+        }
+        cudaFree(dX);cudaFree(dOut);cudaFree(dGrid);cudaFree(dCu);
+    }
+    bool ok=(max_err<=2e-6);
+    std::printf("PARITY: %s vision/mrope_2d abs=%.6g\n",ok?"PASS":"FAIL",max_err);
+    return ok?0:2;
+}
+// @tmpl:end vision_mrope_2d
+
+// @tmpl:begin vision_spatial_merge
+
+int main(int argc, char** argv) {
+    bool pf=false; for(int i=1;i<argc;++i) if(!std::strcmp(argv[i],"--plant-fault")) pf=true;
+    int n_imgs=5, mh=2, mw=2;
+    const int dims[2]={35, 64};
+    std::vector<int32_t> hGrid={1,4,4, 2,2,4, 1,2,2, 1,4,2, 1,2,4};
+    std::vector<int32_t> hCu={0, 16, 32, 36, 44, 52};
+    int total_tok=52, total_m=total_tok/(mh*mw);
+    uint64_t rng=0x3333444455556666ULL;
+    double max_err=0.0;
+    for (int di=0; di<2; ++di) {
+        int d_dim=dims[di], out_d=mh*mw*d_dim;
+        std::vector<float> hSrc((size_t)total_tok*d_dim), hOut((size_t)total_m*out_d, 0.0f);
+        for (auto& x:hSrc) x=((float)((int)(splitmix64(rng)&63u)-32))*0.03f;
+        float *dSrc,*dOut; int32_t *dGrid,*dCu;
+        CG_CK(cudaMalloc(&dSrc,hSrc.size()*4)); CG_CK(cudaMalloc(&dOut,hOut.size()*4));
+        CG_CK(cudaMalloc(&dGrid,hGrid.size()*4)); CG_CK(cudaMalloc(&dCu,hCu.size()*4));
+        CG_CK(cudaMemcpy(dSrc,hSrc.data(),hSrc.size()*4,cudaMemcpyHostToDevice));
+        CG_CK(cudaMemcpy(dGrid,hGrid.data(),hGrid.size()*4,cudaMemcpyHostToDevice));
+        CG_CK(cudaMemcpy(dCu,hCu.data(),hCu.size()*4,cudaMemcpyHostToDevice));
+        if (pf && di==1) { float b=5.0f; CG_CK(cudaMemcpy(dSrc,&b,4,cudaMemcpyHostToDevice)); }
+        @@P0@@<<<dim3(total_m), dim3(@@P1@@)>>>(dSrc,dGrid,dCu,dOut,n_imgs,total_m,d_dim,mh,mw);
+        CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+        CG_CK(cudaMemcpy(hOut.data(),dOut,hOut.size()*4,cudaMemcpyDeviceToHost));
+        for (int i=0;i<n_imgs;++i) {
+            int gt=hGrid[i*3], gh=hGrid[i*3+1], gw=hGrid[i*3+2], tok0=hCu[i], m0=tok0/(mh*mw);
+            int ghm=gh/mh, gwm=gw/mw;
+            for (int tg=0;tg<gt;++tg) for (int hm=0;hm<ghm;++hm) for (int wm=0;wm<gwm;++wm) {
+                int m_tok=m0+(tg*ghm+hm)*gwm+wm;
+                for (int dh=0;dh<mh;++dh) for (int dw=0;dw<mw;++dw) {
+                    int s_tok=tok0+(tg*gh+hm*mh+dh)*gw+(wm*mw+dw);
+                    for (int d=0;d<d_dim;++d) {
+                        double ref=hSrc[(size_t)s_tok*d_dim+d];
+                        max_err=std::max(max_err,std::fabs((double)hOut[(size_t)m_tok*out_d+(dh*mw+dw)*d_dim+d]-ref));
+                    }
+                }
+            }
+        }
+        cudaFree(dSrc);cudaFree(dOut);cudaFree(dGrid);cudaFree(dCu);
+    }
+    bool ok=(max_err==0.0);
+    std::printf("PARITY: %s vision/spatial_merge abs=%.6g\n",ok?"PASS":"FAIL",max_err);
+    return ok?0:2;
+}
+// @tmpl:end vision_spatial_merge
+
+// @tmpl:begin collective_allreduce
+
+int main(int argc, char** argv) {
+    bool pf=false; for(int i=1;i<argc;++i) if(!std::strcmp(argv[i],"--plant-fault")) pf=true;
+    int W=4; uint64_t rng=0x445566778899AABBULL;
+    const int ns[2]={259, 1024};
+    double max_err=0.0; int32_t hFault=0;
+    for (int ni=0; ni<2; ++ni) {
+        int N=ns[ni], shard=(N+W-1)/W, n_ctas=(ni==0)?2:4;
+        std::vector<std::vector<float>> hIn(W, std::vector<float>(N));
+        std::vector<float*> dIn(W, nullptr);
+        for (int r=0;r<W;++r) {
+            for (auto& x:hIn[r]) x=((float)((int)(splitmix64(rng)&31u)-16))*0.05f;
+            CG_CK(cudaMalloc(&dIn[r], N*4));
+            CG_CK(cudaMemcpy(dIn[r], hIn[r].data(), N*4, cudaMemcpyHostToDevice));
+        }
+        if (pf && ni==1) { float b=7.0f; CG_CK(cudaMemcpy(dIn[0], &b, 4, cudaMemcpyHostToDevice)); }
+        const float** dPeers=nullptr; CG_CK(cudaMalloc(&dPeers, W*sizeof(const float*)));
+        CG_CK(cudaMemcpy(dPeers, dIn.data(), W*sizeof(const float*), cudaMemcpyHostToDevice));
+        float *dOut1=nullptr; CG_CK(cudaMalloc(&dOut1, N*4));
+        @@P0@@<<<dim3(n_ctas), dim3(@@P1@@)>>>(dPeers, dOut1, nullptr, nullptr, 0, W, N, 0, 0ULL, 0);
+        CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+        std::vector<float> hOut1(N, 0.0f);
+        CG_CK(cudaMemcpy(hOut1.data(), dOut1, N*4, cudaMemcpyDeviceToHost));
+        std::vector<float*> dShards(W, nullptr);
+        for (int r=0;r<W;++r) CG_CK(cudaMalloc(&dShards[r], shard*4));
+        uint64_t* dFlags=nullptr; int32_t* dFault=nullptr;
+        CG_CK(cudaMalloc(&dFlags, W*n_ctas*sizeof(uint64_t))); CG_CK(cudaMemset(dFlags, 0, W*n_ctas*sizeof(uint64_t)));
+        CG_CK(cudaMalloc(&dFault, 4)); CG_CK(cudaMemset(dFault, 0, 4));
+        for (int r=0;r<W;++r) {
+            @@P2@@<<<dim3(n_ctas), dim3(@@P3@@)>>>(dPeers, dShards[r], dFlags, dFault, r, W, N, 1, 7ULL, 1024);
+        }
+        const float** dShardPeers=nullptr; CG_CK(cudaMalloc(&dShardPeers, W*sizeof(const float*)));
+        CG_CK(cudaMemcpy(dShardPeers, dShards.data(), W*sizeof(const float*), cudaMemcpyHostToDevice));
+        float* dOut2=nullptr; CG_CK(cudaMalloc(&dOut2, N*4));
+        @@P4@@<<<dim3(n_ctas), dim3(@@P5@@)>>>(dShardPeers, dOut2, dFlags, dFault, 0, W, N, 2, 7ULL, 1024);
+        CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+        std::vector<float> hOut2(N, 0.0f); int32_t fc=1;
+        CG_CK(cudaMemcpy(hOut2.data(), dOut2, N*4, cudaMemcpyDeviceToHost));
+        CG_CK(cudaMemcpy(&fc, dFault, 4, cudaMemcpyDeviceToHost));
+        hFault |= fc;
+        for (int i=0;i<N;++i) {
+            double ref=0.0; for (int r=0;r<W;++r) ref+=(double)hIn[r][i];
+            max_err=std::max(max_err, std::max(std::fabs(hOut1[i]-ref), std::fabs(hOut2[i]-ref)));
+        }
+        for (int r=0;r<W;++r) { cudaFree(dIn[r]); cudaFree(dShards[r]); }
+        cudaFree(dPeers); cudaFree(dShardPeers); cudaFree(dOut1); cudaFree(dOut2); cudaFree(dFlags); cudaFree(dFault);
+    }
+    bool ok=(max_err<=1e-6) && (hFault==0);
+    std::printf("PARITY: %s collective/allreduce_1shot_2shot abs=%.6g fault=%d\n", ok?"PASS":"FAIL", max_err, hFault);
+    return ok?0:2;
+}
+// @tmpl:end collective_allreduce
+
+// @tmpl:begin collective_moe_alltoall
+
+int main(int argc, char** argv) {
+    bool pf=false; for(int i=1;i<argc;++i) if(!std::strcmp(argv[i],"--plant-fault")) pf=true;
+    int W=4, S_ROWS=8, RECV=10; uint64_t rng=0x778899AABBCCDDEEULL;
+    const int ds[2]={37, 128};
+    double max_err=0.0;
+    for (int di=0; di<2; ++di) {
+        int D=ds[di];
+        std::vector<std::vector<float>> hSrc(W, std::vector<float>(S_ROWS*D));
+        std::vector<float*> dSrc(W, nullptr);
+        for (int r=0;r<W;++r) {
+            for (auto& x:hSrc[r]) x=((float)((int)(splitmix64(rng)&63u)-32))*0.04f;
+            CG_CK(cudaMalloc(&dSrc[r], S_ROWS*D*4));
+            CG_CK(cudaMemcpy(dSrc[r], hSrc[r].data(), S_ROWS*D*4, cudaMemcpyHostToDevice));
+        }
+        std::vector<int32_t> hSRank(RECV), hSRow(RECV);
+        for (int t=0;t<RECV;++t) { hSRank[t]=(t*3+1)%W; hSRow[t]=(t*5+2)%S_ROWS; }
+        if (pf && di==1) { float b=9.0f; CG_CK(cudaMemcpy(dSrc[hSRank[0]] + (size_t)hSRow[0]*D, &b, 4, cudaMemcpyHostToDevice)); }
+        const float** dPeers=nullptr; int32_t *dSRank=nullptr, *dSRow=nullptr; float* dOut=nullptr;
+        CG_CK(cudaMalloc(&dPeers, W*sizeof(const float*))); CG_CK(cudaMemcpy(dPeers, dSrc.data(), W*sizeof(const float*), cudaMemcpyHostToDevice));
+        CG_CK(cudaMalloc(&dSRank, RECV*4)); CG_CK(cudaMemcpy(dSRank, hSRank.data(), RECV*4, cudaMemcpyHostToDevice));
+        CG_CK(cudaMalloc(&dSRow, RECV*4)); CG_CK(cudaMemcpy(dSRow, hSRow.data(), RECV*4, cudaMemcpyHostToDevice));
+        CG_CK(cudaMalloc(&dOut, RECV*D*4));
+        @@P0@@<<<dim3(RECV), dim3(@@P1@@)>>>(dPeers, dSRow, dSRank, dOut, 0, W, RECV, D);
+        CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+        std::vector<float> hOut(RECV*D, 0.0f);
+        CG_CK(cudaMemcpy(hOut.data(), dOut, RECV*D*4, cudaMemcpyDeviceToHost));
+        for (int t=0;t<RECV;++t) for (int d=0;d<D;++d) {
+            double ref=hSrc[hSRank[t]][(size_t)hSRow[t]*D+d];
+            max_err=std::max(max_err, std::fabs((double)hOut[(size_t)t*D+d]-ref));
+        }
+        for (int r=0;r<W;++r) cudaFree(dSrc[r]);
+        cudaFree(dPeers); cudaFree(dSRank); cudaFree(dSRow); cudaFree(dOut);
+    }
+    bool ok=(max_err==0.0);
+    std::printf("PARITY: %s collective/moe_alltoall abs=%.6g\n", ok?"PASS":"FAIL", max_err);
+    return ok?0:2;
+}
+// @tmpl:end collective_moe_alltoall

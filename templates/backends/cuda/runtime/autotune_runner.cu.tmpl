@@ -1,0 +1,278 @@
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+#define CK_CU(call) do { CUresult r = (call); if (r != CUDA_SUCCESS) { const char* es = nullptr; cuGetErrorString(r, &es); std::fprintf(stderr, "CUERR %s\n", es ? es : "unknown"); return 3; } } while (0)
+#define CK_RT(call) do { cudaError_t r = (call); if (r != cudaSuccess) { std::fprintf(stderr, "RTERR %s\n", cudaGetErrorString(r)); return 3; } } while (0)
+
+__global__ void k_fill_finite(uint32_t* out, unsigned long long n, uint64_t seed) {
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    uint64_t z = seed + i * 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    out[i] = 0x3C003C00u | (uint32_t)(z & 0x003F003Fu);
+}
+
+__global__ void k_fill_mod_i32(int32_t* out, unsigned long long n, int mod_v) {
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = (int32_t)(i % (unsigned long long)(mod_v > 0 ? mod_v : 1));
+}
+
+__global__ void k_fill_u32(uint32_t* out, unsigned long long n, uint32_t val) {
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = val;
+}
+
+__global__ void k_l2_flush(uint4* buf, unsigned long long n_vec4, uint32_t tag) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+    uint4 v = make_uint4(tag, tag ^ 0x9E3779B9u, tag ^ 0x85EBCA6Bu, tag ^ 0xC2B2AE35u);
+    for (unsigned long long i = idx; i < n_vec4; i += stride) {
+        buf[i] = v;
+    }
+}
+
+__global__ void k_check_finite_f32(const float* buf, unsigned long long n, int32_t* d_bad) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+    for (unsigned long long i = idx; i < n; i += stride) {
+        if (!isfinite(buf[i])) {
+            atomicExch(d_bad, 1);
+            return;
+        }
+    }
+}
+
+__global__ void k_check_finite_ue8m7(const uint16_t* buf, unsigned long long n, int32_t* d_bad, int32_t* d_nz) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+    int local_nz = 0;
+    for (unsigned long long i = idx; i < n; i += stride) {
+        uint16_t v = buf[i];
+        if ((v & 0x7F80u) == 0x7F80u) {
+            atomicExch(d_bad, 1);
+            return;
+        }
+        if (v != 0u) local_nz = 1;
+    }
+    if (local_nz) atomicExch(d_nz, 1);
+}
+
+__global__ void k_check_nonzero_u32(const uint32_t* buf, unsigned long long n, int32_t* d_nz) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+    for (unsigned long long i = idx; i < n; i += stride) {
+        if (buf[i] != 0u) {
+            atomicExch(d_nz, 1);
+            return;
+        }
+    }
+}
+
+__global__ void k_check_changed_u32(const uint32_t* buf, unsigned long long n, uint32_t sentinel, int32_t* d_nz) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+    for (unsigned long long i = idx; i < n; i += stride) {
+        if (buf[i] != sentinel) {
+            atomicExch(d_nz, 1);
+            return;
+        }
+    }
+}
+
+struct CheckBuf {
+    CUdeviceptr ptr;
+    unsigned long long n;
+    uint64_t seed;
+    int kind;
+};
+
+struct VarSpec {
+    const char* sym;
+    int mod_idx, gx, gy, gz, sk, th, dyn;
+    const char* red_sym;
+    int rgx, rgy, rgz, rth, rdyn;
+};
+
+int main() {
+    CK_CU(cuInit(0));
+    CK_RT(cudaFree(0));
+    int dev_id = 0;
+    CK_RT(cudaGetDevice(&dev_id));
+    int l2_bytes = 0;
+    CK_RT(cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev_id));
+    int sm_count = 0;
+    CK_RT(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev_id));
+    unsigned long long flush_bytes = (l2_bytes > 0 ? 2ULL * (unsigned long long)l2_bytes : 0ULL);
+    if (flush_bytes < 32ULL * 1024ULL * 1024ULL) flush_bytes = 32ULL * 1024ULL * 1024ULL;
+    unsigned long long l2_flush_vec4 = flush_bytes / sizeof(uint4);
+    int l2_flush_grid = (sm_count > 0 ? sm_count * 4 : 128);
+    CUdeviceptr l2_flush_buf = 0;
+    CK_CU(cuMemAlloc(&l2_flush_buf, flush_bytes));
+    const char* mod_paths[@@N_MODS@@] = {
+@@MOD_PATHS@@
+    };
+    const VarSpec specs[@@N_VARS@@] = {
+@@VAR_SPECS@@
+    };
+    CUmodule mods[@@N_MODS@@];
+    for (int m = 0; m < @@N_MODS@@; ++m) {
+        CK_CU(cuModuleLoad(&mods[m], mod_paths[m]));
+    }
+    CUfunction funcs[@@N_VARS@@];
+    CUfunction reduce_funcs[@@N_VARS@@];
+    bool any_two_stage = false;
+    for (int i = 0; i < @@N_VARS@@; ++i) {
+        CK_CU(cuModuleGetFunction(&funcs[i], mods[specs[i].mod_idx], specs[i].sym));
+        if (specs[i].dyn > 0) {
+            CK_CU(cuFuncSetAttribute(funcs[i], CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, specs[i].dyn));
+        }
+        reduce_funcs[i] = nullptr;
+        if (specs[i].red_sym != nullptr && specs[i].red_sym[0] != '\0') {
+            CK_CU(cuModuleGetFunction(&reduce_funcs[i], mods[specs[i].mod_idx], specs[i].red_sym));
+            if (specs[i].rdyn > 0) {
+                CK_CU(cuFuncSetAttribute(reduce_funcs[i], CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, specs[i].rdyn));
+            }
+            any_two_stage = true;
+        }
+    }
+@@DECLS@@
+@@ARGS_INIT@@
+    CK_RT(cudaDeviceSynchronize());
+    void* kparams[] = { @@KARGS@@ };
+@@REDUCE_KPARAMS@@
+    std::vector<CheckBuf> check_bufs = { @@CHECK_BUFS@@ };
+    int32_t* d_bad = nullptr;
+    int32_t* d_nz = nullptr;
+    if (!check_bufs.empty()) {
+        CK_RT(cudaMalloc(&d_bad, sizeof(int32_t)));
+        CK_RT(cudaMalloc(&d_nz, check_bufs.size() * sizeof(int32_t)));
+    }
+    std::vector<int> var_non_finite(@@N_VARS@@, 0);
+    std::vector<int32_t> h_nz(check_bufs.size(), 0);
+    auto reset_check_bufs = [&]() -> int {
+        for (const auto& cb : check_bufs) {
+            if (cb.kind == 0) {
+                int fg = (int)((cb.n + 255ULL) / 256ULL);
+                k_fill_finite<<<fg, 256>>>((uint32_t*)cb.ptr, cb.n, cb.seed);
+                CK_RT(cudaGetLastError());
+            } else if (cb.kind == 3) {
+                int fg = (int)((cb.n + 255ULL) / 256ULL);
+                k_fill_u32<<<fg, 256>>>((uint32_t*)cb.ptr, cb.n, 0xDEADBEEFu);
+                CK_RT(cudaGetLastError());
+            } else {
+                size_t cb_bytes = (size_t)cb.n * ((cb.kind == 1) ? 2ULL : 4ULL);
+                CK_RT(cudaMemset((void*)cb.ptr, 0, cb_bytes));
+            }
+        }
+        return 0;
+    };
+    for (int i = 0; i < @@N_VARS@@; ++i) {
+        if (reset_check_bufs() != 0) return 3;
+@@SK_SET_WARMUP@@
+        for (int w = 0; w < 2; ++w) {
+            CK_CU(cuLaunchKernel(funcs[i], specs[i].gx, specs[i].gy, specs[i].gz, specs[i].th, 1, 1, specs[i].dyn, nullptr, kparams, nullptr));
+            if (reduce_funcs[i] != nullptr) {
+                CK_CU(cuLaunchKernel(reduce_funcs[i], specs[i].rgx, specs[i].rgy, specs[i].rgz, specs[i].rth, 1, 1, specs[i].rdyn, nullptr, rkparams[i], nullptr));
+            }
+        }
+        if (!check_bufs.empty()) {
+            CK_RT(cudaMemset(d_bad, 0, sizeof(int32_t)));
+            CK_RT(cudaMemset(d_nz, 0, check_bufs.size() * sizeof(int32_t)));
+            for (size_t bi = 0; bi < check_bufs.size(); ++bi) {
+                const auto& cb = check_bufs[bi];
+                unsigned long long cg = (cb.n + 255ULL) / 256ULL;
+                if (cg > 2048ULL) cg = 2048ULL;
+                if (cg < 1ULL) cg = 1ULL;
+                if (cb.kind == 0) {
+                    k_check_finite_f32<<<(unsigned int)cg, 256>>>((const float*)cb.ptr, cb.n, d_bad);
+                } else if (cb.kind == 1) {
+                    k_check_finite_ue8m7<<<(unsigned int)cg, 256>>>((const uint16_t*)cb.ptr, cb.n, d_bad, d_nz + bi);
+                } else if (cb.kind == 3) {
+                    k_check_changed_u32<<<(unsigned int)cg, 256>>>((const uint32_t*)cb.ptr, cb.n, 0xDEADBEEFu, d_nz + bi);
+                } else {
+                    k_check_nonzero_u32<<<(unsigned int)cg, 256>>>((const uint32_t*)cb.ptr, cb.n, d_nz + bi);
+                }
+                CK_RT(cudaGetLastError());
+            }
+            int32_t h_bad = 0;
+            CK_RT(cudaMemcpy(&h_bad, d_bad, sizeof(int32_t), cudaMemcpyDeviceToHost));
+            CK_RT(cudaMemcpy(h_nz.data(), d_nz, check_bufs.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            bool bad = (h_bad != 0);
+            for (size_t bi = 0; bi < check_bufs.size(); ++bi) {
+                if ((check_bufs[bi].kind == 1 || check_bufs[bi].kind == 2 || check_bufs[bi].kind == 3) && h_nz[bi] == 0) {
+                    bad = true;
+                }
+            }
+            var_non_finite[i] = bad ? 1 : 0;
+        }
+    }
+    if (reset_check_bufs() != 0) return 3;
+    CK_RT(cudaDeviceSynchronize());
+    const int sched[@@N_ROUNDS@@][@@N_VARS@@] = {
+@@SCHED_ROWS@@
+    };
+    std::vector<std::vector<float>> samples(@@N_VARS@@);
+    cudaEvent_t e0, e1;
+    CK_RT(cudaEventCreate(&e0));
+    CK_RT(cudaEventCreate(&e1));
+    for (int r = 0; r < @@N_ROUNDS@@; ++r) {
+        for (int k = 0; k < @@N_VARS@@; ++k) {
+            int vi = sched[r][k];
+@@SK_SET_BENCH@@
+            float acc_ms = 0.0f;
+            for (int it = 0; it < @@ITERS@@; ++it) {
+                k_l2_flush<<<l2_flush_grid, 256>>>((uint4*)l2_flush_buf, l2_flush_vec4, (uint32_t)(r * 1024 + k * 64 + it + 1));
+                CK_RT(cudaGetLastError());
+                CK_RT(cudaEventRecord(e0));
+                CK_CU(cuLaunchKernel(funcs[vi], specs[vi].gx, specs[vi].gy, specs[vi].gz, specs[vi].th, 1, 1, specs[vi].dyn, nullptr, kparams, nullptr));
+                if (reduce_funcs[vi] != nullptr) {
+                    CK_CU(cuLaunchKernel(reduce_funcs[vi], specs[vi].rgx, specs[vi].rgy, specs[vi].rgz, specs[vi].rth, 1, 1, specs[vi].rdyn, nullptr, rkparams[vi], nullptr));
+                }
+                CK_RT(cudaEventRecord(e1));
+                CK_RT(cudaEventSynchronize(e1));
+                float ms = 0.0f;
+                CK_RT(cudaEventElapsedTime(&ms, e0, e1));
+                acc_ms += ms;
+            }
+            samples[vi].push_back(acc_ms / (float)@@ITERS@@);
+        }
+    }
+    CK_RT(cudaEventDestroy(e0));
+    CK_RT(cudaEventDestroy(e1));
+    CK_RT(cudaDeviceSynchronize());
+    std::printf("{\"l2_flush_enabled\":true,\"l2_flush_bytes\":%llu,\"timed_two_stage\":%s,\"sanity_checked\":%s,\"checked_buf_count\":%zu,\"non_finite_variants\":[",
+                flush_bytes, any_two_stage ? "true" : "false", check_bufs.empty() ? "false" : "true", check_bufs.size());
+    bool first_nf = true;
+    for (int i = 0; i < @@N_VARS@@; ++i) {
+        if (var_non_finite[i] != 0) {
+            if (!first_nf) std::printf(",");
+            std::printf("\"%s\"", specs[i].sym);
+            first_nf = false;
+        }
+    }
+    std::printf("],\"timings_ms\":{");
+    for (int i = 0; i < @@N_VARS@@; ++i) {
+        if (i) std::printf(",");
+        std::printf("\"%s\":[", specs[i].sym);
+        for (size_t j = 0; j < samples[i].size(); ++j) {
+            if (j) std::printf(",");
+            std::printf("%.6f", samples[i][j]);
+        }
+        std::printf("]");
+    }
+    std::printf("}}\n");
+    if (d_nz != nullptr) cudaFree(d_nz);
+    if (d_bad != nullptr) cudaFree(d_bad);
+@@FREES@@
+    if (l2_flush_buf != 0) cuMemFree(l2_flush_buf);
+    for (int m = 0; m < @@N_MODS@@; ++m) cuModuleUnload(mods[m]);
+    return 0;
+}

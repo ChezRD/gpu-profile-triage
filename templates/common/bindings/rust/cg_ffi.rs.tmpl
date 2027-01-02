@@ -1,0 +1,1077 @@
+//! Auto-generated Rust 2024 zero-dependency FFI bindings for `cg_codec_abi.h` / `cg_requant_abi.h`.
+
+use core::ffi::{CStr, c_char, c_int, c_void};
+use core::fmt;
+use core::mem::{MaybeUninit, offset_of, size_of};
+use std::ffi::CString;
+use std::path::Path;
+
+pub const CG_CODEC_ABI_VERSION: u32 = @@ABI_VERSION@@;
+pub const CG_CODEC_INVALID: u32 = 0;
+
+@@RUST_CONSTANTS@@
+
+@@RUST_STRUCTS@@
+
+@@RUST_ASSERTS@@
+
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CgLiveGpuProfile {
+    pub sm_major: i32,
+    pub sm_minor: i32,
+    pub sm_count: i32,
+    pub l2_bytes: i32,
+    pub max_smem_per_sm: i32,
+    pub max_smem_optin: i32,
+    pub reserved_smem_per_cta: i32,
+    pub max_warps_per_sm: i32,
+    pub max_ctas_per_sm: i32,
+    pub fp32_to_int8_ratio_x10: i32,
+    pub isa_op_mask: u32,
+    pub async_engine_count: i32,
+    pub has_live_tensor_cores: i32,
+    pub live_ratio_override_x10: i32,
+    pub reserved: [i32; 2],
+}
+
+const _: () = assert!(size_of::<CgLiveGpuProfile>() == 64);
+const _: () = assert!(core::mem::align_of::<CgLiveGpuProfile>() == 64);
+
+impl CgWeightDesc {
+    #[must_use]
+    pub const fn new(codec_id: u32, n_rows: i32, k_cols: i32) -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            abi_version: CG_CODEC_ABI_VERSION,
+            codec_id,
+            layout_id: CG_LAYOUT_DEFAULT,
+            basis_id: CG_BASIS_NONE,
+            scale_fmt: CG_SCALE_FMT_NONE,
+            n_rows,
+            k_cols,
+            group_size: 0,
+            svd_rank: 0,
+            keeper_cols: 0,
+            k_split: 0,
+            bmf_rank: 0,
+            p_l_dim: 0,
+            p_r_dim: 0,
+            cb_entries: 0,
+            alpha_f32: 0.0,
+            flags: 0,
+            cb_vec_dim: 0,
+            _pad0: 0,
+            data_ptr: 0,
+            scales_ptr: 0,
+            aux_ptr: 0,
+            lut_ptr: 0,
+            basis_ptr: 0,
+            svd_u_ptr: 0,
+            svd_v_ptr: 0,
+            svd_u_scales_ptr: 0,
+            svd_v_scales_ptr: 0,
+            keeper_w_ptr: 0,
+            keeper_idx_ptr: 0,
+            keeper_scales_ptr: 0,
+            perm_idx_ptr: 0,
+            reserved_ptr: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CgError {
+    Code(i32),
+    InvalidArg,
+    SymbolMissing(&'static str),
+    DlOpenFailed(String),
+    UnsupportedPlatform,
+}
+
+impl fmt::Display for CgError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Code(c) => write!(f, "cg runtime error code {c}"),
+            Self::InvalidArg => f.write_str("invalid argument"),
+            Self::SymbolMissing(sym) => write!(f, "missing symbol `{sym}`"),
+            Self::DlOpenFailed(msg) => write!(f, "dlopen failed: {msg}"),
+            Self::UnsupportedPlatform => f.write_str("dynamic loading requires unix"),
+        }
+    }
+}
+
+impl std::error::Error for CgError {}
+
+#[cfg(unix)]
+const RTLD_NOW: c_int = 2;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
+    fn dlerror() -> *const c_char;
+}
+
+type FnCodecFromName = unsafe extern "C" fn(*const c_char) -> u32;
+type FnCodecToName = unsafe extern "C" fn(u32) -> *const c_char;
+type FnCodecQuery = unsafe extern "C" fn(u32, *mut CgCodecInfo) -> i32;
+type FnWeightLayoutBytes = unsafe extern "C" fn(*const CgWeightDesc, *mut CgWeightLayoutBytes) -> i32;
+type FnRequantClassify =
+    unsafe extern "C" fn(u32, u32, u32, u32, u32, u32, i32, *mut CgRequantEdgeInfo) -> i32;
+type FnRequantPlan = unsafe extern "C" fn(
+    *const CgTensorSensitivity,
+    i32,
+    *const CgTensorCodecCost,
+    i32,
+    *const CgPlanBudget,
+    *const u32,
+    i32,
+    *mut CgTensorCodecChoice,
+) -> i32;
+type FnRequantWorkspaceBytes =
+    unsafe extern "C" fn(*const c_void, *const CgRequantDesc, *mut CgRequantWorkspaceReq) -> i32;
+type FnRequantStatsSlab = unsafe extern "C" fn(
+    *const c_void,
+    *const CgRequantDesc,
+    *const CgWeightDesc,
+    i32,
+    i32,
+    u64,
+    u64,
+    *mut c_void,
+) -> i32;
+type FnRequantFinalizeStats =
+    unsafe extern "C" fn(*const c_void, *const CgRequantDesc, u64, u64, *mut CgWeightDesc, *mut c_void) -> i32;
+type FnRequantSlab = unsafe extern "C" fn(
+    *const c_void,
+    *const CgRequantDesc,
+    *const CgWeightDesc,
+    *const CgWeightDesc,
+    *const CgHessianView,
+    i32,
+    i32,
+    u64,
+    u64,
+    *mut CgRequantStats,
+    *mut c_void,
+) -> i32;
+type FnLinearExec = unsafe extern "C" fn(
+    *const c_void,
+    *const CgActDesc,
+    *const CgWeightDesc,
+    *const CgActDesc,
+    *mut CgActDesc,
+    u64,
+    u64,
+    *const CgLinearOpts,
+    *mut c_void,
+) -> i32;
+type FnLinearExecHost = unsafe extern "C" fn(
+    *const CgActDesc,
+    *const CgWeightDesc,
+    *const CgActDesc,
+    *mut CgActDesc,
+    *const CgLinearOpts,
+) -> i32;
+type FnMoeLinearExec = unsafe extern "C" fn(
+    *const c_void,
+    *const CgActDesc,
+    *const CgWeightDesc,
+    i32,
+    u64,
+    u64,
+    i32,
+    *mut CgActDesc,
+    u64,
+    u64,
+    *const CgLinearOpts,
+    *mut c_void,
+) -> i32;
+type FnCpuActiveIsaName = unsafe extern "C" fn() -> *const c_char;
+type FnLastErrorStr = unsafe extern "C" fn(*const c_void) -> *const c_char;
+type FnRuntimeOpen = unsafe extern "C" fn(i32, *const c_char, *const c_char, *mut *mut c_void) -> i32;
+type FnRuntimeClose = unsafe extern "C" fn(*mut c_void);
+type FnRuntimeGetProfile = unsafe extern "C" fn(*const c_void, *mut CgLiveGpuProfile) -> i32;
+type FnRuntimeActiveRung = unsafe extern "C" fn(*const c_void) -> *const c_char;
+type FnRuntimeIntQuery = unsafe extern "C" fn(*const c_void) -> i32;
+type FnRuntimeHasRole = unsafe extern "C" fn(*const c_void, *const c_char) -> i32;
+type FnRuntimeSelectVariant =
+    unsafe extern "C" fn(*const c_void, *const c_char, i32, i32, i32, *mut *const c_char) -> i32;
+type FnRuntimeAlloc = unsafe extern "C" fn(*mut c_void, u64, *mut u64) -> i32;
+type FnRuntimeFree = unsafe extern "C" fn(*mut c_void, u64) -> i32;
+type FnRuntimeMemcpyH2D = unsafe extern "C" fn(*mut c_void, u64, *const c_void, u64) -> i32;
+type FnRuntimeMemcpyD2H = unsafe extern "C" fn(*mut c_void, *mut c_void, u64, u64) -> i32;
+type FnRuntimeMemsetZero = unsafe extern "C" fn(*mut c_void, u64, u64) -> i32;
+type FnRuntimeStreamCreate = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32;
+type FnRuntimeStreamOp = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+type FnRuntimeGraphEndCapture = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32;
+type FnRuntimeGraphLaunch = unsafe extern "C" fn(*const c_void, *const c_void, *mut c_void) -> i32;
+type FnRuntimeGraphDestroy = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequantClassifyQuery {
+    pub src_codec: u32,
+    pub dst_codec: u32,
+    pub src_basis_id: u32,
+    pub dst_basis_id: u32,
+    pub src_layout_id: u32,
+    pub dst_layout_id: u32,
+    pub svd_rank: i32,
+}
+
+/// Zero-dependency dynamic wrapper around a compiled `libcg_runtime.so` / codec ABI library.
+pub struct CgCodecLib {
+    handle: *mut c_void,
+    codec_from_name_fn: FnCodecFromName,
+    codec_to_name_fn: FnCodecToName,
+    codec_query_fn: FnCodecQuery,
+    weight_layout_bytes_fn: FnWeightLayoutBytes,
+    requant_classify_fn: FnRequantClassify,
+    requant_plan_fn: Option<FnRequantPlan>,
+    requant_workspace_bytes_fn: Option<FnRequantWorkspaceBytes>,
+    requant_stats_slab_fn: Option<FnRequantStatsSlab>,
+    requant_finalize_stats_fn: Option<FnRequantFinalizeStats>,
+    requant_slab_fn: Option<FnRequantSlab>,
+    linear_exec_fn: Option<FnLinearExec>,
+    linear_exec_host_fn: Option<FnLinearExecHost>,
+    moe_linear_exec_fn: Option<FnMoeLinearExec>,
+    cpu_active_isa_name_fn: Option<FnCpuActiveIsaName>,
+    last_error_fn: Option<FnLastErrorStr>,
+    runtime_open_fn: Option<FnRuntimeOpen>,
+    runtime_close_fn: Option<FnRuntimeClose>,
+    runtime_get_profile_fn: Option<FnRuntimeGetProfile>,
+    runtime_active_rung_fn: Option<FnRuntimeActiveRung>,
+    runtime_device_id_fn: Option<FnRuntimeIntQuery>,
+    runtime_module_count_fn: Option<FnRuntimeIntQuery>,
+    runtime_has_role_fn: Option<FnRuntimeHasRole>,
+    runtime_select_variant_fn: Option<FnRuntimeSelectVariant>,
+    runtime_alloc_fn: Option<FnRuntimeAlloc>,
+    runtime_free_fn: Option<FnRuntimeFree>,
+    runtime_memcpy_h2d_fn: Option<FnRuntimeMemcpyH2D>,
+    runtime_memcpy_d2h_fn: Option<FnRuntimeMemcpyD2H>,
+    runtime_memset_zero_fn: Option<FnRuntimeMemsetZero>,
+    runtime_stream_create_fn: Option<FnRuntimeStreamCreate>,
+    runtime_stream_destroy_fn: Option<FnRuntimeStreamOp>,
+    runtime_stream_sync_fn: Option<FnRuntimeStreamOp>,
+    runtime_graph_begin_capture_fn: Option<FnRuntimeStreamOp>,
+    runtime_graph_end_capture_fn: Option<FnRuntimeGraphEndCapture>,
+    runtime_graph_launch_fn: Option<FnRuntimeGraphLaunch>,
+    runtime_graph_destroy_fn: Option<FnRuntimeGraphDestroy>,
+}
+
+// # Safety: loaded symbols operate on immutable static tables or thread-local error storage.
+#[cfg(unix)]
+/// Load a C symbol pointer from an open `dlopen` handle.
+///
+/// # Safety
+/// `handle` must be a valid handle returned by `dlopen`, `sym_cstr` must be NUL-terminated,
+/// and `T` must be the exact C function pointer type of the named symbol.
+unsafe fn load_sym<T: Copy>(handle: *mut c_void, sym_cstr: &'static [u8], name: &'static str) -> Result<T, CgError> {
+    // SAFETY: `handle` is live and `sym_cstr` is a NUL-terminated static byte slice.
+    let ptr = unsafe { dlsym(handle, sym_cstr.as_ptr().cast::<c_char>()) };
+    if ptr.is_null() {
+        return Err(CgError::SymbolMissing(name));
+    }
+    // SAFETY: caller guarantees `T` matches the symbol's C ABI function pointer signature.
+    Ok(unsafe { core::mem::transmute_copy::<*mut c_void, T>(&ptr) })
+}
+
+impl CgCodecLib {
+    #[must_use = "handle Result from dynamic library open"]
+    pub fn open(path: &Path) -> Result<Self, CgError> {
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(CgError::UnsupportedPlatform)
+        }
+        #[cfg(unix)]
+        {
+            let path_s = path.to_str().ok_or(CgError::InvalidArg)?;
+            let c_path = CString::new(path_s).map_err(|_| CgError::InvalidArg)?;
+            // SAFETY: `c_path` is a valid NUL-terminated C string.
+            let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW) };
+            if handle.is_null() {
+                // SAFETY: `dlerror` returns NULL or a valid NUL-terminated thread-local string.
+                let msg = unsafe {
+                    let e = dlerror();
+                    if e.is_null() {
+                        String::from("unknown error")
+                    } else {
+                        CStr::from_ptr(e).to_string_lossy().into_owned()
+                    }
+                };
+                return Err(CgError::DlOpenFailed(msg));
+            }
+            let init = (|| -> Result<Self, CgError> {
+                // SAFETY: all symbol signatures match `cg_codec_abi.h` / `cg_requant_abi.h`.
+                unsafe {
+                    Ok(Self {
+                        handle,
+                        codec_from_name_fn: load_sym(handle, b"cg_codec_from_name\0", "cg_codec_from_name")?,
+                        codec_to_name_fn: load_sym(handle, b"cg_codec_to_name\0", "cg_codec_to_name")?,
+                        codec_query_fn: load_sym(handle, b"cg_codec_query\0", "cg_codec_query")?,
+                        weight_layout_bytes_fn: load_sym(handle, b"cg_weight_layout_bytes\0", "cg_weight_layout_bytes")?,
+                        requant_classify_fn: load_sym(handle, b"cg_requant_classify\0", "cg_requant_classify")?,
+                        requant_plan_fn: load_sym(handle, b"cg_requant_plan_mixed_bpw\0", "cg_requant_plan_mixed_bpw").ok(),
+                        requant_workspace_bytes_fn: load_sym(handle, b"cg_requant_workspace_bytes\0", "cg_requant_workspace_bytes").ok(),
+                        requant_stats_slab_fn: load_sym(handle, b"cg_requant_stats_slab\0", "cg_requant_stats_slab").ok(),
+                        requant_finalize_stats_fn: load_sym(handle, b"cg_requant_finalize_stats\0", "cg_requant_finalize_stats").ok(),
+                        requant_slab_fn: load_sym(handle, b"cg_requant_slab\0", "cg_requant_slab").ok(),
+                        linear_exec_fn: load_sym(handle, b"cg_linear_exec\0", "cg_linear_exec").ok(),
+                        linear_exec_host_fn: load_sym(handle, b"cg_linear_exec_host\0", "cg_linear_exec_host").ok(),
+                        moe_linear_exec_fn: load_sym(handle, b"cg_moe_linear_exec\0", "cg_moe_linear_exec").ok(),
+                        cpu_active_isa_name_fn: load_sym(handle, b"cg_cpu_active_isa_name\0", "cg_cpu_active_isa_name").ok(),
+                        last_error_fn: load_sym(handle, b"cg_last_error_str\0", "cg_last_error_str").ok(),
+                        runtime_open_fn: load_sym(handle, b"cg_runtime_open\0", "cg_runtime_open").ok(),
+                        runtime_close_fn: load_sym(handle, b"cg_runtime_close\0", "cg_runtime_close").ok(),
+                        runtime_get_profile_fn: load_sym(handle, b"cg_runtime_get_profile\0", "cg_runtime_get_profile").ok(),
+                        runtime_active_rung_fn: load_sym(handle, b"cg_runtime_active_rung\0", "cg_runtime_active_rung").ok(),
+                        runtime_device_id_fn: load_sym(handle, b"cg_runtime_device_id\0", "cg_runtime_device_id").ok(),
+                        runtime_module_count_fn: load_sym(handle, b"cg_runtime_module_count\0", "cg_runtime_module_count").ok(),
+                        runtime_has_role_fn: load_sym(handle, b"cg_runtime_has_role\0", "cg_runtime_has_role").ok(),
+                        runtime_select_variant_fn: load_sym(handle, b"cg_runtime_select_variant\0", "cg_runtime_select_variant").ok(),
+                        runtime_alloc_fn: load_sym(handle, b"cg_runtime_alloc\0", "cg_runtime_alloc").ok(),
+                        runtime_free_fn: load_sym(handle, b"cg_runtime_free\0", "cg_runtime_free").ok(),
+                        runtime_memcpy_h2d_fn: load_sym(handle, b"cg_runtime_memcpy_h2d\0", "cg_runtime_memcpy_h2d").ok(),
+                        runtime_memcpy_d2h_fn: load_sym(handle, b"cg_runtime_memcpy_d2h\0", "cg_runtime_memcpy_d2h").ok(),
+                        runtime_memset_zero_fn: load_sym(handle, b"cg_runtime_memset_zero\0", "cg_runtime_memset_zero").ok(),
+                        runtime_stream_create_fn: load_sym(handle, b"cg_runtime_stream_create\0", "cg_runtime_stream_create").ok(),
+                        runtime_stream_destroy_fn: load_sym(handle, b"cg_runtime_stream_destroy\0", "cg_runtime_stream_destroy").ok(),
+                        runtime_stream_sync_fn: load_sym(handle, b"cg_runtime_stream_sync\0", "cg_runtime_stream_sync").ok(),
+                        runtime_graph_begin_capture_fn: load_sym(handle, b"cg_runtime_graph_begin_capture\0", "cg_runtime_graph_begin_capture").ok(),
+                        runtime_graph_end_capture_fn: load_sym(handle, b"cg_runtime_graph_end_capture\0", "cg_runtime_graph_end_capture").ok(),
+                        runtime_graph_launch_fn: load_sym(handle, b"cg_runtime_graph_launch\0", "cg_runtime_graph_launch").ok(),
+                        runtime_graph_destroy_fn: load_sym(handle, b"cg_runtime_graph_destroy\0", "cg_runtime_graph_destroy").ok(),
+                    })
+                }
+            })();
+            if init.is_err() {
+                // SAFETY: `handle` is non-null and not stored if initialization failed.
+                unsafe {
+                    let _ = dlclose(handle);
+                }
+            }
+            init
+        }
+    }
+
+    #[must_use]
+    pub fn codec_from_name(&self, name: &str) -> Result<u32, CgError> {
+        let c_name = CString::new(name).map_err(|_| CgError::InvalidArg)?;
+        // SAFETY: `c_name` is a valid NUL-terminated string and the library handle stays live for `&self`.
+        let cid = unsafe { (self.codec_from_name_fn)(c_name.as_ptr()) };
+        if cid == CG_CODEC_INVALID {
+            return Err(CgError::Code(CG_ERR_INVALID_CODEC));
+        }
+        Ok(cid)
+    }
+
+    #[must_use]
+    pub fn codec_to_name(&self, codec_id: u32) -> Option<&str> {
+        // SAFETY: library handle stays live for `&self`; C function returns NULL or a static NUL-terminated string.
+        let ptr = unsafe { (self.codec_to_name_fn)(codec_id) };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` is non-null and points to a valid static C string in the loaded library.
+        unsafe { CStr::from_ptr(ptr) }.to_str().ok()
+    }
+
+    #[must_use]
+    pub fn codec_query(&self, codec_id: u32) -> Result<CgCodecInfo, CgError> {
+        let mut info = MaybeUninit::<CgCodecInfo>::zeroed();
+        // SAFETY: zero is a valid bit pattern for all integer fields of `CgCodecInfo`.
+        let info_ref = unsafe { info.assume_init_mut() };
+        info_ref.struct_size = size_of::<CgCodecInfo>() as u32;
+        info_ref.abi_version = CG_CODEC_ABI_VERSION;
+        // SAFETY: `info_ref` points to initialized writable memory of exact `CgCodecInfo` size.
+        let rc = unsafe { (self.codec_query_fn)(codec_id, info_ref) };
+        if rc != CG_ERR_OK {
+            return Err(CgError::Code(rc));
+        }
+        // SAFETY: `rc == CG_ERR_OK` guarantees `info` is completely initialized.
+        Ok(unsafe { info.assume_init() })
+    }
+
+    #[must_use]
+    pub fn weight_layout_bytes(&self, desc: &CgWeightDesc) -> Result<CgWeightLayoutBytes, CgError> {
+        let mut out = MaybeUninit::<CgWeightLayoutBytes>::zeroed();
+        // SAFETY: zero is a valid bit pattern for all integer fields of `CgWeightLayoutBytes`.
+        let out_ref = unsafe { out.assume_init_mut() };
+        out_ref.struct_size = size_of::<CgWeightLayoutBytes>() as u32;
+        out_ref.abi_version = CG_CODEC_ABI_VERSION;
+        // SAFETY: both pointers reference live, properly aligned structs of exact ABI size.
+        let rc = unsafe { (self.weight_layout_bytes_fn)(desc, out_ref) };
+        if rc != CG_ERR_OK {
+            return Err(CgError::Code(rc));
+        }
+        // SAFETY: `rc == CG_ERR_OK` guarantees `out` is completely initialized.
+        Ok(unsafe { out.assume_init() })
+    }
+
+    #[must_use]
+    pub fn requant_classify(&self, query: RequantClassifyQuery) -> Result<CgRequantEdgeInfo, CgError> {
+        let mut out = MaybeUninit::<CgRequantEdgeInfo>::zeroed();
+        // SAFETY: zero is a valid bit pattern for all integer fields of `CgRequantEdgeInfo`.
+        let out_ref = unsafe { out.assume_init_mut() };
+        out_ref.struct_size = size_of::<CgRequantEdgeInfo>() as u32;
+        out_ref.abi_version = CG_CODEC_ABI_VERSION;
+        // SAFETY: `out_ref` points to initialized writable memory of exact `CgRequantEdgeInfo` size.
+        let rc = unsafe {
+            (self.requant_classify_fn)(
+                query.src_codec,
+                query.dst_codec,
+                query.src_basis_id,
+                query.dst_basis_id,
+                query.src_layout_id,
+                query.dst_layout_id,
+                query.svd_rank,
+                out_ref,
+            )
+        };
+        if rc != CG_ERR_OK {
+            return Err(CgError::Code(rc));
+        }
+        // SAFETY: `rc == CG_ERR_OK` guarantees `out` is completely initialized.
+        Ok(unsafe { out.assume_init() })
+    }
+
+    #[must_use]
+    pub fn linear_exec(
+        &self,
+        ctx: *const c_void,
+        x: &CgActDesc,
+        w: &CgWeightDesc,
+        res_opt: Option<&CgActDesc>,
+        y: &mut CgActDesc,
+        scratch_ptr: u64,
+        scratch_bytes: u64,
+        opts: Option<&CgLinearOpts>,
+        stream: *mut c_void,
+    ) -> Result<(), CgError> {
+        let exec_fn = self.linear_exec_fn.ok_or(CgError::SymbolMissing("cg_linear_exec"))?;
+        let res_ptr = res_opt.map_or(core::ptr::null(), core::ptr::from_ref);
+        let opts_ptr = opts.map_or(core::ptr::null(), core::ptr::from_ref);
+        // SAFETY: descriptor references stay valid for the duration of the synchronous launch call;
+        // caller supplies valid device pointers in descriptors and stream.
+        let rc = unsafe { exec_fn(ctx, x, w, res_ptr, y, scratch_ptr, scratch_bytes, opts_ptr, stream) };
+        if rc != CG_ERR_OK {
+            return Err(CgError::Code(rc));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn linear_exec_host(
+        &self,
+        x_host: &CgActDesc,
+        w_host: &CgWeightDesc,
+        res_opt_host: Option<&CgActDesc>,
+        y_host: &mut CgActDesc,
+        opts: Option<&CgLinearOpts>,
+    ) -> Result<(), CgError> {
+        let exec_fn = self
+            .linear_exec_host_fn
+            .ok_or(CgError::SymbolMissing("cg_linear_exec_host"))?;
+        let res_ptr = res_opt_host.map_or(core::ptr::null(), core::ptr::from_ref);
+        let opts_ptr = opts.map_or(core::ptr::null(), core::ptr::from_ref);
+        // SAFETY: descriptor references stay valid for the synchronous host call;
+        // caller supplies valid host pointers inside the descriptors.
+        let rc = unsafe { exec_fn(x_host, w_host, res_ptr, y_host, opts_ptr) };
+        if rc != CG_ERR_OK {
+            return Err(CgError::Code(rc));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn moe_linear_exec(
+        &self,
+        ctx: *const c_void,
+        x_slots: &CgActDesc,
+        experts: &[CgWeightDesc],
+        slot_experts_ptr: u64,
+        route_weights_ptr: u64,
+        n_slots: i32,
+        y_slots: &mut CgActDesc,
+        scratch_ptr: u64,
+        scratch_bytes: u64,
+        opts: Option<&CgLinearOpts>,
+        stream: *mut c_void,
+    ) -> Result<(), CgError> {
+        let exec_fn = self
+            .moe_linear_exec_fn
+            .ok_or(CgError::SymbolMissing("cg_moe_linear_exec"))?;
+        if experts.is_empty() {
+            return Err(CgError::InvalidArg);
+        }
+        let num_experts = i32::try_from(experts.len()).map_err(|_| CgError::InvalidArg)?;
+        let opts_ptr = opts.map_or(core::ptr::null(), core::ptr::from_ref);
+        // SAFETY: all descriptor references and the `experts` slice stay valid for the launch call;
+        // caller supplies valid device pointers and stream.
+        let rc = unsafe {
+            exec_fn(
+                ctx,
+                x_slots,
+                experts.as_ptr(),
+                num_experts,
+                slot_experts_ptr,
+                route_weights_ptr,
+                n_slots,
+                y_slots,
+                scratch_ptr,
+                scratch_bytes,
+                opts_ptr,
+                stream,
+            )
+        };
+        if rc != CG_ERR_OK {
+            return Err(CgError::Code(rc));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn cpu_active_isa_name(&self) -> Result<&str, CgError> {
+        let f = self
+            .cpu_active_isa_name_fn
+            .ok_or(CgError::SymbolMissing("cg_cpu_active_isa_name"))?;
+        // SAFETY: returns a static NUL-terminated ASCII string from the loaded library.
+        let ptr = unsafe { f() };
+        if ptr.is_null() {
+            return Err(CgError::InvalidArg);
+        }
+        // SAFETY: `ptr` is non-null and points to a static C string valid for `&self`.
+        unsafe { CStr::from_ptr(ptr) }.to_str().map_err(|_| CgError::InvalidArg)
+    }
+
+    #[must_use]
+    pub fn requant_plan_mixed_bpw(
+        &self,
+        tensors: &[CgTensorSensitivity],
+        costs: &[CgTensorCodecCost],
+        budget: &CgPlanBudget,
+        allowed_codecs: &[u32],
+    ) -> Result<Vec<CgTensorCodecChoice>, CgError> {
+        let plan_fn = self.requant_plan_fn.ok_or(CgError::SymbolMissing("cg_requant_plan_mixed_bpw"))?;
+        let n_t = i32::try_from(tensors.len()).map_err(|_| CgError::InvalidArg)?;
+        let n_c = i32::try_from(costs.len()).map_err(|_| CgError::InvalidArg)?;
+        let n_a = i32::try_from(allowed_codecs.len()).map_err(|_| CgError::InvalidArg)?;
+        let mut choices = vec![CgTensorCodecChoice::default(); tensors.len()];
+        let costs_ptr = if costs.is_empty() { core::ptr::null() } else { costs.as_ptr() };
+        // SAFETY: all slices and pointers stay live for the call; `choices` has length `tensors.len()`.
+        let rc = unsafe {
+            plan_fn(
+                tensors.as_ptr(),
+                n_t,
+                costs_ptr,
+                n_c,
+                budget,
+                allowed_codecs.as_ptr(),
+                n_a,
+                choices.as_mut_ptr(),
+            )
+        };
+        if rc != CG_ERR_OK {
+            return Err(CgError::Code(rc));
+        }
+        Ok(choices)
+    }
+
+    #[must_use]
+    pub fn requant_workspace_bytes(
+        &self,
+        ctx: *const c_void,
+        desc: &CgRequantDesc,
+    ) -> Result<CgRequantWorkspaceReq, CgError> {
+        let f = self
+            .requant_workspace_bytes_fn
+            .ok_or(CgError::SymbolMissing("cg_requant_workspace_bytes"))?;
+        let mut req = MaybeUninit::<CgRequantWorkspaceReq>::zeroed();
+        // SAFETY: zero is a valid bit pattern for all integer fields of `CgRequantWorkspaceReq`.
+        let req_ref = unsafe { req.assume_init_mut() };
+        req_ref.struct_size = size_of::<CgRequantWorkspaceReq>() as u32;
+        req_ref.abi_version = CG_CODEC_ABI_VERSION;
+        // SAFETY: `desc` and `req_ref` are valid aligned pointers of exact ABI size; `ctx` may be NULL.
+        let rc = unsafe { f(ctx, desc, req_ref) };
+        if rc != CG_ERR_OK {
+            return Err(CgError::Code(rc));
+        }
+        // SAFETY: `rc == CG_ERR_OK` guarantees `req` is completely initialized.
+        Ok(unsafe { req.assume_init() })
+    }
+
+    #[must_use]
+    pub fn requant_stats_slab(
+        &self,
+        ctx: *const c_void,
+        desc: &CgRequantDesc,
+        src: &CgWeightDesc,
+        row_offset: i32,
+        slab_rows: i32,
+        stats_accum_ptr: u64,
+        stats_accum_bytes: u64,
+        stream: *mut c_void,
+    ) -> Result<(), CgError> {
+        let f = self
+            .requant_stats_slab_fn
+            .ok_or(CgError::SymbolMissing("cg_requant_stats_slab"))?;
+        // SAFETY: descriptor references stay valid for the call; caller supplies valid device pointers and stream.
+        let rc = unsafe { f(ctx, desc, src, row_offset, slab_rows, stats_accum_ptr, stats_accum_bytes, stream) };
+        if rc != CG_ERR_OK {
+            return Err(CgError::Code(rc));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn requant_finalize_stats(
+        &self,
+        ctx: *const c_void,
+        desc: &CgRequantDesc,
+        stats_accum_ptr: u64,
+        stats_accum_bytes: u64,
+        dst_inout: &mut CgWeightDesc,
+        stream: *mut c_void,
+    ) -> Result<(), CgError> {
+        let f = self
+            .requant_finalize_stats_fn
+            .ok_or(CgError::SymbolMissing("cg_requant_finalize_stats"))?;
+        // SAFETY: `desc` and `dst_inout` stay live and aligned for the call; caller supplies valid device pointers.
+        let rc = unsafe { f(ctx, desc, stats_accum_ptr, stats_accum_bytes, dst_inout, stream) };
+        if rc != CG_ERR_OK {
+            return Err(CgError::Code(rc));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn requant_slab(
+        &self,
+        ctx: *const c_void,
+        desc: &CgRequantDesc,
+        src: &CgWeightDesc,
+        dst: &CgWeightDesc,
+        h_opt: Option<&CgHessianView>,
+        row_offset: i32,
+        slab_rows: i32,
+        scratch_ptr: u64,
+        scratch_bytes: u64,
+        out_stats: Option<&mut CgRequantStats>,
+        stream: *mut c_void,
+    ) -> Result<(), CgError> {
+        let f = self.requant_slab_fn.ok_or(CgError::SymbolMissing("cg_requant_slab"))?;
+        let h_ptr = h_opt.map_or(core::ptr::null(), core::ptr::from_ref);
+        let st_ptr = out_stats.map_or(core::ptr::null_mut(), core::ptr::from_mut);
+        // SAFETY: descriptor and stats references stay valid for the call; caller supplies valid device pointers.
+        let rc = unsafe {
+            f(
+                ctx,
+                desc,
+                src,
+                dst,
+                h_ptr,
+                row_offset,
+                slab_rows,
+                scratch_ptr,
+                scratch_bytes,
+                st_ptr,
+                stream,
+            )
+        };
+        if rc != CG_ERR_OK {
+            return Err(CgError::Code(rc));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn last_error_str(&self) -> Option<&str> {
+        let f = self.last_error_fn?;
+        // SAFETY: NULL context selects the thread-local error buffer; library remains live for `&self`.
+        let ptr = unsafe { f(core::ptr::null()) };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` points to a valid NUL-terminated thread-local buffer while `&self` is borrowed.
+        unsafe { CStr::from_ptr(ptr) }.to_str().ok()
+    }
+
+    #[must_use = "handle Result from runtime context open"]
+    pub fn open_runtime(
+        &self,
+        device_id: i32,
+        bundle_dir: &Path,
+        autotune_cache: Option<&Path>,
+    ) -> Result<CgRuntime<'_>, CgError> {
+        let open_fn = self.runtime_open_fn.ok_or(CgError::SymbolMissing("cg_runtime_open"))?;
+        let close_fn = self.runtime_close_fn.ok_or(CgError::SymbolMissing("cg_runtime_close"))?;
+        let bdir_s = bundle_dir.to_str().ok_or(CgError::InvalidArg)?;
+        let c_bdir = CString::new(bdir_s).map_err(|_| CgError::InvalidArg)?;
+        let c_cache = match autotune_cache {
+            Some(p) => {
+                let s = p.to_str().ok_or(CgError::InvalidArg)?;
+                Some(CString::new(s).map_err(|_| CgError::InvalidArg)?)
+            }
+            None => None,
+        };
+        let cache_ptr = c_cache.as_ref().map_or(core::ptr::null(), |c| c.as_ptr());
+        let mut ctx: *mut c_void = core::ptr::null_mut();
+        // SAFETY: `c_bdir` and optional `c_cache` are valid NUL-terminated C strings; `ctx` receives the handle.
+        let rc = unsafe { open_fn(device_id, c_bdir.as_ptr(), cache_ptr, &mut ctx) };
+        if rc != 0 || ctx.is_null() {
+            return Err(CgError::Code(if rc != 0 { rc } else { CG_ERR_CUDA_ERROR }));
+        }
+        Ok(CgRuntime {
+            lib: self,
+            ctx,
+            close_fn,
+        })
+    }
+}
+
+/// RAII handle to an open `CgRuntimeCtx*` tied to the lifetime of its [`CgCodecLib`].
+pub struct CgRuntime<'a> {
+    lib: &'a CgCodecLib,
+    ctx: *mut c_void,
+    close_fn: FnRuntimeClose,
+}
+
+impl<'a> CgRuntime<'a> {
+    #[must_use]
+    pub fn as_ptr(&self) -> *const c_void {
+        self.ctx.cast_const()
+    }
+
+    #[must_use]
+    pub fn as_mut_ptr(&mut self) -> *mut c_void {
+        self.ctx
+    }
+
+    #[must_use]
+    pub fn lib(&self) -> &'a CgCodecLib {
+        self.lib
+    }
+
+    #[must_use]
+    pub fn profile(&self) -> Result<CgLiveGpuProfile, CgError> {
+        let f = self
+            .lib
+            .runtime_get_profile_fn
+            .ok_or(CgError::SymbolMissing("cg_runtime_get_profile"))?;
+        let mut out = MaybeUninit::<CgLiveGpuProfile>::zeroed();
+        // SAFETY: `self.ctx` is live and `out` is properly aligned writable storage for `CgLiveGpuProfile`.
+        let rc = unsafe { f(self.ctx, out.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(CgError::Code(rc));
+        }
+        // SAFETY: `rc == 0` guarantees `out` has been initialized by `cg_runtime_get_profile`.
+        Ok(unsafe { out.assume_init() })
+    }
+
+    #[must_use]
+    pub fn active_rung(&self) -> Result<&str, CgError> {
+        let f = self
+            .lib
+            .runtime_active_rung_fn
+            .ok_or(CgError::SymbolMissing("cg_runtime_active_rung"))?;
+        // SAFETY: `self.ctx` is live; returns NULL or a static NUL-terminated ASCII rung name.
+        let ptr = unsafe { f(self.ctx) };
+        if ptr.is_null() {
+            return Err(CgError::InvalidArg);
+        }
+        // SAFETY: `ptr` is non-null and valid for at least the lifetime of `&self`.
+        unsafe { CStr::from_ptr(ptr) }.to_str().map_err(|_| CgError::InvalidArg)
+    }
+
+    #[must_use]
+    pub fn device_id(&self) -> Result<i32, CgError> {
+        let f = self
+            .lib
+            .runtime_device_id_fn
+            .ok_or(CgError::SymbolMissing("cg_runtime_device_id"))?;
+        // SAFETY: `self.ctx` is live.
+        let v = unsafe { f(self.ctx) };
+        if v < 0 {
+            return Err(CgError::Code(v));
+        }
+        Ok(v)
+    }
+
+    #[must_use]
+    pub fn module_count(&self) -> Result<i32, CgError> {
+        let f = self
+            .lib
+            .runtime_module_count_fn
+            .ok_or(CgError::SymbolMissing("cg_runtime_module_count"))?;
+        // SAFETY: `self.ctx` is live.
+        let v = unsafe { f(self.ctx) };
+        if v < 0 {
+            return Err(CgError::Code(v));
+        }
+        Ok(v)
+    }
+
+    #[must_use]
+    pub fn has_role(&self, role: &str) -> Result<bool, CgError> {
+        let f = self
+            .lib
+            .runtime_has_role_fn
+            .ok_or(CgError::SymbolMissing("cg_runtime_has_role"))?;
+        let c_role = CString::new(role).map_err(|_| CgError::InvalidArg)?;
+        // SAFETY: `self.ctx` is live and `c_role` is a valid NUL-terminated C string.
+        let rc = unsafe { f(self.ctx, c_role.as_ptr()) };
+        if rc < 0 {
+            return Err(CgError::Code(rc));
+        }
+        Ok(rc != 0)
+    }
+
+    #[must_use]
+    pub fn select_variant(&self, role: &str, m_dim: i32, n_dim: i32, k_dim: i32) -> Result<&str, CgError> {
+        let f = self
+            .lib
+            .runtime_select_variant_fn
+            .ok_or(CgError::SymbolMissing("cg_runtime_select_variant"))?;
+        let c_role = CString::new(role).map_err(|_| CgError::InvalidArg)?;
+        let mut sym: *const c_char = core::ptr::null();
+        // SAFETY: `self.ctx` is live, `c_role` is NUL-terminated, and `sym` receives a static symbol string.
+        let rc = unsafe { f(self.ctx, c_role.as_ptr(), m_dim, n_dim, k_dim, &mut sym) };
+        if rc < 0 || sym.is_null() {
+            return Err(CgError::Code(if rc < 0 { rc } else { CG_ERR_INVALID_ARG }));
+        }
+        // SAFETY: `sym` is a non-null static C string owned by the loaded runtime table.
+        unsafe { CStr::from_ptr(sym) }.to_str().map_err(|_| CgError::InvalidArg)
+    }
+
+    #[must_use]
+    pub fn alloc(&mut self, bytes: u64) -> Result<u64, CgError> {
+        let f = self.lib.runtime_alloc_fn.ok_or(CgError::SymbolMissing("cg_runtime_alloc"))?;
+        let mut dev_ptr = 0u64;
+        // SAFETY: `self.ctx` is live and `dev_ptr` receives the allocated device address.
+        let rc = unsafe { f(self.ctx, bytes, &mut dev_ptr) };
+        if rc != 0 {
+            return Err(CgError::Code(rc));
+        }
+        Ok(dev_ptr)
+    }
+
+    #[must_use]
+    pub fn free(&mut self, dev_ptr: u64) -> Result<(), CgError> {
+        let f = self.lib.runtime_free_fn.ok_or(CgError::SymbolMissing("cg_runtime_free"))?;
+        // SAFETY: `self.ctx` is live; caller passes a valid pointer returned by `alloc` (or 0).
+        let rc = unsafe { f(self.ctx, dev_ptr) };
+        if rc != 0 {
+            return Err(CgError::Code(rc));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn memcpy_h2d(&mut self, dst_dev: u64, src: &[u8]) -> Result<(), CgError> {
+        let f = self
+            .lib
+            .runtime_memcpy_h2d_fn
+            .ok_or(CgError::SymbolMissing("cg_runtime_memcpy_h2d"))?;
+        let bytes = u64::try_from(src.len()).map_err(|_| CgError::InvalidArg)?;
+        // SAFETY: `self.ctx` is live and `src` is valid readable host memory of length `bytes`.
+        let rc = unsafe { f(self.ctx, dst_dev, src.as_ptr().cast::<c_void>(), bytes) };
+        if rc != 0 {
+            return Err(CgError::Code(rc));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn memcpy_d2h(&mut self, dst: &mut [u8], src_dev: u64) -> Result<(), CgError> {
+        let f = self
+            .lib
+            .runtime_memcpy_d2h_fn
+            .ok_or(CgError::SymbolMissing("cg_runtime_memcpy_d2h"))?;
+        let bytes = u64::try_from(dst.len()).map_err(|_| CgError::InvalidArg)?;
+        // SAFETY: `self.ctx` is live and `dst` is valid writable host memory of length `bytes`.
+        let rc = unsafe { f(self.ctx, dst.as_mut_ptr().cast::<c_void>(), src_dev, bytes) };
+        if rc != 0 {
+            return Err(CgError::Code(rc));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn memset_zero(&mut self, dst_dev: u64, bytes: u64) -> Result<(), CgError> {
+        let f = self
+            .lib
+            .runtime_memset_zero_fn
+            .ok_or(CgError::SymbolMissing("cg_runtime_memset_zero"))?;
+        // SAFETY: `self.ctx` is live and caller guarantees `[dst_dev, dst_dev + bytes)` is allocated on device.
+        let rc = unsafe { f(self.ctx, dst_dev, bytes) };
+        if rc != 0 {
+            return Err(CgError::Code(rc));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn stream_create(&mut self) -> Result<*mut c_void, CgError> {
+        let f = self
+            .lib
+            .runtime_stream_create_fn
+            .ok_or(CgError::SymbolMissing("cg_runtime_stream_create"))?;
+        let mut st: *mut c_void = core::ptr::null_mut();
+        // SAFETY: `self.ctx` is live and `st` receives the created CUDA stream handle.
+        let rc = unsafe { f(self.ctx, &mut st) };
+        if rc != 0 {
+            return Err(CgError::Code(rc));
+        }
+        Ok(st)
+    }
+
+    #[must_use]
+    pub fn stream_destroy(&mut self, stream: *mut c_void) -> Result<(), CgError> {
+        let f = self
+            .lib
+            .runtime_stream_destroy_fn
+            .ok_or(CgError::SymbolMissing("cg_runtime_stream_destroy"))?;
+        // SAFETY: `self.ctx` is live and `stream` was created by `stream_create`.
+        let rc = unsafe { f(self.ctx, stream) };
+        if rc != 0 {
+            return Err(CgError::Code(rc));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn stream_sync(&mut self, stream: *mut c_void) -> Result<(), CgError> {
+        let f = self
+            .lib
+            .runtime_stream_sync_fn
+            .ok_or(CgError::SymbolMissing("cg_runtime_stream_sync"))?;
+        // SAFETY: `self.ctx` is live and `stream` is NULL or a valid CUDA stream handle.
+        let rc = unsafe { f(self.ctx, stream) };
+        if rc != 0 {
+            return Err(CgError::Code(rc));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn graph_begin_capture(&mut self, stream: *mut c_void) -> Result<(), CgError> {
+        let f = self
+            .lib
+            .runtime_graph_begin_capture_fn
+            .ok_or(CgError::SymbolMissing("cg_runtime_graph_begin_capture"))?;
+        // SAFETY: `self.ctx` is live and `stream` is a valid non-blocking CUDA stream.
+        let rc = unsafe { f(self.ctx, stream) };
+        if rc != 0 {
+            return Err(CgError::Code(rc));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn graph_end_capture(&mut self, stream: *mut c_void) -> Result<*mut c_void, CgError> {
+        let f = self
+            .lib
+            .runtime_graph_end_capture_fn
+            .ok_or(CgError::SymbolMissing("cg_runtime_graph_end_capture"))?;
+        let mut exec: *mut c_void = core::ptr::null_mut();
+        // SAFETY: `self.ctx` is live, `stream` is actively capturing, and `exec` receives the graph handle.
+        let rc = unsafe { f(self.ctx, stream, &mut exec) };
+        if rc != 0 || exec.is_null() {
+            return Err(CgError::Code(if rc != 0 { rc } else { CG_ERR_CUDA_ERROR }));
+        }
+        Ok(exec)
+    }
+
+    #[must_use]
+    pub fn graph_launch(&self, exec: *const c_void, stream: *mut c_void) -> Result<(), CgError> {
+        let f = self
+            .lib
+            .runtime_graph_launch_fn
+            .ok_or(CgError::SymbolMissing("cg_runtime_graph_launch"))?;
+        // SAFETY: `self.ctx` is live, `exec` is a valid instantiated graph, and `stream` is valid.
+        let rc = unsafe { f(self.ctx, exec, stream) };
+        if rc != 0 {
+            return Err(CgError::Code(rc));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn graph_destroy(&mut self, exec: *mut c_void) -> Result<(), CgError> {
+        let f = self
+            .lib
+            .runtime_graph_destroy_fn
+            .ok_or(CgError::SymbolMissing("cg_runtime_graph_destroy"))?;
+        // SAFETY: `self.ctx` is live and `exec` was returned by `graph_end_capture`.
+        let rc = unsafe { f(self.ctx, exec) };
+        if rc != 0 {
+            return Err(CgError::Code(rc));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn linear_exec(
+        &self,
+        x: &CgActDesc,
+        w: &CgWeightDesc,
+        res_opt: Option<&CgActDesc>,
+        y: &mut CgActDesc,
+        scratch_ptr: u64,
+        scratch_bytes: u64,
+        opts: Option<&CgLinearOpts>,
+        stream: *mut c_void,
+    ) -> Result<(), CgError> {
+        self.lib.linear_exec(
+            self.ctx,
+            x,
+            w,
+            res_opt,
+            y,
+            scratch_ptr,
+            scratch_bytes,
+            opts,
+            stream,
+        )
+    }
+
+    #[must_use]
+    pub fn last_error_str(&self) -> Option<&str> {
+        let f = self.lib.last_error_fn?;
+        // SAFETY: `self.ctx` is live; C function returns NULL or a valid NUL-terminated buffer.
+        let ptr = unsafe { f(self.ctx) };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` is non-null and valid while `&self` is borrowed.
+        unsafe { CStr::from_ptr(ptr) }.to_str().ok()
+    }
+}
+
+impl Drop for CgRuntime<'_> {
+    fn drop(&mut self) {
+        if !self.ctx.is_null() {
+            // SAFETY: `self.ctx` was opened by `cg_runtime_open` and is closed exactly once on drop.
+            unsafe {
+                (self.close_fn)(self.ctx);
+            }
+            self.ctx = core::ptr::null_mut();
+        }
+    }
+}
+
+impl Drop for CgCodecLib {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` was returned by `dlopen` and is closed exactly once on drop.
+            unsafe {
+                let _ = dlclose(self.handle);
+            }
+            self.handle = core::ptr::null_mut();
+        }
+    }
+}

@@ -1,0 +1,62 @@
+#ifndef CG_CODEC_ABI_H
+#define CG_CODEC_ABI_H
+
+/* Auto-generated from config/abi_schema.toml by codegen_abi_gen.py.
+ * Pure C11 / C++20 POD ABI with zero hidden padding and zero CUDA runtime types.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#define CG_CODEC_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
+#else
+#define CG_CODEC_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
+#endif
+
+#define CG_CODEC_ABI_VERSION @@ABI_VERSION@@u
+#define CG_CODEC_INVALID 0u
+
+@@CODEC_CONSTANTS@@
+
+typedef struct CgRuntimeCtx CgRuntimeCtx;
+
+@@CODEC_STRUCTS@@
+
+@@CODEC_ASSERTS@@
+
+const char* cg_last_error_str(const CgRuntimeCtx* ctx);
+uint32_t cg_codec_from_name(const char* name);
+const char* cg_codec_to_name(uint32_t codec_id);
+int32_t cg_codec_query(uint32_t codec_id, CgCodecInfo* out_info);
+int32_t cg_weight_layout_bytes(const CgWeightDesc* desc, CgWeightLayoutBytes* out_bytes);
+
+int32_t cg_linear_exec(
+    const CgRuntimeCtx* ctx, const CgActDesc* x, const CgWeightDesc* w,
+    const CgActDesc* res_opt, CgActDesc* y,
+    uint64_t scratch_ptr, uint64_t scratch_bytes,
+    const CgLinearOpts* opts, void* stream
+);
+
+int32_t cg_moe_linear_exec(
+    const CgRuntimeCtx* ctx, const CgActDesc* x_slots,
+    const CgWeightDesc* experts_dev_table, int32_t num_experts,
+    uint64_t slot_experts_ptr, uint64_t route_weights_ptr, int32_t n_slots,
+    CgActDesc* y_slots, uint64_t scratch_ptr, uint64_t scratch_bytes,
+    const CgLinearOpts* opts, void* stream
+);
+
+const char* cg_cpu_active_isa_name(void);
+int32_t cg_linear_exec_host(
+    const CgActDesc* x_host, const CgWeightDesc* w_host,
+    const CgActDesc* res_opt_host, CgActDesc* y_host, const CgLinearOpts* opts
+);
+
+#undef CG_CODEC_STATIC_ASSERT
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CG_CODEC_ABI_H */

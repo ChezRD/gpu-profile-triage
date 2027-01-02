@@ -1,0 +1,101 @@
+// @tmpl:begin ldlq_hessian_prep_bench
+int main() {
+    constexpr int kCols = 32;
+    constexpr size_t kMatBytes = static_cast<size_t>(kCols) * kCols * sizeof(double);
+    double *d_h = nullptr, *d_dxxt = nullptr, *d_mean = nullptr;
+    int* d_dead = nullptr;
+    if (cudaMalloc(&d_h, kMatBytes) != cudaSuccess ||
+        cudaMalloc(&d_dxxt, kMatBytes) != cudaSuccess ||
+        cudaMalloc(&d_dead, kCols * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&d_mean, sizeof(double)) != cudaSuccess) {
+        std::fprintf(stderr, "CUDA alloc failed\n");
+        return 1;
+    }
+    cudaMemset(d_h, 0, kMatBytes);
+    cudaMemset(d_dxxt, 0, kMatBytes);
+    @@KERNEL_NAME@@<<<1, @@THREADS@@>>>(d_h, d_dxxt, d_dead, d_mean, 0.05, kCols);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        std::fprintf(stderr, "CUDA launch failed\n");
+        return 1;
+    }
+    cudaFree(d_h);
+    cudaFree(d_dxxt);
+    cudaFree(d_dead);
+    cudaFree(d_mean);
+    std::printf("BENCH_LDLQ_HESSIAN_PREP_OK\n");
+    return 0;
+}
+// @tmpl:end ldlq_hessian_prep_bench
+
+// @tmpl:begin ldlq_chol_inv_bench
+int main() {
+    constexpr int kCols = 16;
+    constexpr size_t kMatBytes = static_cast<size_t>(kCols) * kCols * sizeof(double);
+    double h_id[kCols * kCols] = {};
+    for (int i = 0; i < kCols; ++i) h_id[i * kCols + i] = 1.0;
+    double *d_h = nullptr, *d_dxxt = nullptr, *d_work = nullptr, *d_u = nullptr, *d_p = nullptr, *d_damp = nullptr;
+    int* d_st = nullptr;
+    if (cudaMalloc(&d_h, kMatBytes) != cudaSuccess ||
+        cudaMalloc(&d_dxxt, kMatBytes) != cudaSuccess ||
+        cudaMalloc(&d_work, kMatBytes) != cudaSuccess ||
+        cudaMalloc(&d_u, kMatBytes) != cudaSuccess ||
+        cudaMalloc(&d_p, kMatBytes) != cudaSuccess ||
+        cudaMalloc(&d_st, sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&d_damp, sizeof(double)) != cudaSuccess) {
+        std::fprintf(stderr, "CUDA alloc failed\n");
+        return 1;
+    }
+    cudaMemcpy(d_h, h_id, kMatBytes, cudaMemcpyHostToDevice);
+    cudaMemset(d_dxxt, 0, kMatBytes);
+    @@KERNEL_NAME@@<<<1, @@THREADS@@>>>(d_h, d_dxxt, d_work, d_u, d_p, d_st, d_damp, 0.05, 0.25, 0, kCols);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        std::fprintf(stderr, "CUDA launch failed\n");
+        return 1;
+    }
+    cudaFree(d_h);
+    cudaFree(d_dxxt);
+    cudaFree(d_work);
+    cudaFree(d_u);
+    cudaFree(d_p);
+    cudaFree(d_st);
+    cudaFree(d_damp);
+    std::printf("BENCH_LDLQ_CHOL_INV_OK\n");
+    return 0;
+}
+// @tmpl:end ldlq_chol_inv_bench
+
+// @tmpl:begin ldlq_step_bench
+int main() {
+    constexpr int kRows = 16;
+    constexpr int kCols = 32;
+    constexpr size_t kMatBytes = static_cast<size_t>(kCols) * kCols * sizeof(double);
+    double h_u[kCols * kCols] = {};
+    for (int i = 0; i < kCols; ++i) h_u[i * kCols + i] = 1.0;
+    float *d_wr = nullptr, *d_ww = nullptr, *d_q = nullptr, *d_s = nullptr;
+    double* d_u = nullptr;
+    if (cudaMalloc(&d_wr, kRows * kCols * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_ww, kRows * kCols * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_q, kRows * kCols * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_u, kMatBytes) != cudaSuccess ||
+        cudaMalloc(&d_s, kRows * sizeof(float)) != cudaSuccess) {
+        std::fprintf(stderr, "CUDA alloc failed\n");
+        return 1;
+    }
+    cudaMemset(d_wr, 0, kRows * kCols * sizeof(float));
+    cudaMemset(d_ww, 0, kRows * kCols * sizeof(float));
+    cudaMemcpy(d_u, h_u, kMatBytes, cudaMemcpyHostToDevice);
+    cudaMemset(d_s, 0, kRows * sizeof(float));
+    @@LAUNCH_CALL@@
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        std::fprintf(stderr, "CUDA launch failed\n");
+        return 1;
+    }
+    cudaFree(d_wr);
+    cudaFree(d_ww);
+    cudaFree(d_q);
+    cudaFree(d_u);
+    cudaFree(d_s);
+    std::printf("BENCH_LDLQ_STEP_OK\n");
+    return 0;
+}
+// @tmpl:end ldlq_step_bench

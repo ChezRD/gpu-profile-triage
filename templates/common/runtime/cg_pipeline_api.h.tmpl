@@ -1,0 +1,793 @@
+#ifndef CG_PIPELINE_API_H
+#define CG_PIPELINE_API_H
+
+/* Pure-C11 typed launcher, buffer planner, and layer executor (transitive stdint/stddef via cg_runtime_loader.h). */
+
+#include "cg_runtime_loader.h"
+
+#if defined(__has_include) && __has_include("cg_codec_abi.h")
+#include "cg_codec_abi.h"
+#else
+@@CODEC_WEIGHT_DESC_FALLBACK@@
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct CgModelGeom {
+    int32_t hidden_size;
+    int32_t intermediate_size;
+    int32_t vocab_size;
+    int32_t n_q_heads;
+    int32_t n_kv_heads;
+    int32_t head_dim;
+    int32_t n_layers;
+    int32_t page_tokens;
+    int32_t max_pages_per_layer;
+    int32_t num_experts;
+    int32_t top_k;
+    int32_t kv_page_bytes;
+    int32_t resid_elem_bytes;
+} CgModelGeom;
+
+typedef struct CgBatchGeom {
+    int32_t max_prefill_tokens;
+    int32_t max_decode_batch;
+    int32_t max_verify_tokens;
+    int32_t max_seq_len;
+    int32_t max_split_k;
+    int32_t max_split_kv;
+} CgBatchGeom;
+
+typedef struct CgBufferPlan {
+    uint64_t kv_pages_bytes_per_layer;
+    uint64_t kv_b1_bytes_per_layer;
+    uint64_t block_tables_bytes;
+    uint64_t slot_mapping_bytes;
+    uint64_t scratch_ping_bytes;
+    uint64_t scratch_pong_bytes;
+    uint64_t act_q_bytes;
+    uint64_t act_scale_bytes;
+    uint64_t splitk_part_bytes;
+    uint64_t splitkv_part_bytes;
+    uint64_t ring_bytes;
+    uint64_t total_scratch_bytes;
+    uint64_t alignment_bytes;
+    int32_t valid;
+} CgBufferPlan;
+
+typedef struct CgLayerWeights {
+    uint64_t norm_attn_gamma;
+    uint64_t norm_attn_beta;
+    uint64_t norm_ffn_gamma;
+    uint64_t norm_ffn_beta;
+    uint64_t qk_gamma_k;
+    uint64_t qk_gamma_v;
+    uint64_t k_mean;
+    uint64_t w_s8_proj;
+    uint64_t w_s8_scales;
+    CgWeightDesc w_qkv;
+    CgWeightDesc w_o;
+    CgWeightDesc w_ffn;
+    CgWeightDesc w_down;
+} CgLayerWeights;
+
+typedef struct CgKvView {
+    uint64_t kv_pages;
+    uint64_t k_b1;
+    uint64_t k_p0;
+    uint64_t k_p1;
+    uint64_t k_scales;
+    uint64_t v_p0;
+    uint64_t v_p1;
+    uint64_t v_scales;
+    uint64_t block_tables;
+    uint64_t slot_mapping;
+    uint64_t active_pages;
+    uint64_t pos;
+    int32_t max_pages;
+    int32_t page_tokens;
+    int32_t rotary_dim;
+    int32_t ring_sink;
+    int32_t ring_win_mask;
+    uint64_t c_kv_i8;
+    uint64_t c_kv_sc;
+    uint64_t k_rope_i8;
+    uint64_t k_rope_sc;
+    uint64_t sinks_ptr;
+} CgKvView;
+
+typedef struct CgLayerScratch {
+    uint64_t ping_q;
+    uint64_t ping_scales;
+    uint64_t pong_q;
+    uint64_t pong_scales;
+    uint64_t act_q;
+    uint64_t act_scale_f32;
+    uint64_t act_sum_i32;
+    uint64_t x_keep_u4;
+    uint64_t x_keep_scale_f32;
+    uint64_t o_in_q;
+    uint64_t o_in_scale_f32;
+    uint64_t down_in_q;
+    uint64_t down_in_scale_f32;
+    uint64_t k_in;
+    uint64_t v_in;
+    uint64_t k_scales_in;
+    uint64_t v_scales_in;
+    uint64_t q_q;
+    uint64_t q_scales_ue8m7;
+    uint64_t q_scales_f32;
+    uint64_t k_scales_f32;
+    uint64_t v_scales_f32;
+    uint64_t tree_mask;
+    uint64_t part_o;
+    uint64_t part_m;
+    uint64_t part_l;
+    uint64_t part_i16;
+    uint64_t part_sc;
+    uint64_t part_q16;
+    uint64_t part_lse_q16;
+    uint64_t splitk_part;
+    uint64_t splitk_part_scales;
+    uint64_t d_out_f32;
+    uint64_t resid_f32;
+    uint64_t q_nope_i8;
+    uint64_t q_nope_sc;
+    uint64_t q_rope_i8;
+    uint64_t q_rope_sc;
+} CgLayerScratch;
+
+typedef struct CgStepDesc {
+    int32_t n_tokens;
+    int32_t seq_len;
+    int32_t prefix_len;
+    int32_t hidden_size;
+    int32_t intermediate_size;
+    int32_t n_q_heads;
+    int32_t n_kv_heads;
+    int32_t head_dim;
+    int32_t batch_size;
+    int32_t split_kv;
+    int32_t split_k;
+    float eps;
+    float inv_sqrt_d;
+    float mix_scale;
+    double neg_two_log2_theta_over_d;
+    uint32_t rad_seed;
+    int32_t pos_end;
+    int32_t win_len;
+    float softcap;
+    float tensor_scale;
+    uint64_t d_m_ptr;
+    uint64_t d_kv_pos;
+    int32_t kron_m;
+    int32_t chain_ue8m7_bridge;
+} CgStepDesc;
+
+typedef struct CgL2WhileDesc {
+    uint64_t state_ptr;
+    uint64_t ring_out_ptr;
+    uint64_t d_m_ptr;
+    int32_t ring_cap;
+} CgL2WhileDesc;
+
+typedef struct CgL2SublayerDesc {
+    uint64_t x_q;
+    uint64_t x_scale;
+    uint64_t x_scales;
+    uint64_t w_gate_q;
+    uint64_t w_gate_scale;
+    uint64_t w_up_q;
+    uint64_t w_up_scale;
+    uint64_t mid_q;
+    uint64_t mid_scales;
+    uint64_t mid_scale_f32;
+    uint64_t w_down_q;
+    uint64_t w_down_scale;
+    uint64_t res_io;
+    uint64_t res_q_io;
+    uint64_t res_scales_io;
+    uint64_t gamma;
+    uint64_t out_q;
+    uint64_t out_scale;
+    uint64_t out_scales;
+    int32_t m_dim;
+    int32_t hidden_dim;
+    int32_t inter_dim;
+    int32_t act_mode;
+    float eps;
+    int32_t reserved;
+} CgL2SublayerDesc;
+
+typedef struct CgAutonomousRingDesc {
+    uint64_t hdr;
+    uint64_t cmd_ring;
+    uint64_t resp_ring;
+    uint64_t telem_ring;
+    uint64_t d_out_cmd;
+    uint64_t d_kv_xfer_out;
+    uint64_t d_m_ptr;
+    uint64_t d_cancel_seq_out;
+    uint64_t d_fault_out;
+    uint64_t d_cmd_status_out;
+    uint64_t d_exec_flag;
+    uint64_t d_out_token;
+    uint64_t d_metric_a;
+    uint64_t d_metric_b;
+    uint64_t d_expert_ids;
+    uint64_t d_expert_loads;
+    uint64_t ring_desc;
+    uint64_t vram_mailbox;
+    uint64_t x_i8;
+    uint64_t w_ring_i8;
+    uint64_t slot_experts;
+    uint64_t slot_to_ring;
+    uint64_t task_resident;
+    uint64_t cache_states;
+    uint64_t cache_last_step;
+    uint64_t scale_a;
+    uint64_t w_scales;
+    uint64_t route_weights;
+    uint64_t out_slots;
+    uint64_t d_group_tiles;
+    uint64_t d_task_to_pos;
+    uint64_t d_n_groups;
+    uint64_t d_lru_victim;
+    uint64_t d_prefetch_ok;
+    uint64_t kv_dev_base_ptr;
+    uint64_t kv_host_base_ptr;
+    uint64_t last_step_ns;
+    uint64_t seq_id;
+    uint64_t expected_seq;
+    int32_t max_active_m;
+    uint32_t watchdog_us;
+    int32_t active_m;
+    int32_t layer_id;
+    int32_t top_k;
+    int32_t status_in;
+    int32_t accept_len;
+    int32_t n_slots;
+    int32_t n_dim;
+    int32_t k_dim;
+    int32_t n_cache_slots;
+    int32_t num_anchor_slots;
+    uint32_t poll_iters;
+    int32_t ring_depth;
+} CgAutonomousRingDesc;
+
+int32_t cg_plan_layer_buffers(
+    const CgModelGeom* model,
+    const CgBatchGeom* batch,
+    CgBufferPlan* out_plan
+);
+
+int32_t cg_plan_split_kv_c(
+    int32_t batch, int32_t n_heads, int32_t seq_len,
+    int32_t sm_count, int32_t ctas_per_sm, int32_t max_splits, int32_t page_tokens
+);
+
+int32_t cg_plan_split_k_c(
+    int32_t m, int32_t n, int32_t k_eff, int32_t bm, int32_t bn,
+    int32_t sm_count, int32_t ctas_per_sm, int32_t max_splits, int32_t k_align
+);
+
+/* Graph-capture-safe single-layer executors (0 host allocs, 0 device syncs). */
+int32_t cg_exec_layer_prefill(
+    const CgRuntimeCtx* ctx,
+    const CgLayerWeights* w,
+    const CgKvView* kv,
+    const CgLayerScratch* sc,
+    const CgStepDesc* step,
+    void* stream
+);
+int32_t cg_exec_layer_decode(
+    const CgRuntimeCtx* ctx,
+    const CgLayerWeights* w,
+    const CgKvView* kv,
+    const CgLayerScratch* sc,
+    const CgStepDesc* step,
+    void* stream
+);
+int32_t cg_exec_layer_decode_capture_graph(
+    CgRuntimeCtx* ctx,
+    const CgLayerWeights* w,
+    const CgKvView* kv,
+    const CgLayerScratch* sc,
+    const CgStepDesc* step,
+    void* stream,
+    CgGraphExec** out_exec
+);
+int32_t cg_exec_layer_decode_update_graph(
+    CgRuntimeCtx* ctx,
+    CgGraphExec* exec,
+    const CgLayerWeights* w,
+    const CgKvView* kv,
+    const CgLayerScratch* sc,
+    const CgStepDesc* step,
+    void* stream,
+    int32_t* out_reinstantiated
+);
+int32_t cg_exec_layer_decode_while_build_graph(
+    CgRuntimeCtx* ctx,
+    const CgLayerWeights* w,
+    const CgKvView* kv,
+    const CgLayerScratch* sc,
+    const CgStepDesc* step,
+    const CgL2WhileDesc* while_desc,
+    void* stream,
+    CgGraphExec** out_exec
+);
+int32_t cg_exec_layer_prefill_capture_graph(
+    CgRuntimeCtx* ctx,
+    const CgLayerWeights* w,
+    const CgKvView* kv,
+    const CgLayerScratch* sc,
+    const CgStepDesc* step,
+    void* stream,
+    CgGraphExec** out_exec
+);
+int32_t cg_exec_layer_prefill_update_graph(
+    CgRuntimeCtx* ctx,
+    CgGraphExec* exec,
+    const CgLayerWeights* w,
+    const CgKvView* kv,
+    const CgLayerScratch* sc,
+    const CgStepDesc* step,
+    void* stream,
+    int32_t* out_reinstantiated
+);
+int32_t cg_exec_layer_verify_capture_graph(
+    CgRuntimeCtx* ctx,
+    const CgLayerWeights* w,
+    const CgKvView* kv,
+    const CgLayerScratch* sc,
+    const CgStepDesc* step,
+    void* stream,
+    CgGraphExec** out_exec
+);
+int32_t cg_exec_layer_verify_update_graph(
+    CgRuntimeCtx* ctx,
+    CgGraphExec* exec,
+    const CgLayerWeights* w,
+    const CgKvView* kv,
+    const CgLayerScratch* sc,
+    const CgStepDesc* step,
+    void* stream,
+    int32_t* out_reinstantiated
+);
+int32_t cg_exec_layer_verify(
+    const CgRuntimeCtx* ctx,
+    const CgLayerWeights* w,
+    const CgKvView* kv,
+    const CgLayerScratch* sc,
+    const CgStepDesc* step,
+    void* stream
+);
+
+/* Domain composite descriptors & graph-capture-safe executors (MoE, GDN, Vision, Training). */
+typedef struct CgMoeExecDesc {
+    uint64_t router_logits;
+    uint64_t x_i8;
+    uint64_t scale_a;
+    uint64_t w_experts_i8;
+    uint64_t w_scales;
+    uint64_t out_ids;
+    uint64_t out_weights;
+    uint64_t out_slots;
+    int32_t n_tokens;
+    int32_t n_experts;
+    int32_t top_k;
+    int32_t n_dim;
+    int32_t k_dim;
+    int32_t reserved_pad;
+    uint64_t router_x_f32;
+    uint64_t w_router;
+    uint64_t router_done_ctr;
+} CgMoeExecDesc;
+
+typedef struct CgGdnExecDesc {
+    uint64_t x_in;
+    uint64_t conv_state;
+    uint64_t w_conv;
+    uint64_t conv_out_q;
+    uint64_t conv_out_scale;
+    uint64_t q_in;
+    uint64_t k_in;
+    uint64_t v_in;
+    uint64_t decay_alpha;
+    uint64_t beta_in;
+    uint64_t state_s;
+    uint64_t out_y;
+    int32_t n_rows;
+    int32_t d_dim;
+    int32_t k_conv;
+    int32_t n_heads;
+    int32_t head_dim;
+    float eps;
+    uint64_t wy_inv_out;
+    uint64_t wy_u_out;
+    uint64_t rb_state_tmp;
+    int32_t n_chunks;
+    int32_t dim_v;
+    int32_t split_dv;
+    int32_t commit_k;
+} CgGdnExecDesc;
+
+typedef struct CgVisionExecDesc {
+    uint64_t src_pixels;
+    uint64_t patch_weight;
+    uint64_t patch_bias;
+    uint64_t grid_thw;
+    uint64_t cu_seqlens;
+    uint64_t patch_tokens;
+    uint64_t mrope_tokens;
+    uint64_t out_merged;
+    int32_t n_imgs;
+    int32_t total_tokens;
+    int32_t total_merged_tokens;
+    int32_t c_in;
+    int32_t p_t;
+    int32_t p_h;
+    int32_t p_w;
+    int32_t d_out;
+    int32_t n_heads;
+    int32_t head_dim;
+    int32_t mrope_t;
+    int32_t mrope_h;
+    int32_t mrope_w;
+    int32_t merge_h;
+    int32_t merge_w;
+    double neg_two_log2_theta_over_d;
+    uint64_t ln_gamma;
+    uint64_t ln_beta;
+    uint64_t ln_out_q;
+    uint64_t ln_out_scale;
+    uint64_t fb_q_i8;
+    uint64_t fb_k_i8;
+    uint64_t fb_v_i8;
+    uint64_t fb_q_scales;
+    uint64_t fb_k_scales;
+    uint64_t fb_v_scales;
+    uint64_t fb_out_f32;
+    int32_t n_kv_heads;
+    int32_t max_seq_q;
+    int32_t prefix_len;
+    int32_t mask_cut;
+    float eps;
+    float inv_sqrt_d;
+} CgVisionExecDesc;
+
+typedef struct CgTrainExecDesc {
+    uint64_t logits;
+    uint64_t targets;
+    uint64_t dlogits;
+    uint64_t losses;
+    uint64_t grad_buf;
+    uint64_t part_sq;
+    uint64_t part_max;
+    int32_t n_rows;
+    int32_t vocab_size;
+    int32_t n_grad_elems;
+    int32_t n_grad_parts;
+    float inv_active_rows;
+    int32_t reserved_pad;
+    uint64_t fa_q;
+    uint64_t fa_k;
+    uint64_t fa_v;
+    uint64_t fa_o;
+    uint64_t fa_do;
+    uint64_t fa_lse;
+    uint64_t fa_dk;
+    uint64_t fa_dv;
+    int32_t fa_batch;
+    int32_t fa_n_q_heads;
+    int32_t fa_n_kv_heads;
+    int32_t fa_seq_len;
+    int32_t fa_head_dim;
+    float fa_sm_scale;
+    uint64_t rn_dy;
+    uint64_t rn_x;
+    uint64_t rn_gamma;
+    uint64_t rn_rstd;
+    uint64_t rn_dx;
+    uint64_t rn_dg_part;
+    int32_t rn_n_rows;
+    int32_t rn_dim;
+    uint64_t act_dy;
+    uint64_t act_gate;
+    uint64_t act_up;
+    uint64_t act_dgate;
+    uint64_t act_dup;
+    int32_t act_n_elems;
+    int32_t act_reserved;
+    uint64_t opt_w;
+    uint64_t opt_m_q;
+    uint64_t opt_m_sc;
+    uint64_t opt_v_q;
+    uint64_t opt_v_sc;
+    uint64_t opt_g;
+    int32_t opt_n_elems;
+    float opt_lr;
+    float opt_wd;
+    float opt_b1;
+    float opt_b2;
+    float opt_inv_bc1;
+    float opt_inv_bc2;
+    float opt_eps;
+    float opt_clip_scale;
+    uint32_t opt_sr_seed;
+} CgTrainExecDesc;
+
+typedef struct CgFrontierExecDesc {
+    uint64_t token_ids;
+    uint64_t engram_table;
+    uint64_t engram_hash_coeffs;
+    uint64_t h_state;
+    uint64_t engram_wk;
+    uint64_t engram_wv;
+    uint64_t engram_conv_w;
+    uint64_t engram_out_h;
+    uint64_t engram_out_alpha;
+    uint64_t q_idx_i8;
+    uint64_t q_idx_sc;
+    uint64_t idx_head_w;
+    uint64_t k_idx_i8;
+    uint64_t k_idx_sc;
+    uint64_t idx_scores;
+    uint64_t topk_idx;
+    uint64_t q_i8;
+    uint64_t q_sc;
+    uint64_t k_i8;
+    uint64_t k_sc;
+    uint64_t v_i8;
+    uint64_t v_sc;
+    uint64_t attn_out;
+    uint64_t gate_logits;
+    uint64_t gated_out;
+    uint64_t gated_scales;
+    uint64_t kda_q;
+    uint64_t kda_k;
+    uint64_t kda_v;
+    uint64_t kda_alpha_vec;
+    uint64_t kda_beta;
+    uint64_t kda_gate;
+    uint64_t kda_state_s;
+    uint64_t kda_out_y;
+    uint64_t mhc_x_streams;
+    uint64_t mhc_h_pre;
+    uint64_t mhc_h_post;
+    uint64_t mhc_h_res;
+    uint64_t mhc_f_out;
+    uint64_t mhc_x_in_out;
+    uint64_t mhc_x_next_out;
+    uint64_t attn_res_v_blocks;
+    uint64_t attn_res_w_query;
+    uint64_t attn_res_out_h;
+    uint64_t attn_res_out_alpha;
+    uint64_t router_logits;
+    uint64_t router_bias;
+    uint64_t moe_out_ids;
+    uint64_t moe_out_weights;
+    uint64_t moe_out_zero_weight;
+    uint64_t mtp_h_prev;
+    uint64_t mtp_emb_next;
+    uint64_t mtp_gamma_h;
+    uint64_t mtp_gamma_e;
+    uint64_t mtp_out;
+    uint64_t mtp_out_scales;
+    int32_t n_tokens;
+    int32_t d_dim;
+    int32_t n_hash_heads;
+    int32_t table_slots;
+    int32_t ngram_n;
+    int32_t n_idx_heads;
+    int32_t seq_len;
+    int32_t idx_dim;
+    int32_t top_k_sel;
+    int32_t n_q_heads;
+    int32_t n_kv_heads;
+    int32_t head_dim;
+    int32_t head_shift;
+    int32_t kda_heads;
+    int32_t kda_dim;
+    int32_t n_streams;
+    int32_t sinkhorn_iters;
+    int32_t n_blocks;
+    int32_t n_total_experts;
+    int32_t n_compute_experts;
+    float eps;
+    float inv_sqrt_d;
+} CgFrontierExecDesc;
+
+typedef struct CgDiffusionExecDesc {
+    uint64_t q_i8;
+    uint64_t q_scales;
+    uint64_t k_i8;
+    uint64_t k_scales;
+    uint64_t v_i8;
+    uint64_t v_scales;
+    uint64_t cu_seqlens;
+    uint64_t attn_out;
+    uint64_t logits;
+    uint64_t token_ids;
+    uint64_t out_conf;
+    uint64_t out_unmasked_count;
+    int32_t batch_size;
+    int32_t block_len;
+    int32_t vocab_size;
+    int32_t mask_token_id;
+    int32_t max_unmask_per_step;
+    int32_t n_q_heads;
+    int32_t n_kv_heads;
+    int32_t head_dim;
+    int32_t prefix_len;
+    int32_t mask_cut;
+    float inv_sqrt_d;
+    float conf_threshold;
+    float temperature;
+    uint64_t rng_seed;
+    uint32_t step_idx;
+} CgDiffusionExecDesc;
+
+typedef struct CgTokenStepDesc {
+    uint64_t layer_w;
+    uint64_t kv;
+    uint64_t sc;
+    uint64_t step;
+    uint64_t token_ids;
+    uint64_t table_bytes;
+    uint64_t embed_y_out;
+    uint64_t embed_y_scales;
+    uint64_t lm_w_q_u4;
+    uint64_t lm_w_scales_f16;
+    uint64_t lm_w_row_bound;
+    uint64_t lm_x_q_u4;
+    uint64_t lm_x_scales;
+    uint64_t lm_seed_best_ptr;
+    uint64_t lm_out_cta_val;
+    uint64_t lm_out_cta_idx;
+    uint64_t logits;
+    uint64_t hist_token_ids;
+    uint64_t token_counts;
+    uint64_t rectifier_script_mask;
+    uint64_t rectifier_hesit_mask;
+    uint64_t out_token_ids;
+    uint64_t rng_seed;
+    uint64_t step_offset;
+    int32_t n_tokens;
+    int32_t n_batch;
+    int32_t vocab_size;
+    int32_t d_dim;
+    int32_t row_bytes;
+    int32_t embed_fmt;
+    int32_t lm_k_dim;
+    int32_t lm_grid_x;
+    float lm_x_norm;
+    int32_t hist_len;
+    float inv_temp;
+    float rep_penalty;
+    float freq_penalty;
+    float pres_penalty;
+    int32_t top_k;
+    float top_p;
+    float min_p;
+    float rectifier_pen;
+    int32_t repeat_triggered;
+    int32_t reserved;
+} CgTokenStepDesc;
+
+typedef struct CgSpecExecDesc {
+    uint64_t layer_w;
+    uint64_t kv;
+    uint64_t sc;
+    uint64_t step;
+    uint64_t q_sign;
+    uint64_t q_i8;
+    uint64_t k_b1;
+    uint64_t k_hi4;
+    uint64_t out_page_ids;
+    uint64_t out_n_selected;
+    uint64_t draft_token_ids;
+    uint64_t target_token_ids;
+    uint64_t draft_probs;
+    uint64_t target_probs;
+    uint64_t draft_dist;
+    uint64_t target_dist;
+    uint64_t out_token_ids;
+    uint64_t d_m_ptr;
+    uint64_t d_kv_pos;
+    uint64_t d_gdn_rollback;
+    uint64_t d_gdn_rollback_steps;
+    uint64_t d_update_coarse_kv;
+    uint64_t d_fault_code;
+    uint64_t d_indexer_rollback_pos;
+    uint64_t d_indexer_do_rollback;
+    uint64_t d_eos_seen;
+    uint64_t d_b_in;
+    uint64_t d_tree_m;
+    uint64_t d_n_accepted;
+    uint64_t d_n_emitted;
+    uint64_t rng_seed;
+    uint64_t step_offset;
+    int32_t n_kv_heads;
+    int32_t n_pages;
+    int32_t page_tokens;
+    int32_t head_dim;
+    int32_t top_k_pages;
+    int32_t n_sink_pages;
+    int32_t n_recent_pages;
+    int32_t m_verify;
+    int32_t vocab_size;
+    int32_t eos_token_id;
+    int32_t swa_win;
+    int32_t swa_cap;
+} CgSpecExecDesc;
+
+int32_t cg_exec_layer_moe(const CgRuntimeCtx* ctx, const CgMoeExecDesc* desc, void* stream);
+int32_t cg_exec_layer_moe_capture_graph(CgRuntimeCtx* ctx, const CgMoeExecDesc* desc, void* stream, CgGraphExec** out_exec);
+int32_t cg_exec_layer_moe_update_graph(CgRuntimeCtx* ctx, CgGraphExec* exec, const CgMoeExecDesc* desc, void* stream, int32_t* out_reinstantiated);
+int32_t cg_exec_layer_gdn(const CgRuntimeCtx* ctx, const CgGdnExecDesc* desc, void* stream);
+int32_t cg_exec_layer_gdn_capture_graph(CgRuntimeCtx* ctx, const CgGdnExecDesc* desc, void* stream, CgGraphExec** out_exec);
+int32_t cg_exec_layer_gdn_update_graph(CgRuntimeCtx* ctx, CgGraphExec* exec, const CgGdnExecDesc* desc, void* stream, int32_t* out_reinstantiated);
+int32_t cg_exec_vision_block(const CgRuntimeCtx* ctx, const CgVisionExecDesc* desc, void* stream);
+int32_t cg_exec_vision_block_capture_graph(CgRuntimeCtx* ctx, const CgVisionExecDesc* desc, void* stream, CgGraphExec** out_exec);
+int32_t cg_exec_vision_block_update_graph(CgRuntimeCtx* ctx, CgGraphExec* exec, const CgVisionExecDesc* desc, void* stream, int32_t* out_reinstantiated);
+int32_t cg_exec_train_step(const CgRuntimeCtx* ctx, const CgTrainExecDesc* desc, void* stream);
+int32_t cg_exec_train_step_capture_graph(CgRuntimeCtx* ctx, const CgTrainExecDesc* desc, void* stream, CgGraphExec** out_exec);
+int32_t cg_exec_train_step_update_graph(CgRuntimeCtx* ctx, CgGraphExec* exec, const CgTrainExecDesc* desc, void* stream, int32_t* out_reinstantiated);
+int32_t cg_exec_frontier_layer(const CgRuntimeCtx* ctx, const CgFrontierExecDesc* desc, void* stream);
+int32_t cg_exec_frontier_layer_capture_graph(CgRuntimeCtx* ctx, const CgFrontierExecDesc* desc, void* stream, CgGraphExec** out_exec);
+int32_t cg_exec_frontier_layer_update_graph(CgRuntimeCtx* ctx, CgGraphExec* exec, const CgFrontierExecDesc* desc, void* stream, int32_t* out_reinstantiated);
+int32_t cg_exec_diffusion_block_step(const CgRuntimeCtx* ctx, const CgDiffusionExecDesc* desc, void* stream);
+int32_t cg_exec_diffusion_block_step_capture_graph(CgRuntimeCtx* ctx, const CgDiffusionExecDesc* desc, void* stream, CgGraphExec** out_exec);
+int32_t cg_exec_diffusion_block_step_update_graph(CgRuntimeCtx* ctx, CgGraphExec* exec, const CgDiffusionExecDesc* desc, void* stream, int32_t* out_reinstantiated);
+int32_t cg_exec_l2_while_build_graph(CgRuntimeCtx* ctx, const CgL2WhileDesc* desc, CgGraphExec** out_exec);
+int32_t cg_exec_l2_while_step(const CgRuntimeCtx* ctx, const CgL2WhileDesc* desc, void* stream);
+int32_t cg_exec_l2_sublayer_ffn(const CgRuntimeCtx* ctx, const CgL2SublayerDesc* desc, void* stream);
+int32_t cg_exec_l2_sublayer_ffn_capture_graph(CgRuntimeCtx* ctx, const CgL2SublayerDesc* desc, void* stream, CgGraphExec** out_exec);
+int32_t cg_exec_l2_sublayer_ffn_update_graph(CgRuntimeCtx* ctx, CgGraphExec* exec, const CgL2SublayerDesc* desc, void* stream, int32_t* out_reinstantiated);
+int32_t cg_exec_token_step(const CgRuntimeCtx* ctx, const CgTokenStepDesc* desc, void* stream);
+int32_t cg_exec_token_step_capture_graph(CgRuntimeCtx* ctx, const CgTokenStepDesc* desc, void* stream, CgGraphExec** out_exec);
+int32_t cg_exec_token_step_update_graph(CgRuntimeCtx* ctx, CgGraphExec* exec, const CgTokenStepDesc* desc, void* stream, int32_t* out_reinstantiated);
+int32_t cg_exec_token_step_while_build_graph(
+    CgRuntimeCtx* ctx, const CgTokenStepDesc* desc,
+    const CgL2WhileDesc* while_desc, void* stream, CgGraphExec** out_exec
+);
+int32_t cg_exec_spec_step(const CgRuntimeCtx* ctx, const CgSpecExecDesc* desc, void* stream);
+int32_t cg_exec_spec_step_capture_graph(CgRuntimeCtx* ctx, const CgSpecExecDesc* desc, void* stream, CgGraphExec** out_exec);
+int32_t cg_exec_spec_step_update_graph(CgRuntimeCtx* ctx, CgGraphExec* exec, const CgSpecExecDesc* desc, void* stream, int32_t* out_reinstantiated);
+int32_t cg_exec_autonomous_ring_poll(const CgRuntimeCtx* ctx, const CgAutonomousRingDesc* desc, void* stream);
+int32_t cg_exec_autonomous_ring_poll_capture_graph(CgRuntimeCtx* ctx, const CgAutonomousRingDesc* desc, void* stream, CgGraphExec** out_exec);
+int32_t cg_exec_autonomous_ring_poll_update_graph(CgRuntimeCtx* ctx, CgGraphExec* exec, const CgAutonomousRingDesc* desc, void* stream, int32_t* out_reinstantiated);
+int32_t cg_exec_autonomous_ring_commit(const CgRuntimeCtx* ctx, const CgAutonomousRingDesc* desc, void* stream);
+int32_t cg_exec_autonomous_ring_commit_capture_graph(CgRuntimeCtx* ctx, const CgAutonomousRingDesc* desc, void* stream, CgGraphExec** out_exec);
+int32_t cg_exec_autonomous_ring_commit_update_graph(CgRuntimeCtx* ctx, CgGraphExec* exec, const CgAutonomousRingDesc* desc, void* stream, int32_t* out_reinstantiated);
+int32_t cg_exec_autonomous_ring_moe_stream(const CgRuntimeCtx* ctx, const CgAutonomousRingDesc* desc, void* stream);
+int32_t cg_exec_autonomous_ring_moe_stream_capture_graph(CgRuntimeCtx* ctx, const CgAutonomousRingDesc* desc, void* stream, CgGraphExec** out_exec);
+int32_t cg_exec_autonomous_ring_moe_stream_update_graph(CgRuntimeCtx* ctx, CgGraphExec* exec, const CgAutonomousRingDesc* desc, void* stream, int32_t* out_reinstantiated);
+int32_t cg_exec_autonomous_ring_step(const CgRuntimeCtx* ctx, const CgAutonomousRingDesc* desc, void* stream);
+int32_t cg_exec_autonomous_ring_step_capture_graph(CgRuntimeCtx* ctx, const CgAutonomousRingDesc* desc, void* stream, CgGraphExec** out_exec);
+int32_t cg_exec_autonomous_ring_step_update_graph(CgRuntimeCtx* ctx, CgGraphExec* exec, const CgAutonomousRingDesc* desc, void* stream, int32_t* out_reinstantiated);
+int32_t cg_exec_autonomous_ring_while_build_graph(
+    CgRuntimeCtx* ctx, const CgAutonomousRingDesc* desc,
+    const CgL2WhileDesc* while_desc, void* stream, CgGraphExec** out_exec
+);
+int32_t cg_exec_diffusion_while_build_graph(
+    CgRuntimeCtx* ctx, const CgDiffusionExecDesc* desc,
+    const CgL2WhileDesc* while_desc, void* stream, CgGraphExec** out_exec
+);
+int32_t cg_exec_spec_step_while_build_graph(
+    CgRuntimeCtx* ctx, const CgSpecExecDesc* desc,
+    const CgL2WhileDesc* while_desc, void* stream, CgGraphExec** out_exec
+);
+
+@@ROLE_ARGS_AND_LAUNCH@@
+@@EXTRA_LAUNCH_DECLS@@
+@@GRAPH_COMMENT@@
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CG_PIPELINE_API_H */

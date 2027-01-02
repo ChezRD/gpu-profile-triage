@@ -1,0 +1,2416 @@
+/* Auto-generated pure-C11 typed pipeline launcher, buffer planner, and graph-safe layer executor. */
+#include "cg_pipeline_api.h"
+
+#include <limits.h>
+#include <stdio.h>
+#include <string.h>
+
+#if defined(__has_include)
+#if __has_include("cg_codec_abi.h")
+#include "cg_codec_abi.h"
+#define CG_PIPE_HAS_CODEC_ABI 1
+#endif
+#endif
+#ifndef CG_PIPE_HAS_CODEC_ABI
+#define CG_PIPE_HAS_CODEC_ABI 0
+#endif
+
+static int cg_pipe_align_up(uint64_t x, uint64_t a, uint64_t* out) {
+    if (a <= 1u) {
+        *out = x;
+        return 1;
+    }
+    uint64_t rem = x % a;
+    if (rem == 0u) {
+        *out = x;
+        return 1;
+    }
+    uint64_t pad = a - rem;
+    if (pad > UINT64_MAX - x) return 0;
+    *out = x + pad;
+    return 1;
+}
+
+static int cg_pipe_mul_u64(uint64_t a, uint64_t b, uint64_t* out) {
+    if (a != 0u && b > UINT64_MAX / a) return 0;
+    *out = a * b;
+    return 1;
+}
+
+static int cg_pipe_add_u64(uint64_t a, uint64_t b, uint64_t* out) {
+    if (b > UINT64_MAX - a) return 0;
+    *out = a + b;
+    return 1;
+}
+
+int32_t cg_plan_split_kv_c(
+    int32_t batch, int32_t n_heads, int32_t seq_len,
+    int32_t sm_count, int32_t ctas_per_sm, int32_t max_splits, int32_t page_tokens
+) {
+    if (batch <= 0 || n_heads <= 0 || seq_len <= 0 || sm_count <= 0 || page_tokens <= 0) return 1;
+    int32_t p_max = (seq_len + page_tokens - 1) / page_tokens;
+    int32_t g0 = batch * n_heads;
+    int32_t slots = sm_count * ((ctas_per_sm > 0) ? ctas_per_sm : 1);
+    int32_t p_pro = 8;
+    int32_t best_s = 1;
+    int64_t base_cost = (int64_t)((g0 + slots - 1) / slots) * (int64_t)(p_max + p_pro);
+    int64_t best_cost = base_cost;
+    int32_t s_cap = (max_splits < (p_max / 2)) ? max_splits : (p_max / 2);
+    int32_t tok_cap = seq_len / 256;
+    if (tok_cap < 1) tok_cap = 1;
+    if (tok_cap < s_cap) s_cap = tok_cap;
+    for (int32_t s = 2; s <= s_cap; ++s) {
+        int64_t waves = ((int64_t)g0 * s + slots - 1) / slots;
+        int64_t ps = (p_max + s - 1) / s;
+        int64_t c = waves * (ps + p_pro);
+        if (c < best_cost) { best_cost = c; best_s = s; }
+    }
+    return (best_s > 1 && 6 * best_cost < 5 * base_cost) ? best_s : 1;
+}
+
+int32_t cg_plan_split_k_c(
+    int32_t m, int32_t n, int32_t k_eff, int32_t bm, int32_t bn,
+    int32_t sm_count, int32_t ctas_per_sm, int32_t max_splits, int32_t k_align
+) {
+    if (m <= 0 || n <= 0 || bm <= 0 || bn <= 0 || sm_count <= 0) return 1;
+    int32_t g0 = ((m + bm - 1) / bm) * ((n + bn - 1) / bn);
+    int32_t slots = sm_count * ((ctas_per_sm > 0) ? ctas_per_sm : 1);
+    int32_t k_chunks = (k_align > 0) ? (k_eff / k_align) : 1;
+    if (g0 <= 0 || slots <= 0 || g0 >= slots || k_chunks < 2) return 1;
+    int32_t need = (slots + g0 - 1) / g0;
+    int32_t s_cap = (k_chunks >= 4) ? (k_chunks / 2) : k_chunks;
+    if (max_splits < s_cap) s_cap = max_splits;
+    int32_t s = (need < s_cap) ? need : s_cap;
+    return (s >= 2) ? s : 1;
+}
+
+int32_t cg_plan_layer_buffers(
+    const CgModelGeom* model, const CgBatchGeom* batch, CgBufferPlan* out_plan
+) {
+    if (out_plan == NULL) return -1;
+    memset(out_plan, 0, sizeof(*out_plan));
+    if (model == NULL || batch == NULL) return -1;
+    if (model->hidden_size <= 0 || model->intermediate_size <= 0 || model->n_q_heads <= 0 ||
+        model->n_kv_heads <= 0 || model->head_dim <= 0 || model->n_layers <= 0 ||
+        model->page_tokens <= 0 || model->max_pages_per_layer <= 0 ||
+        model->kv_page_bytes < 0 || model->resid_elem_bytes < 0 ||
+        batch->max_prefill_tokens <= 0 || batch->max_decode_batch <= 0 ||
+        batch->max_verify_tokens <= 0 || batch->max_seq_len <= 0 ||
+        batch->max_split_k < 0 || batch->max_split_kv < 0) {
+        return -1;
+    }
+    const uint64_t kAlign = 256u;
+    uint64_t pg_bytes = (model->kv_page_bytes > 0) ? (uint64_t)model->kv_page_bytes : 4096u;
+    uint64_t elem_b = (model->resid_elem_bytes > 0) ? (uint64_t)model->resid_elem_bytes : 4u;
+    uint64_t max_tok = (uint64_t)batch->max_prefill_tokens;
+    if ((uint64_t)batch->max_decode_batch > max_tok) max_tok = (uint64_t)batch->max_decode_batch;
+    if ((uint64_t)batch->max_verify_tokens > max_tok) max_tok = (uint64_t)batch->max_verify_tokens;
+    uint64_t max_d = (uint64_t)((model->hidden_size > model->intermediate_size) ? model->hidden_size : model->intermediate_size);
+    uint64_t q_dim = 0u, kv_dim = 0u, paged_slots = 0u;
+    if (!cg_pipe_mul_u64((uint64_t)model->n_q_heads, (uint64_t)model->head_dim, &q_dim) ||
+        !cg_pipe_mul_u64((uint64_t)model->n_kv_heads, (uint64_t)model->head_dim, &kv_dim) ||
+        !cg_pipe_mul_u64((uint64_t)model->max_pages_per_layer, (uint64_t)model->page_tokens, &paged_slots)) return -1;
+    if (q_dim > max_d) max_d = q_dim;
+    if (kv_dim > max_d) max_d = kv_dim;
+    uint64_t max_kv_slots = (uint64_t)batch->max_seq_len;
+    if (paged_slots > max_kv_slots) max_kv_slots = paged_slots;
+    uint64_t kv_pg = 0u, kv_b1 = 0u, bt_b = 0u, sm_b = 0u, pp_b = 0u;
+    uint64_t aq_b = 0u, asc_b = 0u, sk_b = 0u, skv_b = 0u, tot = 0u;
+    uint64_t t1 = 0u, t2 = 0u, t3 = 0u;
+    if (!cg_pipe_mul_u64((uint64_t)model->n_kv_heads, (uint64_t)model->max_pages_per_layer, &t1) ||
+        !cg_pipe_mul_u64(t1, pg_bytes, &kv_pg)) return -1;
+    uint64_t b1_words = (uint64_t)((model->head_dim + 31) / 32);
+    if (!cg_pipe_mul_u64((uint64_t)model->n_kv_heads, b1_words, &t1) ||
+        !cg_pipe_mul_u64(t1, max_kv_slots, &t2) ||
+        !cg_pipe_mul_u64(t2, 4u, &kv_b1)) return -1;
+    if (!cg_pipe_mul_u64((uint64_t)model->n_kv_heads, (uint64_t)model->max_pages_per_layer, &t1) ||
+        !cg_pipe_mul_u64(t1, 4u, &bt_b)) return -1;
+    if (!cg_pipe_mul_u64(max_tok, 4u, &sm_b)) return -1;
+    if (!cg_pipe_mul_u64(max_tok, max_d, &t1) || !cg_pipe_mul_u64(t1, elem_b, &pp_b)) return -1;
+    if (!cg_pipe_mul_u64(max_tok, max_d, &aq_b)) return -1;
+    uint64_t n_grp = (max_d + 127u) / 128u;
+    if (!cg_pipe_mul_u64(max_tok, n_grp, &t1) || !cg_pipe_mul_u64(t1, 4u, &asc_b)) return -1;
+    uint64_t max_sk = (batch->max_split_k > 1) ? (uint64_t)batch->max_split_k : 1u;
+    if (max_sk > 1u) {
+        if (!cg_pipe_mul_u64(max_sk, max_tok, &t1) || !cg_pipe_mul_u64(t1, max_d, &t2) ||
+            !cg_pipe_mul_u64(t2, 4u, &sk_b)) return -1;
+    }
+    uint64_t max_skv = (batch->max_split_kv > 1) ? (uint64_t)batch->max_split_kv : 1u;
+    if (max_skv > 1u) {
+        uint64_t rows = 0u, ml_b = 0u;
+        if (!cg_pipe_mul_u64(max_skv, max_tok, &t1) ||
+            !cg_pipe_mul_u64(t1, (uint64_t)model->n_q_heads, &rows) ||
+            !cg_pipe_mul_u64(rows, (uint64_t)model->head_dim, &t2) ||
+            !cg_pipe_mul_u64(t2, 4u, &skv_b) ||
+            !cg_pipe_mul_u64(rows, 8u, &t3) ||
+            !cg_pipe_align_up(t3, kAlign, &ml_b) ||
+            !cg_pipe_add_u64(skv_b, ml_b, &skv_b)) return -1;
+    }
+    uint64_t ring_b = 0u;
+    if (model->num_experts > 0 && !cg_pipe_align_up(128u + 64u * 128u + 64u * 8u, kAlign, &ring_b)) return -1;
+    if (!cg_pipe_align_up(kv_pg, kAlign, &out_plan->kv_pages_bytes_per_layer) ||
+        !cg_pipe_align_up(kv_b1, kAlign, &out_plan->kv_b1_bytes_per_layer) ||
+        !cg_pipe_align_up(bt_b, kAlign, &out_plan->block_tables_bytes) ||
+        !cg_pipe_align_up(sm_b, kAlign, &out_plan->slot_mapping_bytes) ||
+        !cg_pipe_align_up(pp_b, kAlign, &out_plan->scratch_ping_bytes) ||
+        !cg_pipe_align_up(pp_b, kAlign, &out_plan->scratch_pong_bytes) ||
+        !cg_pipe_align_up(aq_b, kAlign, &out_plan->act_q_bytes) ||
+        !cg_pipe_align_up(asc_b, kAlign, &out_plan->act_scale_bytes) ||
+        !cg_pipe_align_up(sk_b, kAlign, &out_plan->splitk_part_bytes) ||
+        !cg_pipe_align_up(skv_b, kAlign, &out_plan->splitkv_part_bytes)) {
+        memset(out_plan, 0, sizeof(*out_plan));
+        return -1;
+    }
+    out_plan->ring_bytes = ring_b;
+    uint64_t parts[] = {
+        out_plan->scratch_ping_bytes, out_plan->scratch_pong_bytes,
+        out_plan->act_q_bytes, out_plan->act_scale_bytes,
+        out_plan->splitk_part_bytes, out_plan->splitkv_part_bytes, out_plan->ring_bytes
+    };
+    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); ++i) {
+        if (!cg_pipe_add_u64(tot, parts[i], &tot)) {
+            memset(out_plan, 0, sizeof(*out_plan));
+            return -1;
+        }
+    }
+    out_plan->total_scratch_bytes = tot;
+    out_plan->alignment_bytes = kAlign;
+    out_plan->valid = 1;
+    return 0;
+}
+
+@@ROLE_FLAGS@@
+@@ROLE_LAUNCH_FNS@@
+@@EXTRA_LAUNCH_FNS@@
+
+static int32_t cg_pipe_validate_exec_args(
+    const CgRuntimeCtx* ctx, const CgLayerWeights* w, const CgKvView* kv,
+    const CgLayerScratch* sc, const CgStepDesc* step
+) {
+    if (ctx == NULL || w == NULL || kv == NULL || sc == NULL || step == NULL) return -1;
+    if (step->n_tokens <= 0 || step->hidden_size <= 0 || step->n_q_heads <= 0 ||
+        step->n_kv_heads <= 0 || step->head_dim <= 0) return -1;
+    if (sc->ping_q != 0u && sc->ping_q == sc->pong_q) return -1;
+    return 0;
+}
+
+#if (CG_PIPE_HAS_NORM_QUANT || CG_PIPE_HAS_NORM_ROT_QUANT || CG_PIPE_HAS_NORM_QUANT_FP4) && (CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A)
+static int32_t cg_pipe_run_norm(
+    const CgRuntimeCtx* ctx, const CgLayerScratch* sc, const CgStepDesc* step,
+    uint64_t in_q, uint64_t in_sc, uint64_t gamma_ptr,
+    uint32_t target_basis_id, int target_is_typed, void* stream
+) {
+#if CG_PIPE_HAS_NORM_ROT_QUANT
+    {
+        int want_rot = (target_basis_id == 1u) || (!target_is_typed && CG_PIPE_PROJ_DEFAULT_BASIS_FWHT);
+        if ((want_rot || cg_runtime_has_role(ctx, "norm_quant") != 1) &&
+            cg_runtime_has_role(ctx, "norm_rot_quant") == 1) {
+            const char* sym = NULL;
+            if (cg_runtime_select_variant(ctx, "norm_rot_quant", step->n_tokens, step->hidden_size, step->hidden_size, &sym) < 0) return -1;
+            CgArgs_norm_rot_quant na;
+            memset(&na, 0, sizeof(na));
+@@BIND_NORM_ROT_QUANT@@
+            (void)in_q; (void)in_sc; (void)gamma_ptr;
+            return cg_launch_norm_rot_quant(ctx, sym, (uint32_t)step->n_tokens, 1u, 1u, 0u, stream, &na);
+        }
+    }
+#endif
+    (void)target_basis_id; (void)target_is_typed;
+#if CG_PIPE_HAS_NORM_QUANT_FP4 && (CG_PIPE_HAS_PROJ_FP4_TCGEN05 || CG_PIPE_HAS_PROJ_FP4_OMMA)
+    if (cg_runtime_has_role(ctx, "norm_quant_fp4") == 1 &&
+        (cg_runtime_has_role(ctx, "norm_quant") != 1 || (sc->d_out_f32 != 0u && sc->pong_q == 0u)) &&
+        (cg_runtime_has_role(ctx, "proj_fp4_tcgen05") == 1 || cg_runtime_has_role(ctx, "proj_fp4_omma") == 1)) {
+        const char* sym = NULL;
+        if (cg_runtime_select_variant(ctx, "norm_quant_fp4", step->n_tokens, step->hidden_size, step->hidden_size, &sym) < 0) return -1;
+        CgArgs_norm_quant_fp4 nq4;
+        memset(&nq4, 0, sizeof(nq4));
+@@BIND_NORM_QUANT_FP4@@
+        (void)in_q; (void)in_sc; (void)gamma_ptr;
+        return cg_launch_norm_quant_fp4(ctx, sym, (uint32_t)step->n_tokens, 1u, 1u, 0u, stream, &nq4);
+    }
+#endif
+#if CG_PIPE_HAS_NORM_QUANT
+    if (cg_runtime_has_role(ctx, "norm_quant") == 1) {
+        const char* sym = NULL;
+        if (cg_runtime_select_variant(ctx, "norm_quant", step->n_tokens, step->hidden_size, step->hidden_size, &sym) < 0) return -1;
+        CgArgs_norm_quant na;
+        memset(&na, 0, sizeof(na));
+@@BIND_NORM_QUANT@@
+        (void)in_q; (void)in_sc; (void)gamma_ptr;
+        return cg_launch_norm_quant(ctx, sym, (uint32_t)step->n_tokens, 1u, 1u, 0u, stream, &na);
+    }
+#endif
+    (void)ctx; (void)sc; (void)step; (void)in_q; (void)in_sc; (void)gamma_ptr; (void)stream;
+    return -1;
+}
+#endif
+
+#if CG_PIPE_HAS_PROJ && (CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A)
+static int32_t cg_pipe_run_proj(
+    const CgRuntimeCtx* ctx, const CgLayerScratch* sc, const CgStepDesc* step,
+    uint64_t in_q, uint64_t in_sc_f32,
+    uint64_t w_raw, uint64_t g_lut, uint64_t w_aux, uint64_t w_scales,
+    uint64_t out_q, uint64_t out_sc, uint64_t res_q, uint64_t res_sc,
+    int32_t n_dim, int32_t k_dim, float mix_scale, void* stream
+) {
+    if (in_q == 0u || in_sc_f32 == 0u) return -1;
+    const char* sym = NULL;
+    if (cg_runtime_select_variant(ctx, "proj", step->n_tokens, n_dim, k_dim, &sym) < 0) return -1;
+    int32_t bm = 0, bn = 0;
+    (void)cg_runtime_variant_tile(ctx, "proj", sym, &bm, &bn, NULL, NULL);
+    if (bm <= 0) bm = 64;
+    if (bn <= 0) bn = 64;
+    CgArgs_proj pa;
+    memset(&pa, 0, sizeof(pa));
+@@BIND_PROJ@@
+    (void)sc; (void)w_raw; (void)g_lut; (void)w_aux; (void)w_scales; (void)out_q; (void)out_sc; (void)res_q; (void)res_sc; (void)mix_scale;
+    return cg_launch_proj(ctx, sym, (uint32_t)((n_dim + bn - 1) / bn), (uint32_t)((step->n_tokens + bm - 1) / bm), 1u, 0u, stream, &pa);
+}
+#endif
+
+#if CG_PIPE_HAS_PROJ_DECODE && (CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A)
+static int32_t cg_pipe_run_proj_decode(
+    const CgRuntimeCtx* ctx, const CgLayerScratch* sc, const CgStepDesc* step,
+    uint64_t in_q, uint64_t in_sc_f32, uint64_t w_raw, uint64_t g_lut, uint64_t w_aux, uint64_t w_scales,
+    uint64_t out_q, uint64_t out_sc, uint64_t res_q, uint64_t res_sc,
+    int32_t n_dim, int32_t k_dim, float mix_scale, void* stream
+) {
+    if (n_dim <= 0) return -1;
+#if CG_PIPE_PROJ_DECODE_NEEDS_F32
+    if (sc->resid_f32 == 0u) return -1;
+#endif
+#if CG_PIPE_PROJ_DECODE_I8
+    if (in_q == 0u || in_sc_f32 == 0u || out_q == 0u || out_sc == 0u) return -1;
+#else
+    if (in_q == 0u || in_sc_f32 == 0u || sc->d_out_f32 == 0u) return -1;
+#endif
+    const char* sym = NULL;
+    if (cg_runtime_select_variant(ctx, "proj_decode", 1, n_dim, k_dim, &sym) < 0) return -1;
+    int32_t th = 128;
+    (void)cg_runtime_symbol_launch_info(ctx, sym, &th, NULL, NULL, NULL);
+    int32_t warps = (th >= 32) ? (th / 32) : 1;
+#if CG_PIPE_PROJ_DECODE_I8
+    (void)warps;
+    uint32_t grid_x = (uint32_t)((n_dim + 127) / 128);
+#else
+    uint32_t grid_x = (uint32_t)((n_dim + warps - 1) / warps);
+#endif
+    CgArgs_proj_decode da;
+    memset(&da, 0, sizeof(da));
+@@BIND_PROJ_DECODE@@
+    (void)sc; (void)step; (void)w_raw; (void)g_lut; (void)w_aux; (void)w_scales;
+    (void)out_q; (void)out_sc; (void)res_q; (void)res_sc; (void)mix_scale;
+    return cg_launch_proj_decode(ctx, sym, grid_x, 1u, 1u, 0u, stream, &da);
+}
+#endif
+
+#if CG_PIPE_HAS_PROJ_DP4A && (CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A)
+static int32_t cg_pipe_run_proj_dp4a(
+    const CgRuntimeCtx* ctx, const CgLayerScratch* sc, const CgStepDesc* step,
+    uint64_t in_q, uint64_t in_sc_f32, uint64_t w_raw, uint64_t w_scales,
+    int32_t n_dim, int32_t k_dim, void* stream
+) {
+    if (in_q == 0u || in_sc_f32 == 0u || sc->d_out_f32 == 0u) return -1;
+    const char* sym = NULL;
+    if (cg_runtime_select_variant(ctx, "proj_dp4a", step->n_tokens, n_dim, k_dim, &sym) < 0) return -1;
+    int32_t bm = 0, bn = 0;
+    (void)cg_runtime_variant_tile(ctx, "proj_dp4a", sym, &bm, &bn, NULL, NULL);
+    if (bm <= 0) bm = 64;
+    if (bn <= 0) bn = 64;
+    CgArgs_proj_dp4a dp;
+    memset(&dp, 0, sizeof(dp));
+@@BIND_PROJ_DP4A@@
+    return cg_launch_proj_dp4a(ctx, sym, (uint32_t)((n_dim + bn - 1) / bn), (uint32_t)((step->n_tokens + bm - 1) / bm), 1u, 0u, stream, &dp);
+}
+#endif
+
+#if CG_PIPE_HAS_PROJ_S8 && (CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A)
+static int32_t cg_pipe_run_proj_s8(
+    const CgRuntimeCtx* ctx, const CgLayerScratch* sc, const CgStepDesc* step,
+    uint64_t in_q, uint64_t in_sc_f32, uint64_t w_raw, uint64_t w_scales,
+    int32_t n_dim, int32_t k_dim, void* stream
+) {
+    if (in_q == 0u || in_sc_f32 == 0u || sc->d_out_f32 == 0u) return -1;
+    const char* sym = NULL;
+    if (cg_runtime_select_variant(ctx, "proj_s8", step->n_tokens, n_dim, k_dim, &sym) < 0) return -1;
+    int32_t bm = 0, bn = 0;
+    (void)cg_runtime_variant_tile(ctx, "proj_s8", sym, &bm, &bn, NULL, NULL);
+    if (bm <= 0) bm = 64;
+    if (bn <= 0) bn = 64;
+    CgArgs_proj_s8 s8;
+    memset(&s8, 0, sizeof(s8));
+@@BIND_PROJ_S8@@
+    return cg_launch_proj_s8(ctx, sym, (uint32_t)((n_dim + bn - 1) / bn), (uint32_t)((step->n_tokens + bm - 1) / bm), 1u, 0u, stream, &s8);
+}
+#endif
+
+#if (CG_PIPE_HAS_PROJ_FP4_OMMA || CG_PIPE_HAS_PROJ_FP4_TCGEN05) && (CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A)
+static int32_t cg_pipe_validate_fp4_common(
+    uint64_t in_q, uint64_t in_sc_f32, uint64_t w_raw, uint64_t w_scales,
+    int32_t n_dim, int32_t k_dim
+) {
+    return (in_q == 0u || in_sc_f32 == 0u || w_raw == 0u || w_scales == 0u || n_dim <= 0 || k_dim <= 0) ? -1 : 0;
+}
+#endif
+
+#if CG_PIPE_HAS_PROJ_FP4_OMMA && (CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A)
+static int32_t cg_pipe_run_proj_fp4_omma(
+    const CgRuntimeCtx* ctx, const CgLayerScratch* sc, const CgStepDesc* step,
+    uint64_t in_q, uint64_t in_sc_f32, uint64_t w_raw, uint64_t w_scales,
+    uint64_t out_q, uint64_t out_sc, uint64_t res_q, uint64_t res_sc, float mix_scale,
+    int32_t n_dim, int32_t k_dim, void* stream
+) {
+    if (cg_pipe_validate_fp4_common(in_q, in_sc_f32, w_raw, w_scales, n_dim, k_dim) != 0) return -1;
+#if CG_PIPE_PROJ_FP4_OMMA_I8
+    if (out_q == 0u || out_sc == 0u) return -1;
+#else
+    if (sc->d_out_f32 == 0u) return -1;
+#endif
+    const char* sym = NULL;
+    if (cg_runtime_select_variant(ctx, "proj_fp4_omma", step->n_tokens, n_dim, k_dim, &sym) < 0) return -1;
+    int32_t bm = 0, bn = 0;
+    (void)cg_runtime_variant_tile(ctx, "proj_fp4_omma", sym, &bm, &bn, NULL, NULL);
+    if (bm <= 0) bm = 64;
+    if (bn <= 0) bn = 64;
+    CgArgs_proj_fp4_omma fo;
+    memset(&fo, 0, sizeof(fo));
+@@BIND_PROJ_FP4_OMMA@@
+    (void)sc; (void)out_q; (void)out_sc; (void)res_q; (void)res_sc; (void)mix_scale;
+    return cg_launch_proj_fp4_omma(ctx, sym, (uint32_t)((n_dim + bn - 1) / bn), (uint32_t)((step->n_tokens + bm - 1) / bm), 1u, 0u, stream, &fo);
+}
+#endif
+
+#if CG_PIPE_HAS_PROJ_FP4_TCGEN05 && (CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A)
+static int32_t cg_pipe_run_proj_fp4_tcgen05(
+    const CgRuntimeCtx* ctx, const CgLayerScratch* sc, const CgStepDesc* step,
+    uint64_t in_q, uint64_t in_sc_f32, uint64_t w_raw, uint64_t g_lut, uint64_t w_scales,
+    uint64_t out_q, uint64_t out_sc, int32_t n_dim, int32_t k_dim, void* stream
+) {
+    if (cg_pipe_validate_fp4_common(in_q, in_sc_f32, w_raw, w_scales, n_dim, k_dim) != 0) return -1;
+#if CG_PIPE_PROJ_FP4_TCGEN05_I8
+    if (out_q == 0u || out_sc == 0u) return -1;
+#else
+    if (sc->d_out_f32 == 0u) return -1;
+#endif
+    const char* sym = NULL;
+    if (cg_runtime_select_variant(ctx, "proj_fp4_tcgen05", step->n_tokens, n_dim, k_dim, &sym) < 0) return -1;
+    int32_t bm = 0, bn = 0;
+    (void)cg_runtime_variant_tile(ctx, "proj_fp4_tcgen05", sym, &bm, &bn, NULL, NULL);
+    if (bm <= 0) bm = 64;
+    if (bn <= 0) bn = 64;
+    CgArgs_proj_fp4_tcgen05 ft;
+    memset(&ft, 0, sizeof(ft));
+@@BIND_PROJ_FP4_TCGEN05@@
+    (void)sc; (void)g_lut; (void)out_q; (void)out_sc;
+    return cg_launch_proj_fp4_tcgen05(ctx, sym, (uint32_t)((n_dim + bn - 1) / bn), (uint32_t)((step->n_tokens + bm - 1) / bm), 1u, 0u, stream, &ft);
+}
+#endif
+
+#if CG_PIPE_HAS_PROJ_SPLITK && (CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A)
+static int32_t cg_pipe_run_proj_splitk(
+    const CgRuntimeCtx* ctx, const CgLayerScratch* sc, const CgStepDesc* step,
+    uint64_t in_q, uint64_t in_sc_f32,
+    uint64_t w_raw, uint64_t g_lut, uint64_t w_aux, uint64_t w_scales,
+    uint64_t out_q, uint64_t out_sc, uint64_t res_q, uint64_t res_sc,
+    int32_t n_dim, int32_t k_dim, int32_t n_sp, float mix_scale, void* stream
+) {
+    if (in_q == 0u || in_sc_f32 == 0u || sc->splitk_part == 0u || n_dim <= 0 || k_dim <= 0 || n_sp <= 1) return -1;
+#if CG_PIPE_SPLITK_RED_I8
+    if (out_q == 0u || out_sc == 0u) return -1;
+#else
+    if (sc->d_out_f32 == 0u) return -1;
+#endif
+    const char* sym = NULL;
+    if (cg_runtime_select_variant(ctx, "proj_splitk", step->n_tokens, n_dim, k_dim, &sym) < 0 || sym == NULL) return -1;
+    char red_sym[256];
+    int rn = snprintf(red_sym, sizeof(red_sym), "%s_reduce", sym);
+    if (rn <= 0 || (size_t)rn >= sizeof(red_sym) || cg_runtime_role_owns_symbol(ctx, "proj_splitk", red_sym) != 1) {
+        return -1;
+    }
+    int32_t bm = 0, bn = 0;
+    (void)cg_runtime_variant_tile(ctx, "proj_splitk", sym, &bm, &bn, NULL, NULL);
+    if (bm <= 0) bm = 64;
+    if (bn <= 0) bn = 64;
+    CgArgs_proj_splitk psk;
+    memset(&psk, 0, sizeof(psk));
+@@BIND_PROJ_SPLITK@@
+    (void)g_lut; (void)w_aux; (void)w_scales; (void)mix_scale;
+    int32_t rc = cg_launch_proj_splitk(ctx, sym, (uint32_t)((n_dim + bn - 1) / bn), (uint32_t)((step->n_tokens + bm - 1) / bm), (uint32_t)n_sp, 0u, stream, &psk);
+    if (rc != 0) return rc;
+    int32_t r_th = 128;
+    (void)cg_runtime_symbol_launch_info(ctx, red_sym, &r_th, NULL, NULL, NULL);
+    int32_t r_warps = (r_th >= 32) ? (r_th / 32) : 1;
+    int32_t n_grps = (n_dim + 127) / 128;
+    uint32_t r_gx = (uint32_t)((n_grps + r_warps - 1) / r_warps);
+    if (r_gx == 0u) r_gx = 1u;
+    CgArgs_proj_splitk_reduce ra;
+    memset(&ra, 0, sizeof(ra));
+    ra.d_part = sc->splitk_part;
+#if CG_PIPE_SPLITK_RED_I8
+    ra.res_q_in = res_q;
+    ra.res_scales_in = res_sc;
+    ra.d_out_q = out_q;
+    ra.d_out_scales = out_sc;
+#else
+    (void)out_q; (void)out_sc; (void)res_q; (void)res_sc;
+    ra.res_in = sc->resid_f32;
+    ra.d_c = sc->d_out_f32;
+#endif
+    ra.mix_scale = mix_scale;
+    ra.m_dim = step->n_tokens;
+    ra.n_dim = n_dim;
+    ra.n_splits = n_sp;
+    return cg_launch_proj_splitk_reduce(ctx, red_sym, r_gx, (uint32_t)step->n_tokens, stream, &ra);
+}
+#endif
+
+#if (CG_PIPE_HAS_PROJ || CG_PIPE_HAS_PROJ_DECODE || CG_PIPE_HAS_PROJ_DP4A || CG_PIPE_HAS_PROJ_S8 || CG_PIPE_HAS_PROJ_FP4_OMMA || CG_PIPE_HAS_PROJ_FP4_TCGEN05 || CG_PIPE_HAS_PROJ_SPLITK) && (CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A)
+static int32_t cg_pipe_run_linear_proj(
+    const CgRuntimeCtx* ctx, const CgLayerScratch* sc, const CgStepDesc* step,
+    uint64_t in_q, uint64_t in_sc_f32,
+    uint64_t w_raw, uint64_t g_lut, uint64_t w_aux, uint64_t w_scales,
+    uint64_t out_q, uint64_t out_sc, uint64_t res_q, uint64_t res_sc,
+    int32_t n_dim, int32_t k_dim, float mix_scale, void* stream
+) {
+#if CG_PIPE_HAS_PROJ_DECODE
+#if CG_PIPE_PROJ_DECODE_I8
+    if (step->n_tokens == 1 && cg_runtime_has_role(ctx, "proj_decode") == 1 && out_q != 0u && out_sc != 0u) {
+        return cg_pipe_run_proj_decode(ctx, sc, step, in_q, in_sc_f32, w_raw, g_lut, w_aux, w_scales,
+                                       out_q, out_sc, res_q, res_sc, n_dim, k_dim, mix_scale, stream);
+    }
+#else
+    if (step->n_tokens == 1 && cg_runtime_has_role(ctx, "proj_decode") == 1 &&
+        (cg_runtime_has_role(ctx, "proj") != 1 || (sc->d_out_f32 != 0u && out_q == 0u))) {
+        return cg_pipe_run_proj_decode(ctx, sc, step, in_q, in_sc_f32, w_raw, g_lut, w_aux, w_scales,
+                                       out_q, out_sc, res_q, res_sc, n_dim, k_dim, mix_scale, stream);
+    }
+#endif
+#endif
+#if CG_PIPE_HAS_PROJ_SPLITK
+    if (sc->splitk_part != 0u && cg_runtime_has_role(ctx, "proj_splitk") == 1 &&
+#if CG_PIPE_SPLITK_RED_I8
+        out_q != 0u && out_sc != 0u
+#else
+        sc->d_out_f32 != 0u
+#endif
+    ) {
+        CgLiveGpuProfile prof;
+        if (cg_runtime_get_profile(ctx, &prof) == 0) {
+            int32_t n_sp = step->split_k;
+            if (n_sp <= 1 && step->n_tokens > 1) {
+                n_sp = cg_plan_split_k_c(step->n_tokens, n_dim, k_dim, 64, 64, prof.sm_count, 2, 16, 128);
+            }
+            if (n_sp > 1 && (step->split_k > 1 || step->n_tokens > 1)) {
+                return cg_pipe_run_proj_splitk(ctx, sc, step, in_q, in_sc_f32, w_raw, g_lut, w_aux, w_scales,
+                                               out_q, out_sc, res_q, res_sc, n_dim, k_dim, n_sp, mix_scale, stream);
+            }
+        }
+    }
+#endif
+#if CG_PIPE_HAS_PROJ_FP4_TCGEN05
+#if CG_PIPE_PROJ_FP4_TCGEN05_I8
+    if (cg_runtime_has_role(ctx, "proj_fp4_tcgen05") == 1 && out_q != 0u && out_sc != 0u) {
+        return cg_pipe_run_proj_fp4_tcgen05(ctx, sc, step, in_q, in_sc_f32, w_raw, g_lut, w_scales, out_q, out_sc, n_dim, k_dim, stream);
+    }
+#else
+    if (cg_runtime_has_role(ctx, "proj_fp4_tcgen05") == 1 &&
+        (cg_runtime_has_role(ctx, "proj") != 1 || (sc->d_out_f32 != 0u && out_q == 0u))) {
+        return cg_pipe_run_proj_fp4_tcgen05(ctx, sc, step, in_q, in_sc_f32, w_raw, g_lut, w_scales, out_q, out_sc, n_dim, k_dim, stream);
+    }
+#endif
+#endif
+#if CG_PIPE_HAS_PROJ_FP4_OMMA
+#if CG_PIPE_PROJ_FP4_OMMA_I8
+    if (cg_runtime_has_role(ctx, "proj_fp4_omma") == 1 && out_q != 0u && out_sc != 0u) {
+        return cg_pipe_run_proj_fp4_omma(ctx, sc, step, in_q, in_sc_f32, w_raw, w_scales, out_q, out_sc, res_q, res_sc, mix_scale, n_dim, k_dim, stream);
+    }
+#else
+    if (cg_runtime_has_role(ctx, "proj_fp4_omma") == 1 &&
+        (cg_runtime_has_role(ctx, "proj") != 1 || (sc->d_out_f32 != 0u && out_q == 0u))) {
+        return cg_pipe_run_proj_fp4_omma(ctx, sc, step, in_q, in_sc_f32, w_raw, w_scales, out_q, out_sc, res_q, res_sc, mix_scale, n_dim, k_dim, stream);
+    }
+#endif
+#endif
+#if CG_PIPE_HAS_PROJ
+    if (cg_runtime_has_role(ctx, "proj") == 1) {
+        return cg_pipe_run_proj(ctx, sc, step, in_q, in_sc_f32, w_raw, g_lut, w_aux, w_scales, out_q, out_sc, res_q, res_sc, n_dim, k_dim, mix_scale, stream);
+    }
+#endif
+#if CG_PIPE_HAS_PROJ_DP4A
+    if (cg_runtime_has_role(ctx, "proj_dp4a") == 1) {
+        return cg_pipe_run_proj_dp4a(ctx, sc, step, in_q, in_sc_f32, w_raw, w_scales, n_dim, k_dim, stream);
+    }
+#endif
+#if CG_PIPE_HAS_PROJ_S8
+    if (cg_runtime_has_role(ctx, "proj_s8") == 1) {
+        return cg_pipe_run_proj_s8(ctx, sc, step, in_q, in_sc_f32, w_raw, w_scales, n_dim, k_dim, stream);
+    }
+#endif
+    (void)ctx; (void)sc; (void)step; (void)in_q; (void)in_sc_f32;
+    (void)w_raw; (void)g_lut; (void)w_aux; (void)w_scales;
+    (void)out_q; (void)out_sc; (void)res_q; (void)res_sc;
+    (void)n_dim; (void)k_dim; (void)mix_scale; (void)stream;
+    return -1;
+}
+#endif
+
+#if (CG_PIPE_HAS_PROJ || CG_PIPE_HAS_PROJ_DECODE || CG_PIPE_HAS_PROJ_DP4A || CG_PIPE_HAS_PROJ_S8 || CG_PIPE_HAS_PROJ_FP4_OMMA || CG_PIPE_HAS_PROJ_FP4_TCGEN05 || CG_PIPE_HAS_PROJ_SPLITK) && (CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A)
+static int32_t cg_pipe_run_proj_desc(
+    const CgRuntimeCtx* ctx, const CgLayerScratch* sc, const CgStepDesc* step,
+    uint64_t in_q, uint64_t in_sc_f32, const CgWeightDesc* wd,
+    uint64_t out_q, uint64_t out_sc, uint64_t res_q, uint64_t res_sc,
+    int32_t n_dim, int32_t k_dim, float mix_scale, void* stream
+) {
+#if CG_PIPE_HAS_CODEC_ABI
+    if (wd->codec_id != 0u) {
+        if (wd->struct_size != (uint32_t)sizeof(CgWeightDesc)) {
+            cg_runtime_set_last_error("cg_exec_layer: CgWeightDesc struct_size mismatch");
+            return CG_ERR_ABI_MISMATCH;
+        }
+        CgActDesc x_act, y_act, res_act;
+        CgLinearOpts opts;
+        memset(&x_act, 0, sizeof(x_act));
+        memset(&y_act, 0, sizeof(y_act));
+        memset(&res_act, 0, sizeof(res_act));
+        memset(&opts, 0, sizeof(opts));
+        x_act.struct_size = (uint32_t)sizeof(CgActDesc);
+        x_act.abi_version = CG_CODEC_ABI_VERSION;
+        x_act.dtype_id = CG_DTYPE_I8_ROW_F32;
+        x_act.basis_id = wd->basis_id;
+        x_act.m_tokens = step->n_tokens;
+        x_act.dim = k_dim;
+        x_act.data_ptr = in_q;
+        x_act.scales_ptr = in_sc_f32;
+        x_act.row_sum_ptr = sc->act_sum_i32;
+
+        y_act.struct_size = (uint32_t)sizeof(CgActDesc);
+        y_act.abi_version = CG_CODEC_ABI_VERSION;
+        int i8_out = (out_q != 0u && out_sc != 0u);
+        y_act.dtype_id = i8_out ? CG_DTYPE_I8_UE8M7 : CG_DTYPE_FP32;
+        y_act.basis_id = CG_BASIS_NONE;
+        y_act.m_tokens = step->n_tokens;
+        y_act.dim = n_dim;
+        y_act.data_ptr = i8_out ? out_q : sc->d_out_f32;
+        y_act.scales_ptr = i8_out ? out_sc : 0u;
+
+        const CgActDesc* res_opt = NULL;
+        if (res_q != 0u && res_sc != 0u) {
+            res_act.struct_size = (uint32_t)sizeof(CgActDesc);
+            res_act.abi_version = CG_CODEC_ABI_VERSION;
+            res_act.dtype_id = CG_DTYPE_I8_UE8M7;
+            res_act.basis_id = CG_BASIS_NONE;
+            res_act.m_tokens = step->n_tokens;
+            res_act.dim = n_dim;
+            res_act.data_ptr = res_q;
+            res_act.scales_ptr = res_sc;
+            res_opt = &res_act;
+        } else if (res_q == 0u && sc->resid_f32 != 0u && !i8_out) {
+            res_act.struct_size = (uint32_t)sizeof(CgActDesc);
+            res_act.abi_version = CG_CODEC_ABI_VERSION;
+            res_act.dtype_id = CG_DTYPE_FP32;
+            res_act.basis_id = CG_BASIS_NONE;
+            res_act.m_tokens = step->n_tokens;
+            res_act.dim = n_dim;
+            res_act.data_ptr = sc->resid_f32;
+            res_opt = &res_act;
+        }
+
+        opts.struct_size = (uint32_t)sizeof(CgLinearOpts);
+        opts.abi_version = CG_CODEC_ABI_VERSION;
+        opts.mix_scale = mix_scale;
+
+        CgWeightDesc wd_eff = *wd;
+        if (wd_eff.abi_version == 0u) wd_eff.abi_version = CG_CODEC_ABI_VERSION;
+        if (wd_eff.n_rows <= 0) wd_eff.n_rows = n_dim;
+        if (wd_eff.k_cols <= 0) wd_eff.k_cols = k_dim;
+        return cg_linear_exec(ctx, &x_act, &wd_eff, res_opt, &y_act, 0u, 0u, &opts, stream);
+    }
+#endif
+    return cg_pipe_run_linear_proj(
+        ctx, sc, step, in_q, in_sc_f32,
+        wd->data_ptr, wd->lut_ptr, wd->aux_ptr, wd->scales_ptr,
+        out_q, out_sc, res_q, res_sc,
+        n_dim, k_dim, mix_scale, stream
+    );
+}
+#endif
+
+#if CG_PIPE_HAS_QK_ROPE_KV && (CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A || CG_PIPE_HAS_ATTN_VERIFY)
+static int32_t cg_pipe_run_qk_rope(
+    const CgRuntimeCtx* ctx, const CgLayerWeights* w, const CgKvView* kv,
+    const CgLayerScratch* sc, const CgStepDesc* step, void* stream
+) {
+    const char* sym = NULL;
+    if (cg_runtime_select_variant(ctx, "norm_qk_rope_kv", step->n_tokens, step->n_kv_heads, step->head_dim, &sym) < 0) return -1;
+    CgArgs_norm_qk_rope_kv qa;
+    memset(&qa, 0, sizeof(qa));
+@@BIND_QK_ROPE_KV@@
+    return cg_launch_norm_qk_rope_kv(ctx, sym, (uint32_t)step->n_tokens, (uint32_t)step->n_kv_heads, 1u, 0u, stream, &qa);
+}
+#endif
+
+#if CG_PIPE_HAS_QK_ROPE_Q && (CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A || CG_PIPE_HAS_ATTN_VERIFY)
+static int32_t cg_pipe_run_qk_rope_q(
+    const CgRuntimeCtx* ctx, const CgLayerWeights* w, const CgKvView* kv,
+    const CgLayerScratch* sc, const CgStepDesc* step, void* stream
+) {
+    const char* sym = NULL;
+    if (cg_runtime_select_variant(ctx, "norm_qk_rope_q", step->n_tokens, step->n_q_heads, step->head_dim, &sym) < 0) return -1;
+    CgArgs_norm_qk_rope_q qq;
+    memset(&qq, 0, sizeof(qq));
+@@BIND_QK_ROPE_Q@@
+    return cg_launch_norm_qk_rope_q(ctx, sym, (uint32_t)step->n_tokens, (uint32_t)step->n_q_heads, 1u, 0u, stream, &qq);
+}
+#endif
+
+#if CG_PIPE_HAS_PROJ_S4 && !CG_PIPE_NORM_IS_FP8 && (CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A)
+static int32_t cg_pipe_run_proj_s4(
+    const CgRuntimeCtx* ctx, const CgLayerWeights* w, const CgLayerScratch* sc,
+    const CgStepDesc* step, uint64_t out_q, uint64_t out_sc, float eff_mix, void* stream
+) {
+    if (out_q == 0u || out_sc == 0u) return -1;
+#if CG_PIPE_PROJ_S4_HAS_KEEPER
+    if (sc->x_keep_u4 == 0u || w->w_ffn.keeper_w_ptr == 0u || sc->x_keep_scale_f32 == 0u || w->w_ffn.keeper_scales_ptr == 0u) return -1;
+#endif
+    const char* sym = NULL;
+    if (cg_runtime_select_variant(ctx, "proj_s4", step->n_tokens, step->intermediate_size, step->hidden_size, &sym) < 0) return -1;
+    int32_t bm = 0, bn = 0;
+    (void)cg_runtime_variant_tile(ctx, "proj_s4", sym, &bm, &bn, NULL, NULL);
+    if (bm <= 0) bm = 64;
+    if (bn <= 0) bn = 64;
+    CgArgs_proj_s4 fa;
+    memset(&fa, 0, sizeof(fa));
+@@BIND_PROJ_S4@@
+    (void)out_q; (void)out_sc; (void)eff_mix;
+    return cg_launch_proj_s4(ctx, sym, (uint32_t)((step->intermediate_size + bn - 1) / bn), (uint32_t)((step->n_tokens + bm - 1) / bm), 1u, 0u, stream, &fa);
+}
+#endif
+
+#if CG_PIPE_HAS_PROJ_FFN_ACT && (CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A)
+static int32_t cg_pipe_run_proj_ffn_act(
+    const CgRuntimeCtx* ctx, const CgLayerWeights* w, const CgLayerScratch* sc,
+    const CgStepDesc* step, uint64_t out_q, uint64_t out_sc, float eff_mix, void* stream
+) {
+    if (sc->act_q == 0u || sc->act_scale_f32 == 0u) return -1;
+    const char* sym = NULL;
+    if (cg_runtime_select_variant(ctx, "proj_ffn_act", step->n_tokens, step->intermediate_size, step->hidden_size, &sym) < 0) return -1;
+    int32_t bm = 0, bn = 0;
+    (void)cg_runtime_variant_tile(ctx, "proj_ffn_act", sym, &bm, &bn, NULL, NULL);
+    if (bm <= 0) bm = 64;
+    if (bn <= 0) bn = 64;
+    CgArgs_proj_ffn_act ffn;
+    memset(&ffn, 0, sizeof(ffn));
+@@BIND_PROJ_FFN_ACT@@
+    (void)w; (void)out_q; (void)out_sc; (void)eff_mix;
+    return cg_launch_proj_ffn_act(ctx, sym, (uint32_t)((step->intermediate_size + bn - 1) / bn), (uint32_t)((step->n_tokens + bm - 1) / bm), 1u, 0u, stream, &ffn);
+}
+#endif
+
+#if CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A || CG_PIPE_HAS_ATTN_VERIFY
+static int32_t cg_pipe_run_pre_attn(
+    const CgRuntimeCtx* ctx, const CgLayerWeights* w, const CgKvView* kv,
+    const CgLayerScratch* sc, const CgStepDesc* step, int run_norm_proj, void* stream
+) {
+    int32_t rc = 0;
+    (void)rc;
+    if (run_norm_proj) {
+#if (CG_PIPE_HAS_NORM_QUANT || CG_PIPE_HAS_NORM_ROT_QUANT || CG_PIPE_HAS_NORM_QUANT_FP4) && (CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A)
+        if (w->norm_attn_gamma != 0u) {
+            rc = cg_pipe_run_norm(ctx, sc, step, sc->ping_q, sc->ping_scales, w->norm_attn_gamma,
+                                  w->w_qkv.basis_id, (w->w_qkv.codec_id != 0u) ? 1 : 0, stream);
+            if (rc != 0) return rc;
+        }
+#endif
+#if (CG_PIPE_HAS_PROJ || CG_PIPE_HAS_PROJ_DECODE || CG_PIPE_HAS_PROJ_DP4A || CG_PIPE_HAS_PROJ_S8 || CG_PIPE_HAS_PROJ_FP4_OMMA || CG_PIPE_HAS_PROJ_FP4_TCGEN05 || CG_PIPE_HAS_PROJ_SPLITK) && (CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A)
+        if (w->w_qkv.data_ptr != 0u || w->w_qkv.codec_id != 0u) {
+            int32_t qkv_dim = (step->n_q_heads + 2 * step->n_kv_heads) * step->head_dim;
+            if (qkv_dim <= 0) qkv_dim = step->hidden_size;
+            rc = cg_pipe_run_proj_desc(ctx, sc, step, sc->act_q, sc->act_scale_f32,
+                                       &w->w_qkv, sc->pong_q, sc->pong_scales, 0u, 0u,
+                                       qkv_dim, step->hidden_size, 1.0f, stream);
+            if (rc != 0) return rc;
+#if CG_PIPE_HAS_QK_ROPE_Q && (CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A || CG_PIPE_HAS_ATTN_VERIFY)
+            if (sc->pong_q != 0u && sc->q_q != 0u && w->qk_gamma_k != 0u) {
+                rc = cg_pipe_run_qk_rope_q(ctx, w, kv, sc, step, stream);
+                if (rc != 0) return rc;
+            }
+#endif
+        }
+#endif
+    }
+#if CG_PIPE_HAS_QK_ROPE_KV && (CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A || CG_PIPE_HAS_ATTN_VERIFY)
+#if CG_PIPE_KV_IS_PAGED
+    if (sc->k_in != 0u && sc->v_in != 0u && (kv->kv_pages != 0u || kv->k_p0 != 0u)) {
+        if (kv->kv_pages == 0u) {
+            cg_runtime_set_last_error("cg_exec_layer: paged_4k norm_qk_rope_kv requires non-NULL kv_pages");
+            return CG_ERR_INVALID_ARG;
+        }
+        rc = cg_pipe_run_qk_rope(ctx, w, kv, sc, step, stream);
+        if (rc != 0) return rc;
+    }
+#else
+    if (sc->k_in != 0u && sc->v_in != 0u && (kv->k_p0 != 0u || kv->kv_pages != 0u)) {
+        if (kv->k_p0 == 0u || kv->k_scales == 0u || kv->v_p0 == 0u || kv->v_scales == 0u) {
+            cg_runtime_set_last_error("cg_exec_layer: planar norm_qk_rope_kv requires non-NULL k_p0/k_scales/v_p0/v_scales");
+            return CG_ERR_INVALID_ARG;
+        }
+        rc = cg_pipe_run_qk_rope(ctx, w, kv, sc, step, stream);
+        if (rc != 0) return rc;
+    }
+#endif
+#endif
+    (void)ctx; (void)w; (void)kv; (void)sc; (void)step; (void)stream;
+    return 0;
+}
+#endif
+
+#if CG_PIPE_HAS_UE8M7_TO_ROW && (CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A)
+static int32_t cg_pipe_run_ue8m7_to_row(
+    const CgRuntimeCtx* ctx,
+    uint64_t in_q, uint64_t in_sc,
+    uint64_t out_q, uint64_t out_sc_f32, uint64_t out_sum_i32,
+    int32_t n_rows, int32_t d_dim, void* stream
+) {
+    if (in_q == 0u || in_sc == 0u || out_q == 0u || out_sc_f32 == 0u ||
+        n_rows <= 0 || d_dim <= 0) {
+        return -1;
+    }
+    const char* sym = NULL;
+    if (cg_runtime_select_variant(ctx, "ue8m7_to_row", n_rows, d_dim, d_dim, &sym) < 0 || sym == NULL) {
+        return -1;
+    }
+    CgArgs_ue8m7_to_row u2r;
+    memset(&u2r, 0, sizeof(u2r));
+@@BIND_UE8M7_TO_ROW@@
+    return cg_launch_ue8m7_to_row(ctx, sym, (uint32_t)n_rows, 1u, 1u, 0u, stream, &u2r);
+}
+#endif
+
+#if CG_PIPE_HAS_ATTN_DECODE || CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A
+static int32_t cg_pipe_run_post_attn(
+    const CgRuntimeCtx* ctx, const CgLayerWeights* w,
+    const CgLayerScratch* sc, const CgStepDesc* step, int attn_wrote_i8, void* stream
+) {
+    int32_t rc = 0;
+    float eff_mix = (step->mix_scale != 0.0f) ? step->mix_scale : 1.0f;
+    uint64_t h_mid_q = sc->ping_q;
+    uint64_t h_mid_sc = sc->ping_scales;
+    uint64_t h_alt_q = sc->pong_q;
+    uint64_t h_alt_sc = sc->pong_scales;
+    (void)rc; (void)eff_mix; (void)h_mid_q; (void)h_mid_sc; (void)h_alt_q; (void)h_alt_sc; (void)attn_wrote_i8;
+
+    /* O-projection: h_mid = eff_mix * (W_o @ o_in) + h_in (ping -> pong, zero aliasing). */
+    if (w->w_o.data_ptr != 0u || w->w_o.codec_id != 0u) {
+#if CG_PIPE_HAS_UE8M7_TO_ROW
+        if (step->chain_ue8m7_bridge != 0 && cg_runtime_has_role(ctx, "ue8m7_to_row") == 1) {
+            if (!attn_wrote_i8) {
+                cg_runtime_set_last_error("cg_exec_layer: chain_ue8m7_bridge requires i8_ue8m7 attention output");
+                return CG_ERR_DTYPE_MISMATCH;
+            }
+            rc = cg_pipe_run_ue8m7_to_row(
+                ctx, sc->pong_q, sc->pong_scales,
+                sc->o_in_q, sc->o_in_scale_f32, sc->act_sum_i32,
+                step->n_tokens, step->hidden_size, stream
+            );
+            if (rc != 0) return rc;
+        }
+#endif
+        if (sc->o_in_q == 0u || sc->o_in_scale_f32 == 0u || sc->o_in_q == sc->pong_q) return -1;
+#if CG_PIPE_HAS_PROJ || CG_PIPE_HAS_PROJ_DECODE || CG_PIPE_HAS_PROJ_DP4A || CG_PIPE_HAS_PROJ_S8 || CG_PIPE_HAS_PROJ_FP4_OMMA || CG_PIPE_HAS_PROJ_FP4_TCGEN05 || CG_PIPE_HAS_PROJ_SPLITK
+        rc = cg_pipe_run_proj_desc(ctx, sc, step, sc->o_in_q, sc->o_in_scale_f32,
+                                   &w->w_o, sc->pong_q, sc->pong_scales, sc->ping_q, sc->ping_scales,
+                                   step->hidden_size, step->hidden_size, eff_mix, stream);
+        if (rc != 0) return rc;
+        if (cg_runtime_has_role(ctx, "proj") == 1
+#if CG_PIPE_PROJ_DECODE_I8
+            || (step->n_tokens == 1 && cg_runtime_has_role(ctx, "proj_decode") == 1)
+#endif
+        ) {
+            h_mid_q = sc->pong_q;
+            h_mid_sc = sc->pong_scales;
+            h_alt_q = sc->ping_q;
+            h_alt_sc = sc->ping_scales;
+        }
+#endif
+    }
+#if CG_PIPE_HAS_NORM_QUANT || CG_PIPE_HAS_NORM_ROT_QUANT || CG_PIPE_HAS_NORM_QUANT_FP4
+    if (w->norm_ffn_gamma != 0u) {
+        rc = cg_pipe_run_norm(ctx, sc, step, h_mid_q, h_mid_sc, w->norm_ffn_gamma,
+                              w->w_ffn.basis_id, (w->w_ffn.codec_id != 0u) ? 1 : 0, stream);
+        if (rc != 0) return rc;
+    }
+#endif
+    if (w->w_ffn.data_ptr != 0u || w->w_ffn.codec_id != 0u) {
+        int ffn_dispatched = 0;
+        (void)ffn_dispatched;
+#if CG_PIPE_HAS_PROJ_S4 && !CG_PIPE_NORM_IS_FP8
+        if (!ffn_dispatched && w->w_ffn.codec_id == 0u && cg_runtime_has_role(ctx, "proj_s4") == 1 &&
+            (w->w_ffn.keeper_w_ptr != 0u || !CG_PIPE_PROJ_S4_HAS_KEEPER)) {
+            rc = cg_pipe_run_proj_s4(ctx, w, sc, step, h_alt_q, h_alt_sc, 1.0f, stream);
+            if (rc != 0) return rc;
+            ffn_dispatched = 1;
+        }
+#endif
+#if CG_PIPE_HAS_PROJ_FFN_ACT
+        if (!ffn_dispatched && w->w_ffn.codec_id == 0u && cg_runtime_has_role(ctx, "proj_ffn_act") == 1) {
+            rc = cg_pipe_run_proj_ffn_act(ctx, w, sc, step, h_alt_q, h_alt_sc, 1.0f, stream);
+            if (rc != 0) return rc;
+            ffn_dispatched = 1;
+        }
+#endif
+#if CG_PIPE_HAS_PROJ || CG_PIPE_HAS_PROJ_DECODE || CG_PIPE_HAS_PROJ_DP4A || CG_PIPE_HAS_PROJ_S8 || CG_PIPE_HAS_PROJ_FP4_OMMA || CG_PIPE_HAS_PROJ_FP4_TCGEN05 || CG_PIPE_HAS_PROJ_SPLITK
+        if (!ffn_dispatched) {
+            rc = cg_pipe_run_proj_desc(ctx, sc, step, sc->act_q, sc->act_scale_f32,
+                                       &w->w_ffn, h_alt_q, h_alt_sc, 0u, 0u,
+                                       step->intermediate_size, step->hidden_size, 1.0f, stream);
+            if (rc != 0) return rc;
+#if CG_PIPE_HAS_ACT_SWIGLU
+            if (cg_runtime_has_role(ctx, "act_swiglu") == 1 &&
+                sc->d_out_f32 != 0u && sc->down_in_q != 0u && sc->down_in_scale_f32 != 0u &&
+                step->intermediate_size > 0) {
+                const char* asym = NULL;
+                if (cg_runtime_select_variant(ctx, "act_swiglu", step->n_tokens, step->intermediate_size, step->intermediate_size, &asym) < 0) return -1;
+                CgArgs_act_swiglu asg;
+                memset(&asg, 0, sizeof(asg));
+@@BIND_ACT_SWIGLU@@
+                rc = cg_launch_act_swiglu(ctx, asym, (uint32_t)step->n_tokens, 1u, 1u, 0u, stream, &asg);
+                if (rc != 0) return rc;
+            }
+#elif CG_PIPE_HAS_ACT_SILU
+            if (cg_runtime_has_role(ctx, "act_silu") == 1 &&
+                sc->d_out_f32 != 0u && sc->down_in_q != 0u && sc->down_in_scale_f32 != 0u &&
+                step->intermediate_size > 0) {
+                const char* asym = NULL;
+                if (cg_runtime_select_variant(ctx, "act_silu", step->n_tokens, step->intermediate_size, step->intermediate_size, &asym) < 0) return -1;
+                CgArgs_act_silu asl;
+                memset(&asl, 0, sizeof(asl));
+@@BIND_ACT_SILU@@
+                rc = cg_launch_act_silu(ctx, asym, (uint32_t)step->n_tokens, 1u, 1u, 0u, stream, &asl);
+                if (rc != 0) return rc;
+            }
+#endif
+        }
+#endif
+    }
+    /* Down-projection: h_out = eff_mix * (W_down @ down_in) + h_mid (writes opposite ping/pong buffer). */
+    if (w->w_down.data_ptr != 0u || w->w_down.codec_id != 0u) {
+#if CG_PIPE_HAS_UE8M7_TO_ROW
+        if (step->chain_ue8m7_bridge != 0 && (w->w_ffn.data_ptr != 0u || w->w_ffn.codec_id != 0u) && cg_runtime_has_role(ctx, "ue8m7_to_row") == 1) {
+            rc = cg_pipe_run_ue8m7_to_row(
+                ctx, h_alt_q, h_alt_sc,
+                sc->down_in_q, sc->down_in_scale_f32, sc->act_sum_i32,
+                step->n_tokens, step->intermediate_size, stream
+            );
+            if (rc != 0) return rc;
+        }
+#endif
+        if (sc->down_in_q == 0u || sc->down_in_scale_f32 == 0u || sc->down_in_q == h_alt_q) return -1;
+#if CG_PIPE_HAS_PROJ || CG_PIPE_HAS_PROJ_DECODE || CG_PIPE_HAS_PROJ_DP4A || CG_PIPE_HAS_PROJ_S8 || CG_PIPE_HAS_PROJ_FP4_OMMA || CG_PIPE_HAS_PROJ_FP4_TCGEN05 || CG_PIPE_HAS_PROJ_SPLITK
+        rc = cg_pipe_run_proj_desc(ctx, sc, step, sc->down_in_q, sc->down_in_scale_f32,
+                                   &w->w_down, h_alt_q, h_alt_sc, h_mid_q, h_mid_sc,
+                                   step->hidden_size, step->intermediate_size, eff_mix, stream);
+        if (rc != 0) return rc;
+#endif
+    }
+    (void)ctx; (void)stream;
+    return 0;
+}
+#endif
+
+int32_t cg_exec_layer_decode(
+    const CgRuntimeCtx* ctx, const CgLayerWeights* w, const CgKvView* kv,
+    const CgLayerScratch* sc, const CgStepDesc* step, void* stream
+) {
+    if (cg_pipe_validate_exec_args(ctx, w, kv, sc, step) != 0) return -1;
+    CgLiveGpuProfile prof;
+    if (cg_runtime_get_profile(ctx, &prof) != 0) return -1;
+#if CG_PIPE_HAS_ATTN_DECODE
+    int32_t rc = cg_pipe_run_pre_attn(ctx, w, kv, sc, step, 1, stream);
+    if (rc != 0) return rc;
+    const char* sym = NULL;
+    if (cg_runtime_select_variant(ctx, "attn_decode", step->n_tokens, step->n_q_heads, step->seq_len, &sym) < 0) return -1;
+    int32_t b_sz = (step->batch_size > 0) ? step->batch_size : 1;
+    int32_t ptok = (kv->page_tokens > 0) ? kv->page_tokens : 32;
+#if CG_PIPE_HAS_ATTN_SPLITKV
+    int32_t n_sp = (step->split_kv > 0) ? step->split_kv : cg_plan_split_kv_c(b_sz, step->n_q_heads, step->seq_len, prof.sm_count, 2, 32, ptok);
+    int32_t p_max = (step->seq_len + ptok - 1) / ptok;
+    int32_t ssz = ((p_max + n_sp - 1) / n_sp) * ptok;
+    uint32_t gy = (uint32_t)n_sp;
+    uint32_t gz = (uint32_t)b_sz;
+#else
+    (void)prof;
+    (void)ptok;
+    (void)b_sz;
+    uint32_t gy = 1u;
+    uint32_t gz = 1u;
+#endif
+#if CG_PIPE_ATTN_DECODE_IS_MLA
+    if (sc->q_nope_i8 == 0u || sc->q_nope_sc == 0u || sc->q_rope_i8 == 0u || sc->q_rope_sc == 0u ||
+        kv->c_kv_i8 == 0u || kv->c_kv_sc == 0u || kv->k_rope_i8 == 0u || kv->k_rope_sc == 0u) {
+        cg_runtime_set_last_error("cg_exec_layer_decode: MLA attn_decode requires non-NULL q_nope/q_rope/c_kv/k_rope buffers");
+        return CG_ERR_INVALID_ARG;
+    }
+#endif
+    {
+        CgArgs_attn_decode aa;
+        memset(&aa, 0, sizeof(aa));
+@@BIND_ATTN_DECODE@@
+        rc = cg_launch_attn_decode(ctx, sym, (uint32_t)step->n_q_heads, gy, gz, 0u, stream, &aa);
+        if (rc != 0) return rc;
+    }
+#if CG_PIPE_HAS_ATTN_SPLITKV
+    if (sc->part_o == 0u || sc->part_m == 0u || sc->part_l == 0u) return -1;
+    char red_sym[256];
+    int rn = snprintf(red_sym, sizeof(red_sym), "%s_reduce", sym);
+    if (rn <= 0 || (size_t)rn >= sizeof(red_sym) || cg_runtime_role_owns_symbol(ctx, "attn_decode", red_sym) != 1) return -1;
+    CgArgs_attn_decode_reduce ra;
+    memset(&ra, 0, sizeof(ra));
+    ra.part_o = sc->part_o;
+    ra.part_m = sc->part_m;
+    ra.part_l = sc->part_l;
+#if CG_PIPE_ATTN_RED_I8
+    if (sc->pong_q == 0u || sc->pong_scales == 0u) return -1;
+    ra.d_out_q = sc->pong_q;
+    ra.d_out_scales = sc->pong_scales;
+#else
+    if (sc->d_out_f32 == 0u) return -1;
+    ra.d_out = sc->d_out_f32;
+#endif
+    ra.n_q_heads = step->n_q_heads;
+    ra.n_splits = n_sp;
+    rc = cg_launch_attn_decode_reduce(ctx, red_sym, (uint32_t)step->n_q_heads, (uint32_t)b_sz, stream, &ra);
+    if (rc != 0) return rc;
+#endif
+    return cg_pipe_run_post_attn(ctx, w, sc, step, CG_PIPE_ATTN_DECODE_I8, stream);
+#else
+    (void)prof;
+    (void)stream;
+    return -1;
+#endif
+}
+
+static int32_t cg_pipe_end_capture_or_abort(
+    CgRuntimeCtx* ctx, void* stream, int32_t exec_rc, CgGraphExec** out_exec
+) {
+    if (exec_rc != 0) {
+        CgGraphExec* partial = NULL;
+        if (cg_runtime_graph_end_capture(ctx, stream, &partial) == 0 && partial != NULL) {
+            (void)cg_runtime_graph_destroy(ctx, partial);
+        }
+        return exec_rc;
+    }
+    if (cg_runtime_graph_end_capture(ctx, stream, out_exec) != 0 || *out_exec == NULL) {
+        *out_exec = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+#define CG_DEFINE_CAPTURE_LAYER_FN(fn_name, exec_fn) \
+int32_t fn_name( \
+    CgRuntimeCtx* ctx, const CgLayerWeights* w, const CgKvView* kv, \
+    const CgLayerScratch* sc, const CgStepDesc* step, void* stream, \
+    CgGraphExec** out_exec \
+) { \
+    if (out_exec != NULL) *out_exec = NULL; \
+    if (ctx == NULL || w == NULL || kv == NULL || sc == NULL || step == NULL || \
+        stream == NULL || out_exec == NULL) { \
+        return -1; \
+    } \
+    if (cg_runtime_graph_begin_capture(ctx, stream) != 0) return -1; \
+    return cg_pipe_end_capture_or_abort(ctx, stream, exec_fn(ctx, w, kv, sc, step, stream), out_exec); \
+}
+
+#define CG_DEFINE_CAPTURE_DESC_FN(fn_name, desc_type, exec_fn) \
+int32_t fn_name( \
+    CgRuntimeCtx* ctx, const desc_type* desc, void* stream, CgGraphExec** out_exec \
+) { \
+    if (out_exec != NULL) *out_exec = NULL; \
+    if (ctx == NULL || desc == NULL || stream == NULL || out_exec == NULL) return -1; \
+    if (cg_runtime_graph_begin_capture(ctx, stream) != 0) return -1; \
+    return cg_pipe_end_capture_or_abort(ctx, stream, exec_fn(ctx, desc, stream), out_exec); \
+}
+
+CG_DEFINE_CAPTURE_LAYER_FN(cg_exec_layer_decode_capture_graph, cg_exec_layer_decode)
+
+static int32_t cg_pipe_end_update_or_abort(
+    CgRuntimeCtx* ctx, CgGraphExec* exec, void* stream,
+    int32_t exec_rc, int32_t* out_reinstantiated
+) {
+    if (exec_rc != 0) {
+        CgGraph* partial = NULL;
+        if (cg_runtime_graph_end_capture_raw(ctx, stream, &partial) == 0 && partial != NULL) {
+            (void)cg_runtime_graph_raw_destroy(ctx, partial);
+        }
+        return exec_rc;
+    }
+    return cg_runtime_graph_update_from_capture(ctx, exec, stream, out_reinstantiated);
+}
+
+#define CG_DEFINE_UPDATE_LAYER_FN(fn_name, exec_fn) \
+int32_t fn_name( \
+    CgRuntimeCtx* ctx, CgGraphExec* exec, \
+    const CgLayerWeights* w, const CgKvView* kv, \
+    const CgLayerScratch* sc, const CgStepDesc* step, \
+    void* stream, int32_t* out_reinstantiated \
+) { \
+    if (out_reinstantiated != NULL) *out_reinstantiated = 0; \
+    if (ctx == NULL || exec == NULL || w == NULL || kv == NULL || sc == NULL || \
+        step == NULL || stream == NULL || out_reinstantiated == NULL) { \
+        return -1; \
+    } \
+    if (cg_runtime_graph_begin_capture(ctx, stream) != 0) return -1; \
+    return cg_pipe_end_update_or_abort(ctx, exec, stream, exec_fn(ctx, w, kv, sc, step, stream), out_reinstantiated); \
+}
+
+#define CG_DEFINE_UPDATE_DESC_FN(fn_name, desc_type, exec_fn) \
+int32_t fn_name( \
+    CgRuntimeCtx* ctx, CgGraphExec* exec, \
+    const desc_type* desc, void* stream, int32_t* out_reinstantiated \
+) { \
+    if (out_reinstantiated != NULL) *out_reinstantiated = 0; \
+    if (ctx == NULL || exec == NULL || desc == NULL || \
+        stream == NULL || out_reinstantiated == NULL) { \
+        return -1; \
+    } \
+    if (cg_runtime_graph_begin_capture(ctx, stream) != 0) return -1; \
+    return cg_pipe_end_update_or_abort(ctx, exec, stream, exec_fn(ctx, desc, stream), out_reinstantiated); \
+}
+
+CG_DEFINE_UPDATE_LAYER_FN(cg_exec_layer_decode_update_graph, cg_exec_layer_decode)
+
+#if CG_PIPE_HAS_L2_GRAPH_WHILE
+static int32_t cg_pipe_select_l2_while_sym(
+    const CgRuntimeCtx* ctx, const CgL2WhileDesc* desc, const char** out_step_sym
+);
+static int32_t cg_pipe_resolve_l2_while_syms(
+    const CgRuntimeCtx* ctx, const CgL2WhileDesc* desc,
+    const char** out_step_sym, char* out_ctrl_sym, size_t ctrl_cap
+);
+static int32_t cg_pipe_finish_while_subgraph(
+    CgRuntimeCtx* ctx, const CgL2WhileDesc* while_desc, const char* ctrl_sym,
+    void* stream, int32_t exec_rc, CgGraphExec** out_exec
+) {
+    CgGraph* body_g = NULL;
+    if (cg_runtime_graph_end_capture_raw(ctx, stream, &body_g) != 0 || body_g == NULL) {
+        return (exec_rc != 0) ? exec_rc : -1;
+    }
+    if (exec_rc != 0) {
+        (void)cg_runtime_graph_raw_destroy(ctx, body_g);
+        return exec_rc;
+    }
+    uint64_t st_p = while_desc->state_ptr;
+    uint64_t handle_slot = 0u;
+    void* ctrl_params[] = { &st_p, &handle_slot };
+    int32_t rc = cg_runtime_graph_while_build_subgraph(
+        ctx, body_g, "l2_graph_while", ctrl_sym, ctrl_params, 1, 1u, out_exec
+    );
+    (void)cg_runtime_graph_raw_destroy(ctx, body_g);
+    return rc;
+}
+#define CG_RUN_WHILE_BODY(ctx, stream, while_desc, call_expr, out_exec) do { \
+    const char* step_sym = NULL; \
+    char ctrl_sym[256]; \
+    if (cg_pipe_resolve_l2_while_syms((ctx), (while_desc), &step_sym, ctrl_sym, sizeof(ctrl_sym)) != 0) return -1; \
+    if (cg_runtime_graph_begin_capture((ctx), (stream)) != 0) return -1; \
+    int32_t exec_rc = (call_expr); \
+    if (exec_rc == 0) exec_rc = cg_exec_l2_while_step((ctx), (while_desc), (stream)); \
+    return cg_pipe_finish_while_subgraph((ctx), (while_desc), ctrl_sym, (stream), exec_rc, (out_exec)); \
+} while (0)
+#endif
+
+#if CG_PIPE_HAS_L2_GRAPH_WHILE
+#define CG_DEFINE_WHILE_DESC_FN(fn_name, desc_type, exec_fn) \
+int32_t fn_name( \
+    CgRuntimeCtx* ctx, const desc_type* desc, \
+    const CgL2WhileDesc* while_desc, void* stream, CgGraphExec** out_exec \
+) { \
+    if (out_exec != NULL) *out_exec = NULL; \
+    if (ctx == NULL || desc == NULL || while_desc == NULL || stream == NULL || out_exec == NULL) { \
+        return -1; \
+    } \
+    CG_RUN_WHILE_BODY(ctx, stream, while_desc, exec_fn(ctx, desc, stream), out_exec); \
+}
+#else
+#define CG_DEFINE_WHILE_DESC_FN(fn_name, desc_type, exec_fn) \
+int32_t fn_name( \
+    CgRuntimeCtx* ctx, const desc_type* desc, \
+    const CgL2WhileDesc* while_desc, void* stream, CgGraphExec** out_exec \
+) { \
+    if (out_exec != NULL) *out_exec = NULL; \
+    (void)ctx; (void)desc; (void)while_desc; (void)stream; \
+    return -1; \
+}
+#endif
+
+int32_t cg_exec_layer_decode_while_build_graph(
+    CgRuntimeCtx* ctx,
+    const CgLayerWeights* w, const CgKvView* kv,
+    const CgLayerScratch* sc, const CgStepDesc* step,
+    const CgL2WhileDesc* while_desc, void* stream,
+    CgGraphExec** out_exec
+) {
+    if (out_exec != NULL) *out_exec = NULL;
+    if (ctx == NULL || w == NULL || kv == NULL || sc == NULL || step == NULL ||
+        while_desc == NULL || stream == NULL || out_exec == NULL) {
+        return -1;
+    }
+#if CG_PIPE_HAS_L2_GRAPH_WHILE
+    CG_RUN_WHILE_BODY(ctx, stream, while_desc, cg_exec_layer_decode(ctx, w, kv, sc, step, stream), out_exec);
+#else
+    (void)ctx; (void)w; (void)kv; (void)sc; (void)step; (void)while_desc; (void)stream;
+    return -1;
+#endif
+}
+
+int32_t cg_exec_layer_prefill(
+    const CgRuntimeCtx* ctx, const CgLayerWeights* w, const CgKvView* kv,
+    const CgLayerScratch* sc, const CgStepDesc* step, void* stream
+) {
+    if (cg_pipe_validate_exec_args(ctx, w, kv, sc, step) != 0) return -1;
+#if CG_PIPE_HAS_ATTN_PREFILL || CG_PIPE_HAS_ATTN_PREFILL_DP4A
+    int32_t rc = cg_pipe_run_pre_attn(ctx, w, kv, sc, step, 1, stream);
+    if (rc != 0) return rc;
+    const char* sym = NULL;
+    int32_t th = 128, mc = 1, mr = 128, sm_b = 0;
+#if CG_PIPE_HAS_ATTN_PREFILL
+    if (cg_runtime_select_variant(ctx, "attn_prefill", step->n_tokens, step->n_kv_heads, step->seq_len, &sym) >= 0 && sym != NULL) {
+        (void)cg_runtime_symbol_launch_info(ctx, sym, &th, &mc, &mr, &sm_b);
+        uint32_t q_cta = (uint32_t)((th >= 32) ? ((th / 32) * 4) : 4);
+        CgArgs_attn_prefill pa;
+        memset(&pa, 0, sizeof(pa));
+@@BIND_ATTN_PREFILL@@
+        rc = cg_launch_attn_prefill(ctx, sym, ((uint32_t)step->n_tokens + q_cta - 1u) / q_cta, (uint32_t)step->n_kv_heads, 1u, 0u, stream, &pa);
+        if (rc != 0) return rc;
+        return cg_pipe_run_post_attn(ctx, w, sc, step, CG_PIPE_ATTN_PREFILL_I8, stream);
+    }
+#endif
+#if CG_PIPE_HAS_ATTN_PREFILL_DP4A
+    if (cg_runtime_select_variant(ctx, "attn_prefill_dp4a", step->n_tokens, step->n_kv_heads, step->seq_len, &sym) >= 0 && sym != NULL) {
+        (void)cg_runtime_symbol_launch_info(ctx, sym, &th, &mc, &mr, &sm_b);
+        uint32_t w_cta = (uint32_t)((th >= 32) ? (th / 32) : 1);
+        CgArgs_attn_prefill_dp4a pa;
+        memset(&pa, 0, sizeof(pa));
+@@BIND_ATTN_PREFILL_DP4A@@
+        rc = cg_launch_attn_prefill_dp4a(ctx, sym, ((uint32_t)step->n_tokens + w_cta - 1u) / w_cta, (uint32_t)step->n_q_heads, 1u, 0u, stream, &pa);
+        if (rc != 0) return rc;
+        return cg_pipe_run_post_attn(ctx, w, sc, step, CG_PIPE_ATTN_PREFILL_DP4A_I8, stream);
+    }
+#endif
+    return -1;
+#else
+    (void)stream;
+    return -1;
+#endif
+}
+
+int32_t cg_exec_layer_verify(
+    const CgRuntimeCtx* ctx, const CgLayerWeights* w, const CgKvView* kv,
+    const CgLayerScratch* sc, const CgStepDesc* step, void* stream
+) {
+    if (cg_pipe_validate_exec_args(ctx, w, kv, sc, step) != 0) return -1;
+#if CG_PIPE_HAS_ATTN_VERIFY
+#if CG_PIPE_ATTN_VERIFY_NEEDS_F32
+    if (sc->d_out_f32 == 0u) return -1;
+#endif
+    int32_t rc = cg_pipe_run_pre_attn(ctx, w, kv, sc, step, 0, stream);
+    if (rc != 0) return rc;
+    const char* sym = NULL;
+    if (cg_runtime_select_variant(ctx, "attn_verify", step->n_tokens, step->n_kv_heads, step->seq_len, &sym) < 0 || sym == NULL) return -1;
+    int32_t n_sp = (step->split_kv > 0) ? step->split_kv : 1;
+    CgArgs_attn_verify va;
+    memset(&va, 0, sizeof(va));
+@@BIND_ATTN_VERIFY@@
+#if CG_PIPE_ATTN_VERIFY_QHEAD_GRID
+    return cg_launch_attn_verify(ctx, sym, (uint32_t)step->n_q_heads, (uint32_t)n_sp, (uint32_t)step->n_tokens, 0u, stream, &va);
+#else
+    return cg_launch_attn_verify(ctx, sym, (uint32_t)step->n_kv_heads, (uint32_t)n_sp, 1u, 0u, stream, &va);
+#endif
+#else
+    (void)stream;
+    return -1;
+#endif
+}
+
+int32_t cg_exec_layer_moe(const CgRuntimeCtx* ctx, const CgMoeExecDesc* desc, void* stream) {
+    if (ctx == NULL || desc == NULL || desc->n_tokens <= 0 || desc->top_k <= 0) return -1;
+#if CG_PIPE_HAS_MOE_ROUTE || CG_PIPE_HAS_MOE_ROUTER_LAST_CTA || CG_PIPE_HAS_MOE_GEMM_RES
+    int32_t rc = 0;
+#if CG_PIPE_HAS_MOE_ROUTE
+    if (desc->router_logits != 0u) {
+        const char* rsym = NULL;
+        if (cg_runtime_select_variant(ctx, "moe_route", desc->n_tokens, desc->n_experts, desc->top_k, &rsym) < 0 || rsym == NULL) return -1;
+        CgArgs_moe_route mr;
+        memset(&mr, 0, sizeof(mr));
+@@BIND_MOE_ROUTE@@
+        rc = cg_launch_moe_route(ctx, rsym, (uint32_t)desc->n_tokens, 1u, 1u, 0u, stream, &mr);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_MOE_ROUTER_LAST_CTA
+    if (desc->router_x_f32 != 0u && desc->w_router != 0u && desc->router_done_ctr != 0u && desc->n_experts > 0) {
+        const char* lsym = NULL;
+        if (cg_runtime_select_variant(ctx, "moe_router_last_cta", desc->n_tokens, desc->n_experts, desc->k_dim, &lsym) < 0 || lsym == NULL) return -1;
+        CgArgs_moe_router_last_cta mrl;
+        memset(&mrl, 0, sizeof(mrl));
+@@BIND_MOE_ROUTER_LAST_CTA@@
+        rc = cg_launch_moe_router_last_cta(ctx, lsym, (uint32_t)desc->n_experts, 1u, 1u, 0u, stream, &mrl);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_MOE_GEMM_RES
+    if (desc->w_experts_i8 != 0u) {
+        int32_t n_slots = desc->n_tokens * desc->top_k;
+        const char* gsym = NULL;
+        if (cg_runtime_select_variant(ctx, "moe_gemm_res", n_slots, desc->n_dim, desc->k_dim, &gsym) < 0 || gsym == NULL) return -1;
+        CgArgs_moe_gemm_res mg;
+        memset(&mg, 0, sizeof(mg));
+@@BIND_MOE_GEMM_RES@@
+        uint32_t gx = (uint32_t)((desc->n_dim + 63) / 64);
+        uint32_t gy = (uint32_t)((n_slots + 15) / 16);
+        rc = cg_launch_moe_gemm_res(ctx, gsym, gx > 0u ? gx : 1u, gy > 0u ? gy : 1u, 1u, 0u, stream, &mg);
+        if (rc != 0) return rc;
+    }
+#endif
+    return rc;
+#else
+    (void)stream;
+    return -1;
+#endif
+}
+
+int32_t cg_exec_layer_gdn(const CgRuntimeCtx* ctx, const CgGdnExecDesc* desc, void* stream) {
+    if (ctx == NULL || desc == NULL || desc->n_heads <= 0 || desc->head_dim <= 0) return -1;
+#if CG_PIPE_HAS_RECUR_CONV1D || CG_PIPE_HAS_RECUR_DECODE || CG_PIPE_HAS_RECUR_WY_CHUNK || CG_PIPE_HAS_RECUR_ROLLBACK
+    int32_t rc = 0;
+#if CG_PIPE_HAS_RECUR_CONV1D
+    if (desc->x_in != 0u && desc->w_conv != 0u && desc->n_rows > 0) {
+        const char* csym = NULL;
+        if (cg_runtime_select_variant(ctx, "recur_conv1d_silu", desc->n_rows, desc->d_dim, desc->k_conv, &csym) < 0 || csym == NULL) return -1;
+        CgArgs_recur_conv1d_silu rc1;
+        memset(&rc1, 0, sizeof(rc1));
+@@BIND_RECUR_CONV1D@@
+        rc = cg_launch_recur_conv1d_silu(ctx, csym, (uint32_t)desc->n_rows, 1u, 1u, 0u, stream, &rc1);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_RECUR_DECODE
+    if (desc->state_s != 0u && desc->out_y != 0u) {
+        const char* dsym = NULL;
+        if (cg_runtime_select_variant(ctx, "recur_decode", 1, desc->n_heads, desc->head_dim, &dsym) < 0 || dsym == NULL) return -1;
+        CgArgs_recur_decode rd;
+        memset(&rd, 0, sizeof(rd));
+@@BIND_RECUR_DECODE@@
+        rc = cg_launch_recur_decode(ctx, dsym, (uint32_t)desc->n_heads, 1u, 1u, 0u, stream, &rd);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_RECUR_WY_CHUNK
+    if (desc->wy_inv_out != 0u && desc->wy_u_out != 0u && desc->k_in != 0u && desc->beta_in != 0u && desc->v_in != 0u && desc->n_chunks > 0) {
+        const char* wsym = NULL;
+        if (cg_runtime_select_variant(ctx, "recur_wy_chunk", desc->n_chunks, desc->head_dim, desc->dim_v > 0 ? desc->dim_v : desc->head_dim, &wsym) < 0 || wsym == NULL) return -1;
+        CgArgs_recur_wy_chunk wy;
+        memset(&wy, 0, sizeof(wy));
+@@BIND_RECUR_WY_CHUNK@@
+        uint32_t wy_gy = (uint32_t)(desc->split_dv > 0 ? desc->split_dv : 1);
+        rc = cg_launch_recur_wy_chunk(ctx, wsym, (uint32_t)desc->n_chunks, wy_gy, 1u, 0u, stream, &wy);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_RECUR_ROLLBACK
+    if (desc->rb_state_tmp != 0u && desc->state_s != 0u && desc->out_y != 0u && desc->n_rows > 0) {
+        const char* rbsym = NULL;
+        if (cg_runtime_select_variant(ctx, "recur_rollback", desc->n_rows, desc->n_heads, desc->head_dim, &rbsym) < 0 || rbsym == NULL) return -1;
+        CgArgs_recur_rollback rb;
+        memset(&rb, 0, sizeof(rb));
+@@BIND_RECUR_ROLLBACK@@
+        uint32_t rb_gy = (uint32_t)((desc->head_dim * 8 + 63) / 64);
+        rc = cg_launch_recur_rollback(ctx, rbsym, (uint32_t)desc->n_heads, rb_gy > 0u ? rb_gy : 1u, 1u, 0u, stream, &rb);
+        if (rc != 0) return rc;
+    }
+#endif
+    return rc;
+#else
+    (void)stream;
+    return -1;
+#endif
+}
+
+int32_t cg_exec_vision_block(const CgRuntimeCtx* ctx, const CgVisionExecDesc* desc, void* stream) {
+    if (ctx == NULL || desc == NULL || desc->n_imgs <= 0 || desc->total_tokens <= 0) return -1;
+#if CG_PIPE_HAS_VIS_PATCH || CG_PIPE_HAS_VIS_MROPE || CG_PIPE_HAS_VIS_MERGE || CG_PIPE_HAS_VIS_LAYERNORM || CG_PIPE_HAS_VIS_FLASH_BIDIR
+    int32_t rc = 0;
+#if CG_PIPE_HAS_VIS_PATCH
+    if (desc->src_pixels != 0u && desc->patch_weight != 0u && desc->patch_tokens != 0u) {
+        const char* psym = NULL;
+        if (cg_runtime_select_variant(ctx, "vision_patch_embed", desc->total_tokens, desc->d_out, desc->c_in, &psym) < 0 || psym == NULL) return -1;
+        CgArgs_vision_patch_embed vp;
+        memset(&vp, 0, sizeof(vp));
+@@BIND_VIS_PATCH@@
+        rc = cg_launch_vision_patch_embed(ctx, psym, (uint32_t)desc->total_tokens, 1u, 1u, 0u, stream, &vp);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_VIS_MROPE
+    if (desc->patch_tokens != 0u && desc->mrope_tokens != 0u && desc->n_heads > 0) {
+        const char* msym = NULL;
+        if (cg_runtime_select_variant(ctx, "vision_mrope_2d", desc->total_tokens, desc->n_heads, desc->head_dim, &msym) < 0 || msym == NULL) return -1;
+        CgArgs_vision_mrope_2d vm;
+        memset(&vm, 0, sizeof(vm));
+@@BIND_VIS_MROPE@@
+        rc = cg_launch_vision_mrope_2d(ctx, msym, (uint32_t)desc->total_tokens, (uint32_t)desc->n_heads, 1u, 0u, stream, &vm);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_VIS_LAYERNORM
+    if (desc->ln_gamma != 0u && desc->ln_beta != 0u && desc->ln_out_q != 0u && desc->ln_out_scale != 0u &&
+        (desc->mrope_tokens != 0u || desc->patch_tokens != 0u)) {
+        const char* lnsym = NULL;
+        if (cg_runtime_select_variant(ctx, "vision_layernorm", desc->total_tokens, desc->d_out, desc->d_out, &lnsym) < 0 || lnsym == NULL) return -1;
+        CgArgs_vision_layernorm vln;
+        memset(&vln, 0, sizeof(vln));
+@@BIND_VIS_LAYERNORM@@
+        rc = cg_launch_vision_layernorm(ctx, lnsym, (uint32_t)desc->total_tokens, 1u, 1u, 0u, stream, &vln);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_VIS_FLASH_BIDIR
+    if (desc->fb_q_i8 != 0u && desc->fb_k_i8 != 0u && desc->fb_v_i8 != 0u && desc->fb_out_f32 != 0u &&
+        desc->n_heads > 0 && desc->head_dim > 0) {
+        int32_t msq = (desc->max_seq_q > 0) ? desc->max_seq_q : desc->total_tokens;
+        int32_t nkv = (desc->n_kv_heads > 0) ? desc->n_kv_heads : desc->n_heads;
+        const char* fbsym = NULL;
+        if (cg_runtime_select_variant(ctx, "vision_flash_bidir", msq, desc->n_heads, desc->head_dim, &fbsym) < 0 || fbsym == NULL) return -1;
+        CgArgs_vision_flash_bidir vfb;
+        memset(&vfb, 0, sizeof(vfb));
+@@BIND_VIS_FLASH_BIDIR@@
+        uint32_t fb_gx = (uint32_t)((msq + 3) / 4);
+        rc = cg_launch_vision_flash_bidir(ctx, fbsym, fb_gx > 0u ? fb_gx : 1u, (uint32_t)nkv, (uint32_t)desc->n_imgs, 0u, stream, &vfb);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_VIS_MERGE
+    if (desc->out_merged != 0u && desc->total_merged_tokens > 0) {
+        const char* ssym = NULL;
+        if (cg_runtime_select_variant(ctx, "vision_spatial_merge", desc->total_merged_tokens, desc->d_out, 1, &ssym) < 0 || ssym == NULL) return -1;
+        CgArgs_vision_spatial_merge vs;
+        memset(&vs, 0, sizeof(vs));
+@@BIND_VIS_MERGE@@
+        rc = cg_launch_vision_spatial_merge(ctx, ssym, (uint32_t)desc->total_merged_tokens, 1u, 1u, 0u, stream, &vs);
+        if (rc != 0) return rc;
+    }
+#endif
+    return rc;
+#else
+    (void)stream;
+    return -1;
+#endif
+}
+
+int32_t cg_exec_train_step(const CgRuntimeCtx* ctx, const CgTrainExecDesc* desc, void* stream) {
+    if (ctx == NULL || desc == NULL) return -1;
+#if CG_PIPE_HAS_TRAIN_CE_BWD || CG_PIPE_HAS_TRAIN_GRAD_CLIP || CG_PIPE_HAS_TRAIN_FLASH_ATTN_BWD || CG_PIPE_HAS_TRAIN_RMSNORM_BWD || CG_PIPE_HAS_TRAIN_ACT_BWD || CG_PIPE_HAS_TRAIN_OPT_8BIT
+    int32_t rc = 0;
+#if CG_PIPE_HAS_TRAIN_CE_BWD
+    if (desc->logits != 0u && desc->targets != 0u && desc->dlogits != 0u && desc->n_rows > 0) {
+        const char* csym = NULL;
+        if (cg_runtime_select_variant(ctx, "train_ce_bwd", desc->n_rows, desc->vocab_size, 1, &csym) < 0 || csym == NULL) return -1;
+        CgArgs_train_ce_bwd ce;
+        memset(&ce, 0, sizeof(ce));
+@@BIND_TRAIN_CE_BWD@@
+        rc = cg_launch_train_ce_bwd(ctx, csym, (uint32_t)desc->n_rows, 1u, 1u, 0u, stream, &ce);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_TRAIN_FLASH_ATTN_BWD
+    if (desc->fa_q != 0u && desc->fa_k != 0u && desc->fa_v != 0u && desc->fa_o != 0u &&
+        desc->fa_do != 0u && desc->fa_lse != 0u && desc->fa_dk != 0u && desc->fa_dv != 0u &&
+        desc->fa_batch > 0 && desc->fa_n_q_heads > 0 && desc->fa_n_kv_heads > 0 &&
+        desc->fa_seq_len > 0 && desc->fa_head_dim > 0) {
+        const char* fsym = NULL;
+        if (cg_runtime_select_variant(ctx, "train_flash_attn_bwd", desc->fa_seq_len, desc->fa_head_dim, desc->fa_n_kv_heads, &fsym) < 0 || fsym == NULL) return -1;
+        int fa_th = 128, fa_mc = 1, fa_mr = 0, fa_sm = 0;
+        (void)cg_runtime_symbol_launch_info(ctx, fsym, &fa_th, &fa_mc, &fa_mr, &fa_sm);
+        CgArgs_train_flash_attn_bwd fa;
+        memset(&fa, 0, sizeof(fa));
+@@BIND_TRAIN_FLASH_ATTN_BWD@@
+        uint32_t fa_tk = (fa_th == 256) ? 32u : 16u;
+        uint32_t fa_gx = ((uint32_t)desc->fa_seq_len + fa_tk - 1u) / fa_tk;
+        uint32_t fa_gy = (uint32_t)(desc->fa_batch * desc->fa_n_kv_heads);
+        rc = cg_launch_train_flash_attn_bwd(ctx, fsym, fa_gx, fa_gy, 1u, 0u, stream, &fa);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_TRAIN_RMSNORM_BWD
+    if (desc->rn_dy != 0u && desc->rn_x != 0u && desc->rn_gamma != 0u && desc->rn_rstd != 0u &&
+        desc->rn_dx != 0u && desc->rn_dg_part != 0u && desc->rn_n_rows > 0 && desc->rn_dim > 0) {
+        const char* rsym = NULL;
+        if (cg_runtime_select_variant(ctx, "train_rmsnorm_bwd", desc->rn_n_rows, desc->rn_dim, 1, &rsym) < 0 || rsym == NULL) return -1;
+        int32_t r_th = 128;
+        (void)cg_runtime_symbol_launch_info(ctx, rsym, &r_th, NULL, NULL, NULL);
+        int32_t r_warps = (r_th >= 32) ? (r_th / 32) : 1;
+        CgArgs_train_rmsnorm_bwd rn;
+        memset(&rn, 0, sizeof(rn));
+@@BIND_TRAIN_RMSNORM_BWD@@
+        rc = cg_launch_train_rmsnorm_bwd(ctx, rsym, (uint32_t)((desc->rn_n_rows + r_warps - 1) / r_warps), 1u, 1u, 0u, stream, &rn);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_TRAIN_ACT_BWD
+    if (desc->act_dy != 0u && desc->act_gate != 0u && desc->act_up != 0u &&
+        desc->act_dgate != 0u && desc->act_dup != 0u && desc->act_n_elems > 0) {
+        const char* asym = NULL;
+        if (cg_runtime_select_variant(ctx, "train_act_bwd", desc->act_n_elems, 1, 1, &asym) < 0 || asym == NULL) return -1;
+        int32_t a_th = 128;
+        (void)cg_runtime_symbol_launch_info(ctx, asym, &a_th, NULL, NULL, NULL);
+        if (a_th <= 0) a_th = 128;
+        CgArgs_train_act_bwd ab;
+        memset(&ab, 0, sizeof(ab));
+@@BIND_TRAIN_ACT_BWD@@
+        rc = cg_launch_train_act_bwd(ctx, asym, (uint32_t)((desc->act_n_elems + a_th - 1) / a_th), 1u, 1u, 0u, stream, &ab);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_TRAIN_GRAD_CLIP
+    if ((desc->grad_buf != 0u || desc->dlogits != 0u) && desc->part_sq != 0u && desc->n_grad_parts > 0) {
+        const char* gsym = NULL;
+        if (cg_runtime_select_variant(ctx, "train_grad_norm_clip", desc->n_grad_parts, desc->n_grad_elems, 1, &gsym) < 0 || gsym == NULL) return -1;
+        CgArgs_train_grad_norm_clip gc;
+        memset(&gc, 0, sizeof(gc));
+@@BIND_TRAIN_GRAD_CLIP@@
+        rc = cg_launch_train_grad_norm_clip(ctx, gsym, (uint32_t)desc->n_grad_parts, 1u, 1u, 0u, stream, &gc);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_TRAIN_OPT_8BIT
+    if (desc->opt_w != 0u && desc->opt_m_q != 0u && desc->opt_m_sc != 0u &&
+        desc->opt_v_q != 0u && desc->opt_v_sc != 0u && desc->opt_g != 0u && desc->opt_n_elems > 0) {
+        const char* osym = NULL;
+        if (cg_runtime_select_variant(ctx, "train_opt_8bit", desc->opt_n_elems, 1, 1, &osym) < 0 || osym == NULL) return -1;
+        int32_t o_th = 128;
+        (void)cg_runtime_symbol_launch_info(ctx, osym, &o_th, NULL, NULL, NULL);
+        if (o_th <= 0) o_th = 128;
+        CgArgs_train_opt_8bit op;
+        memset(&op, 0, sizeof(op));
+@@BIND_TRAIN_OPT_8BIT@@
+        rc = cg_launch_train_opt_8bit(ctx, osym, (uint32_t)((desc->opt_n_elems + o_th - 1) / o_th), 1u, 1u, 0u, stream, &op);
+        if (rc != 0) return rc;
+    }
+#endif
+    return rc;
+#else
+    (void)stream;
+    return -1;
+#endif
+}
+
+int32_t cg_exec_frontier_layer(const CgRuntimeCtx* ctx, const CgFrontierExecDesc* desc, void* stream) {
+    if (ctx == NULL || desc == NULL || desc->n_tokens <= 0) return -1;
+#if CG_PIPE_HAS_ENGRAM || CG_PIPE_HAS_DSA_INDEXER || CG_PIPE_HAS_DSA_SPARSE || CG_PIPE_HAS_KDA_DECODE || CG_PIPE_HAS_GATED_ATTN || CG_PIPE_HAS_MHC_SINKHORN || CG_PIPE_HAS_ATTN_RES || CG_PIPE_HAS_MOE_ZERO_EXPERT || CG_PIPE_HAS_MTP_FUSE
+    int32_t rc = 0;
+#if CG_PIPE_HAS_ENGRAM
+    if (desc->token_ids != 0u && desc->engram_table != 0u && desc->engram_out_h != 0u && desc->d_dim > 0) {
+        const char* esym = NULL;
+        if (cg_runtime_select_variant(ctx, "engram_lookup_gate", desc->n_tokens, desc->d_dim, desc->table_slots, &esym) < 0 || esym == NULL) return -1;
+        CgArgs_engram_lookup_gate ea;
+        memset(&ea, 0, sizeof(ea));
+@@BIND_ENGRAM@@
+        rc = cg_launch_engram_lookup_gate(ctx, esym, (uint32_t)desc->n_tokens, 1u, 1u, 0u, stream, &ea);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_DSA_INDEXER
+    if (desc->q_idx_i8 != 0u && desc->k_idx_i8 != 0u && desc->idx_scores != 0u && desc->topk_idx != 0u && desc->seq_len > 0) {
+        const char* isym = NULL;
+        if (cg_runtime_select_variant(ctx, "dsa_indexer", desc->n_tokens, desc->seq_len, desc->idx_dim, &isym) < 0 || isym == NULL) return -1;
+        CgArgs_dsa_indexer ia;
+        memset(&ia, 0, sizeof(ia));
+@@BIND_DSA_INDEXER@@
+        rc = cg_launch_dsa_indexer(ctx, isym, (uint32_t)desc->n_tokens, 1u, 1u, 0u, stream, &ia);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_DSA_SPARSE
+    if (desc->q_i8 != 0u && desc->k_i8 != 0u && desc->v_i8 != 0u && desc->topk_idx != 0u && desc->attn_out != 0u && desc->n_q_heads > 0) {
+        const char* ssym = NULL;
+        if (cg_runtime_select_variant(ctx, "dsa_sparse_attn", desc->n_tokens, desc->n_q_heads, desc->head_dim, &ssym) < 0 || ssym == NULL) return -1;
+        CgArgs_dsa_sparse_attn sa;
+        memset(&sa, 0, sizeof(sa));
+@@BIND_DSA_SPARSE@@
+        rc = cg_launch_dsa_sparse_attn(ctx, ssym, (uint32_t)desc->n_q_heads, (uint32_t)desc->n_tokens, 1u, 0u, stream, &sa);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_KDA_DECODE
+    if (desc->kda_state_s != 0u && desc->kda_out_y != 0u && desc->kda_heads > 0 && desc->kda_dim > 0) {
+        const char* ksym = NULL;
+        if (cg_runtime_select_variant(ctx, "recur_kda_decode", 1, desc->kda_heads, desc->kda_dim, &ksym) < 0 || ksym == NULL) return -1;
+        int32_t kth = 64;
+        (void)cg_runtime_symbol_launch_info(ctx, ksym, &kth, NULL, NULL, NULL);
+        if (kth <= 0) kth = 64;
+        CgArgs_recur_kda_decode ka;
+        memset(&ka, 0, sizeof(ka));
+@@BIND_KDA_DECODE@@
+        rc = cg_launch_recur_kda_decode(ctx, ksym, (uint32_t)desc->kda_heads, (uint32_t)((desc->kda_dim + kth - 1) / kth), 1u, 0u, stream, &ka);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_GATED_ATTN
+    if (desc->attn_out != 0u && desc->gate_logits != 0u && desc->gated_out != 0u && desc->d_dim > 0) {
+        const char* gsym = NULL;
+        if (cg_runtime_select_variant(ctx, "gated_attn_sigmoid", desc->n_tokens, desc->d_dim, desc->d_dim, &gsym) < 0 || gsym == NULL) return -1;
+        CgArgs_gated_attn_sigmoid ga;
+        memset(&ga, 0, sizeof(ga));
+@@BIND_GATED_ATTN@@
+        rc = cg_launch_gated_attn_sigmoid(ctx, gsym, (uint32_t)desc->n_tokens, 1u, 1u, 0u, stream, &ga);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_MHC_SINKHORN
+    if (desc->mhc_x_streams != 0u && desc->mhc_h_pre != 0u && desc->mhc_h_res != 0u && desc->d_dim > 0 && desc->n_streams > 0) {
+        const char* msym = NULL;
+        if (cg_runtime_select_variant(ctx, "mhc_sinkhorn_mix", desc->n_tokens, desc->d_dim, desc->n_streams, &msym) < 0 || msym == NULL) return -1;
+        CgArgs_mhc_sinkhorn_mix ma;
+        memset(&ma, 0, sizeof(ma));
+@@BIND_MHC_SINKHORN@@
+        rc = cg_launch_mhc_sinkhorn_mix(ctx, msym, (uint32_t)desc->n_tokens, 1u, 1u, 0u, stream, &ma);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_ATTN_RES
+    if (desc->attn_res_v_blocks != 0u && desc->attn_res_w_query != 0u && desc->attn_res_out_h != 0u && desc->n_blocks > 0 && desc->d_dim > 0) {
+        const char* asym = NULL;
+        if (cg_runtime_select_variant(ctx, "attn_res_depth", desc->n_tokens, desc->d_dim, desc->n_blocks, &asym) < 0 || asym == NULL) return -1;
+        CgArgs_attn_res_depth ar;
+        memset(&ar, 0, sizeof(ar));
+@@BIND_ATTN_RES@@
+        rc = cg_launch_attn_res_depth(ctx, asym, (uint32_t)desc->n_tokens, 1u, 1u, 0u, stream, &ar);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_MOE_ZERO_EXPERT
+    if (desc->router_logits != 0u && desc->moe_out_ids != 0u && desc->moe_out_weights != 0u && desc->n_total_experts > 0) {
+        const char* rsym = NULL;
+        if (cg_runtime_select_variant(ctx, "moe_zero_expert_route", desc->n_tokens, desc->n_total_experts, 1, &rsym) < 0 || rsym == NULL) return -1;
+        int32_t rth = 128;
+        (void)cg_runtime_symbol_launch_info(ctx, rsym, &rth, NULL, NULL, NULL);
+        int32_t rw = (rth >= 32) ? (rth / 32) : 1;
+        CgArgs_moe_zero_expert_route mz;
+        memset(&mz, 0, sizeof(mz));
+@@BIND_MOE_ZERO_EXPERT@@
+        rc = cg_launch_moe_zero_expert_route(ctx, rsym, (uint32_t)((desc->n_tokens + rw - 1) / rw), 1u, 1u, 0u, stream, &mz);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_MTP_FUSE
+    if (desc->mtp_h_prev != 0u && desc->mtp_emb_next != 0u && desc->mtp_out != 0u && desc->d_dim > 0) {
+        const char* tsym = NULL;
+        if (cg_runtime_select_variant(ctx, "mtp_fuse_hidden_embed", desc->n_tokens, desc->d_dim, desc->d_dim, &tsym) < 0 || tsym == NULL) return -1;
+        CgArgs_mtp_fuse_hidden_embed mt;
+        memset(&mt, 0, sizeof(mt));
+@@BIND_MTP_FUSE@@
+        rc = cg_launch_mtp_fuse_hidden_embed(ctx, tsym, (uint32_t)desc->n_tokens, 1u, 1u, 0u, stream, &mt);
+        if (rc != 0) return rc;
+    }
+#endif
+    return rc;
+#else
+    (void)stream;
+    return -1;
+#endif
+}
+
+int32_t cg_exec_diffusion_block_step(const CgRuntimeCtx* ctx, const CgDiffusionExecDesc* desc, void* stream) {
+    if (ctx == NULL || desc == NULL || desc->batch_size <= 0 || desc->block_len <= 0) return -1;
+#if CG_PIPE_HAS_ATTN_BIDIR || CG_PIPE_HAS_DIFF_UNMASK
+    int32_t rc = 0;
+#if CG_PIPE_HAS_ATTN_BIDIR
+    if (desc->q_i8 != 0u && desc->k_i8 != 0u && desc->v_i8 != 0u && desc->attn_out != 0u && desc->n_q_heads > 0) {
+        const char* bsym = NULL;
+        if (cg_runtime_select_variant(ctx, "attn_prefill_bidir", desc->batch_size * desc->block_len, desc->n_q_heads, desc->head_dim, &bsym) < 0 || bsym == NULL) return -1;
+        CgArgs_attn_prefill_bidir ba;
+        memset(&ba, 0, sizeof(ba));
+@@BIND_ATTN_BIDIR@@
+        rc = cg_launch_attn_prefill_bidir(ctx, bsym, (uint32_t)desc->n_q_heads, (uint32_t)desc->batch_size, 1u, 0u, stream, &ba);
+        if (rc != 0) return rc;
+    }
+#endif
+#if CG_PIPE_HAS_DIFF_UNMASK
+    if (desc->logits != 0u && desc->token_ids != 0u && desc->vocab_size > 0) {
+        const char* usym = NULL;
+        if (cg_runtime_select_variant(ctx, "diffusion_unmask_step", desc->batch_size, desc->vocab_size, desc->block_len, &usym) < 0 || usym == NULL) return -1;
+        CgArgs_diffusion_unmask_step ua;
+        memset(&ua, 0, sizeof(ua));
+@@BIND_DIFF_UNMASK@@
+        rc = cg_launch_diffusion_unmask_step(ctx, usym, (uint32_t)desc->batch_size, 1u, 1u, 0u, stream, &ua);
+        if (rc != 0) return rc;
+    }
+#endif
+    return rc;
+#else
+    (void)stream;
+    return -1;
+#endif
+}
+
+#if CG_PIPE_HAS_L2_GRAPH_WHILE
+static int32_t cg_pipe_select_l2_while_sym(
+    const CgRuntimeCtx* ctx, const CgL2WhileDesc* desc, const char** out_step_sym
+) {
+    if (ctx == NULL || desc == NULL || out_step_sym == NULL) return -1;
+    if (desc->state_ptr == 0u || desc->ring_out_ptr == 0u || desc->ring_cap <= 0) return -1;
+    if (cg_runtime_has_role(ctx, "l2_graph_while") != 1) return -1;
+    if (cg_runtime_select_variant(ctx, "l2_graph_while", 1, 1, 1, out_step_sym) < 0 || *out_step_sym == NULL) {
+        return -1;
+    }
+    return 0;
+}
+
+static int32_t cg_pipe_resolve_l2_while_syms(
+    const CgRuntimeCtx* ctx, const CgL2WhileDesc* desc,
+    const char** out_step_sym, char* out_ctrl_sym, size_t ctrl_cap
+) {
+    if (cg_pipe_select_l2_while_sym(ctx, desc, out_step_sym) != 0) return -1;
+    int cn = snprintf(out_ctrl_sym, ctrl_cap, "%s_ctrl", *out_step_sym);
+    if (cn <= 0 || (size_t)cn >= ctrl_cap ||
+        cg_runtime_role_owns_symbol(ctx, "l2_graph_while", out_ctrl_sym) != 1) {
+        return -1;
+    }
+    return 0;
+}
+#endif
+
+int32_t cg_exec_l2_while_build_graph(
+    CgRuntimeCtx* ctx, const CgL2WhileDesc* desc, CgGraphExec** out_exec
+) {
+    if (out_exec != NULL) *out_exec = NULL;
+    if (out_exec == NULL) return -1;
+#if CG_PIPE_HAS_L2_GRAPH_WHILE
+    const char* step_sym = NULL;
+    char ctrl_sym[256];
+    if (cg_pipe_resolve_l2_while_syms(ctx, desc, &step_sym, ctrl_sym, sizeof(ctrl_sym)) != 0) {
+        return -1;
+    }
+    uint64_t st_p = desc->state_ptr;
+    uint64_t ring_p = desc->ring_out_ptr;
+    uint64_t dm_p = desc->d_m_ptr;
+    int32_t rcap = desc->ring_cap;
+    void* step_params[] = { &st_p, &ring_p, &dm_p, &rcap };
+    uint64_t handle_slot = 0u;
+    void* ctrl_params[] = { &st_p, &handle_slot };
+    return cg_runtime_graph_while_build(
+        ctx, "l2_graph_while", step_sym, step_params,
+        "l2_graph_while", ctrl_sym, ctrl_params, 1, 1u, out_exec
+    );
+#else
+    (void)ctx; (void)desc;
+    return -1;
+#endif
+}
+
+int32_t cg_exec_l2_while_step(
+    const CgRuntimeCtx* ctx, const CgL2WhileDesc* desc, void* stream
+) {
+#if CG_PIPE_HAS_L2_GRAPH_WHILE
+    const char* step_sym = NULL;
+    if (cg_pipe_select_l2_while_sym(ctx, desc, &step_sym) != 0) return -1;
+    CgArgs_l2_graph_while la;
+    memset(&la, 0, sizeof(la));
+@@BIND_L2_GRAPH_WHILE@@
+    return cg_launch_l2_graph_while(ctx, step_sym, 1u, 1u, 1u, 0u, stream, &la);
+#else
+    (void)ctx; (void)desc; (void)stream;
+    return -1;
+#endif
+}
+
+int32_t cg_exec_l2_sublayer_ffn(
+    const CgRuntimeCtx* ctx, const CgL2SublayerDesc* desc, void* stream
+) {
+    if (ctx == NULL || desc == NULL) return -1;
+    if (desc->m_dim <= 0 || desc->hidden_dim <= 0 || desc->inter_dim <= 0) return -1;
+    if (desc->x_q == 0u || (desc->x_scale == 0u && desc->x_scales == 0u) ||
+        desc->w_gate_q == 0u || desc->w_gate_scale == 0u ||
+        desc->w_up_q == 0u || desc->w_up_scale == 0u ||
+        desc->mid_q == 0u || desc->mid_scales == 0u ||
+        desc->w_down_q == 0u || desc->w_down_scale == 0u ||
+        desc->gamma == 0u || desc->out_q == 0u) {
+        return -1;
+    }
+    if (desc->res_io == 0u && (desc->res_q_io == 0u || desc->res_scales_io == 0u)) return -1;
+    if (desc->out_scale == 0u && desc->out_scales == 0u) return -1;
+#if CG_PIPE_HAS_L2_GATE_UP_ACT && CG_PIPE_HAS_L2_DOWN_RESADD_NORM
+#if CG_PIPE_L2_DOWN_I8
+    if (desc->mid_scales == 0u || desc->res_q_io == 0u || desc->res_scales_io == 0u ||
+        (desc->out_scale == 0u && desc->out_scales == 0u)) return -1;
+#else
+    if (desc->mid_scale_f32 == 0u || desc->res_io == 0u || desc->out_scale == 0u) return -1;
+#endif
+    if (cg_runtime_has_role(ctx, "l2_gate_up_act") != 1 ||
+        cg_runtime_has_role(ctx, "l2_down_resadd_norm") != 1) {
+        return -1;
+    }
+    const char* gu_sym = NULL;
+    if (cg_runtime_select_variant(ctx, "l2_gate_up_act", desc->m_dim, desc->inter_dim, desc->hidden_dim, &gu_sym) < 0 ||
+        gu_sym == NULL) {
+        return -1;
+    }
+    CgArgs_l2_gate_up_act gu;
+    memset(&gu, 0, sizeof(gu));
+@@BIND_L2_GATE_UP_ACT@@
+    uint32_t gu_gx = (uint32_t)((desc->inter_dim + 127) / 128);
+    uint32_t gu_gy = (uint32_t)((desc->m_dim + 3) / 4);
+    int32_t rc = cg_launch_l2_gate_up_act(ctx, gu_sym, gu_gx, gu_gy, 1u, 0u, stream, &gu);
+    if (rc != 0) return rc;
+
+    const char* dn_sym = NULL;
+    if (cg_runtime_select_variant(ctx, "l2_down_resadd_norm", desc->m_dim, desc->hidden_dim, desc->inter_dim, &dn_sym) < 0 ||
+        dn_sym == NULL) {
+        return -1;
+    }
+    CgArgs_l2_down_resadd_norm dn;
+    memset(&dn, 0, sizeof(dn));
+@@BIND_L2_DOWN_RESADD_NORM@@
+    return cg_launch_l2_down_resadd_norm(ctx, dn_sym, (uint32_t)desc->m_dim, 1u, 1u, 0u, stream, &dn);
+#else
+    (void)stream;
+    return -1;
+#endif
+}
+
+int32_t cg_exec_autonomous_ring_poll(
+    const CgRuntimeCtx* ctx, const CgAutonomousRingDesc* desc, void* stream
+) {
+    if (ctx == NULL || desc == NULL) return -1;
+    if (desc->hdr == 0u || desc->cmd_ring == 0u || desc->d_out_cmd == 0u ||
+        desc->d_m_ptr == 0u || desc->d_fault_out == 0u || desc->d_exec_flag == 0u) return -1;
+#if CG_PIPE_HAS_RING_POLL_CTRL
+    if (cg_runtime_has_role(ctx, "ring_poll_ctrl") != 1) return -1;
+    const char* sym = NULL;
+    if (cg_runtime_select_variant(ctx, "ring_poll_ctrl", 1, 1, 1, &sym) < 0 || sym == NULL) return -1;
+    CgArgs_ring_poll_ctrl rp;
+    memset(&rp, 0, sizeof(rp));
+@@BIND_RING_POLL_CTRL@@
+    return cg_launch_ring_poll_ctrl(ctx, sym, 1u, 1u, 1u, 0u, stream, &rp);
+#else
+    (void)stream;
+    return -1;
+#endif
+}
+
+int32_t cg_exec_autonomous_ring_commit(
+    const CgRuntimeCtx* ctx, const CgAutonomousRingDesc* desc, void* stream
+) {
+    if (ctx == NULL || desc == NULL) return -1;
+    if (desc->hdr == 0u || desc->resp_ring == 0u) return -1;
+#if CG_PIPE_HAS_RING_COMMIT_CTRL
+    if (cg_runtime_has_role(ctx, "ring_commit_ctrl") != 1) return -1;
+    const char* sym = NULL;
+    if (cg_runtime_select_variant(ctx, "ring_commit_ctrl", 1, 1, 1, &sym) < 0 || sym == NULL) return -1;
+    CgArgs_ring_commit_ctrl rc_a;
+    memset(&rc_a, 0, sizeof(rc_a));
+@@BIND_RING_COMMIT_CTRL@@
+    return cg_launch_ring_commit_ctrl(ctx, sym, 1u, 1u, 1u, 0u, stream, &rc_a);
+#else
+    (void)stream;
+    return -1;
+#endif
+}
+
+int32_t cg_exec_autonomous_ring_moe_stream(
+    const CgRuntimeCtx* ctx, const CgAutonomousRingDesc* desc, void* stream
+) {
+    if (ctx == NULL || desc == NULL) return -1;
+    if (desc->ring_desc == 0u || desc->vram_mailbox == 0u || desc->x_i8 == 0u ||
+        desc->w_ring_i8 == 0u || desc->slot_experts == 0u || desc->slot_to_ring == 0u ||
+        desc->task_resident == 0u || desc->scale_a == 0u || desc->w_scales == 0u ||
+        desc->route_weights == 0u || desc->out_slots == 0u || desc->d_task_to_pos == 0u ||
+        desc->n_slots <= 0 || desc->n_dim <= 0 || desc->k_dim <= 0 || desc->ring_depth <= 0) return -1;
+#if CG_PIPE_HAS_MOE_VRAM_RING
+    if (cg_runtime_has_role(ctx, "moe_vram_ring_stream") != 1) return -1;
+    const char* sym = NULL;
+    if (cg_runtime_select_variant(ctx, "moe_vram_ring_stream", desc->n_slots, desc->n_dim, desc->k_dim, &sym) < 0 || sym == NULL) return -1;
+    CgArgs_moe_vram_ring_stream ms;
+    memset(&ms, 0, sizeof(ms));
+@@BIND_MOE_VRAM_RING@@
+    uint32_t gx = (uint32_t)(((uint64_t)(uint32_t)desc->n_dim + 31u) / 32u);
+    uint32_t gy = (uint32_t)desc->ring_depth;
+    return cg_launch_moe_vram_ring_stream(ctx, sym, gx, gy, 1u, 0u, stream, &ms);
+#else
+    (void)stream;
+    return -1;
+#endif
+}
+
+int32_t cg_exec_autonomous_ring_step(
+    const CgRuntimeCtx* ctx, const CgAutonomousRingDesc* desc, void* stream
+) {
+    if (ctx == NULL || desc == NULL) return -1;
+    int32_t rc = cg_exec_autonomous_ring_poll(ctx, desc, stream);
+    if (rc != 0) return rc;
+    if (desc->ring_desc != 0u && desc->vram_mailbox != 0u && desc->w_ring_i8 != 0u) {
+        rc = cg_exec_autonomous_ring_moe_stream(ctx, desc, stream);
+        if (rc != 0) return rc;
+    }
+    return cg_exec_autonomous_ring_commit(ctx, desc, stream);
+}
+
+CG_DEFINE_CAPTURE_DESC_FN(cg_exec_autonomous_ring_poll_capture_graph, CgAutonomousRingDesc, cg_exec_autonomous_ring_poll)
+CG_DEFINE_UPDATE_DESC_FN(cg_exec_autonomous_ring_poll_update_graph, CgAutonomousRingDesc, cg_exec_autonomous_ring_poll)
+CG_DEFINE_CAPTURE_DESC_FN(cg_exec_autonomous_ring_commit_capture_graph, CgAutonomousRingDesc, cg_exec_autonomous_ring_commit)
+CG_DEFINE_UPDATE_DESC_FN(cg_exec_autonomous_ring_commit_update_graph, CgAutonomousRingDesc, cg_exec_autonomous_ring_commit)
+CG_DEFINE_CAPTURE_DESC_FN(cg_exec_autonomous_ring_moe_stream_capture_graph, CgAutonomousRingDesc, cg_exec_autonomous_ring_moe_stream)
+CG_DEFINE_UPDATE_DESC_FN(cg_exec_autonomous_ring_moe_stream_update_graph, CgAutonomousRingDesc, cg_exec_autonomous_ring_moe_stream)
+CG_DEFINE_CAPTURE_DESC_FN(cg_exec_autonomous_ring_step_capture_graph, CgAutonomousRingDesc, cg_exec_autonomous_ring_step)
+CG_DEFINE_UPDATE_DESC_FN(cg_exec_autonomous_ring_step_update_graph, CgAutonomousRingDesc, cg_exec_autonomous_ring_step)
+CG_DEFINE_WHILE_DESC_FN(cg_exec_autonomous_ring_while_build_graph, CgAutonomousRingDesc, cg_exec_autonomous_ring_step)
+CG_DEFINE_WHILE_DESC_FN(cg_exec_diffusion_while_build_graph, CgDiffusionExecDesc, cg_exec_diffusion_block_step)
+
+CG_DEFINE_CAPTURE_LAYER_FN(cg_exec_layer_prefill_capture_graph, cg_exec_layer_prefill)
+CG_DEFINE_UPDATE_LAYER_FN(cg_exec_layer_prefill_update_graph, cg_exec_layer_prefill)
+CG_DEFINE_CAPTURE_LAYER_FN(cg_exec_layer_verify_capture_graph, cg_exec_layer_verify)
+CG_DEFINE_UPDATE_LAYER_FN(cg_exec_layer_verify_update_graph, cg_exec_layer_verify)
+CG_DEFINE_CAPTURE_DESC_FN(cg_exec_layer_moe_capture_graph, CgMoeExecDesc, cg_exec_layer_moe)
+CG_DEFINE_UPDATE_DESC_FN(cg_exec_layer_moe_update_graph, CgMoeExecDesc, cg_exec_layer_moe)
+CG_DEFINE_CAPTURE_DESC_FN(cg_exec_layer_gdn_capture_graph, CgGdnExecDesc, cg_exec_layer_gdn)
+CG_DEFINE_UPDATE_DESC_FN(cg_exec_layer_gdn_update_graph, CgGdnExecDesc, cg_exec_layer_gdn)
+CG_DEFINE_CAPTURE_DESC_FN(cg_exec_vision_block_capture_graph, CgVisionExecDesc, cg_exec_vision_block)
+CG_DEFINE_UPDATE_DESC_FN(cg_exec_vision_block_update_graph, CgVisionExecDesc, cg_exec_vision_block)
+CG_DEFINE_CAPTURE_DESC_FN(cg_exec_train_step_capture_graph, CgTrainExecDesc, cg_exec_train_step)
+CG_DEFINE_UPDATE_DESC_FN(cg_exec_train_step_update_graph, CgTrainExecDesc, cg_exec_train_step)
+CG_DEFINE_CAPTURE_DESC_FN(cg_exec_frontier_layer_capture_graph, CgFrontierExecDesc, cg_exec_frontier_layer)
+CG_DEFINE_UPDATE_DESC_FN(cg_exec_frontier_layer_update_graph, CgFrontierExecDesc, cg_exec_frontier_layer)
+CG_DEFINE_CAPTURE_DESC_FN(cg_exec_diffusion_block_step_capture_graph, CgDiffusionExecDesc, cg_exec_diffusion_block_step)
+CG_DEFINE_UPDATE_DESC_FN(cg_exec_diffusion_block_step_update_graph, CgDiffusionExecDesc, cg_exec_diffusion_block_step)
+CG_DEFINE_CAPTURE_DESC_FN(cg_exec_l2_sublayer_ffn_capture_graph, CgL2SublayerDesc, cg_exec_l2_sublayer_ffn)
+CG_DEFINE_UPDATE_DESC_FN(cg_exec_l2_sublayer_ffn_update_graph, CgL2SublayerDesc, cg_exec_l2_sublayer_ffn)
+
+#define CG_RUN_OPTIONAL_LAYER_EXEC(ctx, desc, stream, ran, exec_fn) do { \
+    if ((desc)->layer_w != 0u && (desc)->kv != 0u && (desc)->sc != 0u && (desc)->step != 0u) { \
+        int32_t lrc = exec_fn( \
+            (ctx), (const CgLayerWeights*)(uintptr_t)(desc)->layer_w, \
+            (const CgKvView*)(uintptr_t)(desc)->kv, \
+            (const CgLayerScratch*)(uintptr_t)(desc)->sc, \
+            (const CgStepDesc*)(uintptr_t)(desc)->step, (stream) \
+        ); \
+        if (lrc != 0) return lrc; \
+        (ran) = 1; \
+    } \
+} while (0)
+
+int32_t cg_exec_token_step(
+    const CgRuntimeCtx* ctx, const CgTokenStepDesc* desc, void* stream
+) {
+    if (ctx == NULL || desc == NULL) return -1;
+    int32_t ran = 0;
+#if CG_PIPE_HAS_EMBED_LOOKUP
+    if (desc->token_ids != 0u && desc->table_bytes != 0u) {
+        if (desc->embed_y_out == 0u || desc->embed_y_scales == 0u ||
+            desc->n_tokens <= 0 || desc->vocab_size <= 0 || desc->d_dim <= 0) {
+            return -1;
+        }
+        if (cg_runtime_has_role(ctx, "embed_lookup") != 1) return -1;
+        const char* esym = NULL;
+        if (cg_runtime_select_variant(ctx, "embed_lookup", desc->n_tokens, desc->d_dim, desc->vocab_size, &esym) < 0 || esym == NULL) {
+            return -1;
+        }
+        CgArgs_embed_lookup el;
+        memset(&el, 0, sizeof(el));
+@@BIND_EMBED_LOOKUP@@
+        int32_t rc = cg_launch_embed_lookup(ctx, esym, (uint32_t)desc->n_tokens, 1u, 1u, 0u, stream, &el);
+        if (rc != 0) return rc;
+        ran = 1;
+    }
+#endif
+    CG_RUN_OPTIONAL_LAYER_EXEC(ctx, desc, stream, ran, cg_exec_layer_decode);
+#if CG_PIPE_HAS_LM_HEAD_SCREEN
+    if (desc->lm_w_q_u4 != 0u) {
+        if (desc->lm_w_scales_f16 == 0u || desc->lm_w_row_bound == 0u ||
+            desc->lm_x_q_u4 == 0u || desc->lm_x_scales == 0u ||
+            desc->lm_seed_best_ptr == 0u || desc->lm_out_cta_val == 0u ||
+            desc->lm_out_cta_idx == 0u || desc->vocab_size <= 0 || desc->lm_k_dim <= 0) {
+            return -1;
+        }
+        if (cg_runtime_has_role(ctx, "lm_head_screen") != 1) return -1;
+        const char* lsym = NULL;
+        if (cg_runtime_select_variant(ctx, "lm_head_screen", 1, desc->vocab_size, desc->lm_k_dim, &lsym) < 0 || lsym == NULL) {
+            return -1;
+        }
+        uint32_t lm_gx = (desc->lm_grid_x > 0)
+            ? (uint32_t)desc->lm_grid_x
+            : (uint32_t)((desc->vocab_size + 63) / 64);
+        if (lm_gx == 0u) lm_gx = 1u;
+        CgArgs_lm_head_screen lm;
+        memset(&lm, 0, sizeof(lm));
+@@BIND_LM_HEAD_SCREEN@@
+        int32_t rc = cg_launch_lm_head_screen(ctx, lsym, lm_gx, 1u, 1u, 0u, stream, &lm);
+        if (rc != 0) return rc;
+        ran = 1;
+    }
+#endif
+#if CG_PIPE_HAS_GPU_SAMPLE
+    if (desc->logits != 0u && desc->out_token_ids != 0u) {
+        if (desc->n_batch <= 0 || desc->vocab_size <= 0) return -1;
+        if (cg_runtime_has_role(ctx, "gpu_sample") != 1) return -1;
+        const char* ssym = NULL;
+        if (cg_runtime_select_variant(ctx, "gpu_sample", desc->n_batch, desc->vocab_size, 1, &ssym) < 0 || ssym == NULL) {
+            return -1;
+        }
+        CgArgs_gpu_sample sp;
+        memset(&sp, 0, sizeof(sp));
+@@BIND_GPU_SAMPLE@@
+        int32_t rc = cg_launch_gpu_sample(ctx, ssym, (uint32_t)desc->n_batch, 1u, 1u, 0u, stream, &sp);
+        if (rc != 0) return rc;
+        ran = 1;
+    }
+#endif
+    (void)stream;
+    return ran ? 0 : -1;
+}
+
+CG_DEFINE_CAPTURE_DESC_FN(cg_exec_token_step_capture_graph, CgTokenStepDesc, cg_exec_token_step)
+CG_DEFINE_UPDATE_DESC_FN(cg_exec_token_step_update_graph, CgTokenStepDesc, cg_exec_token_step)
+
+int32_t cg_exec_token_step_while_build_graph(
+    CgRuntimeCtx* ctx, const CgTokenStepDesc* desc,
+    const CgL2WhileDesc* while_desc, void* stream, CgGraphExec** out_exec
+) {
+    if (out_exec != NULL) *out_exec = NULL;
+    if (ctx == NULL || desc == NULL || while_desc == NULL || stream == NULL || out_exec == NULL) {
+        return -1;
+    }
+#if CG_PIPE_HAS_L2_GRAPH_WHILE
+    CG_RUN_WHILE_BODY(ctx, stream, while_desc, cg_exec_token_step(ctx, desc, stream), out_exec);
+#else
+    (void)ctx; (void)desc; (void)while_desc; (void)stream;
+    return -1;
+#endif
+}
+
+int32_t cg_exec_spec_step(
+    const CgRuntimeCtx* ctx, const CgSpecExecDesc* desc, void* stream
+) {
+    if (ctx == NULL || desc == NULL) return -1;
+    int32_t ran = 0;
+#if CG_PIPE_HAS_RETRIEVE_2STAGE
+    if (desc->q_sign != 0u && desc->k_b1 != 0u) {
+        if (desc->q_i8 == 0u || desc->k_hi4 == 0u ||
+            desc->out_page_ids == 0u || desc->out_n_selected == 0u ||
+            desc->n_kv_heads <= 0 || desc->n_pages <= 0 ||
+            desc->page_tokens <= 0 || desc->head_dim <= 0) {
+            return -1;
+        }
+        if (cg_runtime_has_role(ctx, "retrieve_2stage") != 1) return -1;
+        const char* rsym = NULL;
+        if (cg_runtime_select_variant(ctx, "retrieve_2stage", desc->n_pages, desc->n_kv_heads, desc->head_dim, &rsym) < 0 || rsym == NULL) {
+            return -1;
+        }
+        CgArgs_retrieve_2stage r2s;
+        memset(&r2s, 0, sizeof(r2s));
+@@BIND_RETRIEVE_2STAGE@@
+        int32_t rc = cg_launch_retrieve_2stage(ctx, rsym, (uint32_t)desc->n_kv_heads, 1u, 1u, 0u, stream, &r2s);
+        if (rc != 0) return rc;
+        ran = 1;
+    }
+#endif
+    CG_RUN_OPTIONAL_LAYER_EXEC(ctx, desc, stream, ran, cg_exec_layer_verify);
+#if CG_PIPE_HAS_ATTN_VERIFY_IMMA
+    if (desc->layer_w == 0u && desc->kv != 0u && desc->sc != 0u && desc->step != 0u) {
+        const CgKvView* kv = (const CgKvView*)(uintptr_t)desc->kv;
+        const CgLayerScratch* sc = (const CgLayerScratch*)(uintptr_t)desc->sc;
+        const CgStepDesc* step = (const CgStepDesc*)(uintptr_t)desc->step;
+        if (sc->q_q == 0u || step->n_tokens <= 0 ||
+            step->n_q_heads <= 0 || step->n_kv_heads <= 0 || step->seq_len <= 0) {
+            return -1;
+        }
+#if CG_PIPE_ATTN_VERIFY_IMMA_NEEDS_F32
+        if (sc->d_out_f32 == 0u) return -1;
+#endif
+#if CG_PIPE_ATTN_VERIFY_IMMA_NEEDS_I8
+        if (sc->pong_q == 0u || sc->pong_scales == 0u) return -1;
+#endif
+        if (cg_runtime_has_role(ctx, "attn_verify_imma") != 1) return -1;
+        const char* vsym = NULL;
+        if (cg_runtime_select_variant(ctx, "attn_verify_imma", step->n_tokens, step->n_kv_heads, step->seq_len, &vsym) < 0 || vsym == NULL) {
+            return -1;
+        }
+        CgArgs_attn_verify_imma avi;
+        memset(&avi, 0, sizeof(avi));
+@@BIND_ATTN_VERIFY_IMMA@@
+        uint32_t gqa = (uint32_t)(step->n_q_heads / step->n_kv_heads);
+        if (gqa == 0u) gqa = 1u;
+        uint32_t gz = (uint32_t)(((uint32_t)step->n_tokens * gqa + 15u) / 16u);
+        int32_t rc = cg_launch_attn_verify_imma(ctx, vsym, (uint32_t)step->n_kv_heads, 1u, gz > 0u ? gz : 1u, 0u, stream, &avi);
+        if (rc != 0) return rc;
+        ran = 1;
+    }
+#endif
+#if CG_PIPE_HAS_SPEC_ACCEPT_REJECT
+    if (desc->draft_token_ids != 0u && desc->target_token_ids != 0u) {
+        if (desc->out_token_ids == 0u || desc->d_m_ptr == 0u || desc->d_kv_pos == 0u ||
+            desc->d_gdn_rollback == 0u || desc->d_gdn_rollback_steps == 0u ||
+            desc->d_update_coarse_kv == 0u || desc->d_fault_code == 0u ||
+            desc->d_indexer_rollback_pos == 0u || desc->d_indexer_do_rollback == 0u ||
+            desc->d_b_in == 0u || desc->d_tree_m == 0u ||
+            desc->d_n_accepted == 0u || desc->d_n_emitted == 0u ||
+            desc->m_verify <= 0) {
+            return -1;
+        }
+        if (cg_runtime_has_role(ctx, "spec_accept_reject") != 1) return -1;
+        const char* ssym = NULL;
+        if (cg_runtime_select_variant(ctx, "spec_accept_reject", desc->m_verify, desc->vocab_size, 1, &ssym) < 0 || ssym == NULL) {
+            return -1;
+        }
+        CgArgs_spec_accept_reject sar;
+        memset(&sar, 0, sizeof(sar));
+@@BIND_SPEC_ACCEPT_REJECT@@
+        int32_t rc = cg_launch_spec_accept_reject(ctx, ssym, 1u, 1u, 1u, 0u, stream, &sar);
+        if (rc != 0) return rc;
+        ran = 1;
+    }
+#endif
+    (void)stream;
+    return ran ? 0 : -1;
+}
+
+CG_DEFINE_CAPTURE_DESC_FN(cg_exec_spec_step_capture_graph, CgSpecExecDesc, cg_exec_spec_step)
+CG_DEFINE_UPDATE_DESC_FN(cg_exec_spec_step_update_graph, CgSpecExecDesc, cg_exec_spec_step)
+CG_DEFINE_WHILE_DESC_FN(cg_exec_spec_step_while_build_graph, CgSpecExecDesc, cg_exec_spec_step)
+
+#if CG_PIPE_HAS_CODEC_ABI
+static int32_t cg_pipe_linear_validate(
+    const CgActDesc* x, const CgWeightDesc* w, const CgActDesc* res_opt, const CgActDesc* y,
+    uint32_t req_basis, uint32_t exp_x_dtype, uint32_t exp_y_dtype, uint32_t exp_res_dtype,
+    int32_t needs_x_sum, int32_t needs_w_scales, int32_t has_mix_scale, float mix_scale,
+    uint32_t req_aux_flags
+) {
+    if (w->basis_id != req_basis || x->basis_id != req_basis) {
+        cg_runtime_set_last_error("cg_linear_exec: basis_id mismatch for requested codec");
+        return CG_ERR_BASIS_MISMATCH;
+    }
+    if (x->dtype_id != exp_x_dtype || y->dtype_id != exp_y_dtype) {
+        cg_runtime_set_last_error("cg_linear_exec: activation input/output dtype_id mismatch");
+        return CG_ERR_DTYPE_MISMATCH;
+    }
+    if (!(mix_scale == mix_scale) || (mix_scale - mix_scale) != 0.0f) {
+        cg_runtime_set_last_error("cg_linear_exec: mix_scale must be finite");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (!has_mix_scale && !(mix_scale >= 0.999999f && mix_scale <= 1.000001f)) {
+        cg_runtime_set_last_error("cg_linear_exec: mix_scale != 1.0 unsupported for requested codec");
+        return CG_ERR_INVALID_ARG;
+    }
+    if ((req_aux_flags & 1u) != 0u && w->aux_ptr == 0u) {
+        cg_runtime_set_last_error("cg_linear_exec: codec requires non-NULL aux_ptr");
+        return CG_ERR_INVALID_ARG;
+    }
+    if ((req_aux_flags & 2u) != 0u && w->lut_ptr == 0u) {
+        cg_runtime_set_last_error("cg_linear_exec: codec requires non-NULL lut_ptr");
+        return CG_ERR_INVALID_ARG;
+    }
+    if ((req_aux_flags & 4u) != 0u &&
+        (w->k_split < 0 || w->k_split > w->k_cols || (w->k_split & 127) != 0)) {
+        cg_runtime_set_last_error("cg_linear_exec: invalid k_split (must satisfy 0 <= k_split <= k_cols and k_split % 128 == 0)");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (res_opt != NULL && res_opt->data_ptr != 0u) {
+        if (exp_res_dtype == 0u || res_opt->dtype_id != exp_res_dtype) {
+            cg_runtime_set_last_error("cg_linear_exec: residual dtype_id mismatch or unsupported");
+            return CG_ERR_DTYPE_MISMATCH;
+        }
+        if (exp_res_dtype == CG_DTYPE_I8_UE8M7 && res_opt->scales_ptr == 0u) {
+            cg_runtime_set_last_error("cg_linear_exec: residual scales_ptr is NULL");
+            return CG_ERR_INVALID_ARG;
+        }
+    }
+    if (exp_x_dtype != CG_DTYPE_FP32 && x->scales_ptr == 0u) {
+        cg_runtime_set_last_error("cg_linear_exec: x->scales_ptr is NULL");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (exp_y_dtype != CG_DTYPE_FP32 && y->scales_ptr == 0u) {
+        cg_runtime_set_last_error("cg_linear_exec: y->scales_ptr is NULL");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (needs_x_sum && x->row_sum_ptr == 0u) {
+        cg_runtime_set_last_error("cg_linear_exec: x->row_sum_ptr is NULL");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (needs_w_scales && w->scales_ptr == 0u) {
+        cg_runtime_set_last_error("cg_linear_exec: w->scales_ptr is NULL");
+        return CG_ERR_INVALID_ARG;
+    }
+    return CG_ERR_OK;
+}
+
+static void cg_pipe_linear_grid(
+    const CgRuntimeCtx* ctx, const char* role, const char* sym,
+    int32_t m_tokens, int32_t n_rows, int32_t is_decode, int32_t is_i8_out,
+    uint32_t* out_gx, uint32_t* out_gy
+) {
+    if (is_decode) {
+        if (is_i8_out) {
+            *out_gx = (uint32_t)((n_rows + 127) / 128);
+        } else {
+            int32_t th = 128;
+            (void)cg_runtime_symbol_launch_info(ctx, sym, &th, NULL, NULL, NULL);
+            int32_t warps = (th >= 32) ? (th / 32) : 1;
+            *out_gx = (uint32_t)((n_rows + warps - 1) / warps);
+        }
+        *out_gy = 1u;
+    } else {
+        int32_t bm = 0, bn = 0;
+        (void)cg_runtime_variant_tile(ctx, role, sym, &bm, &bn, NULL, NULL);
+        if (bm <= 0) bm = 64;
+        if (bn <= 0) bn = 64;
+        *out_gx = (uint32_t)((n_rows + bn - 1) / bn);
+        *out_gy = (uint32_t)((m_tokens + bm - 1) / bm);
+    }
+}
+
+@@CODEC_ABI_LINEAR_DISPATCH_HELPERS@@
+
+static int32_t cg_pipe_linear_run_bmf_nanoquant(
+    const CgRuntimeCtx* ctx, const CgActDesc* x, const CgWeightDesc* w,
+    const CgActDesc* res_opt, CgActDesc* y,
+    uint64_t scratch_ptr, uint64_t scratch_bytes, float mix_scale, void* stream
+) {
+    int32_t vrc = cg_pipe_linear_validate(
+        x, w, res_opt, y, CG_BASIS_NONE, CG_DTYPE_I8_ROW_F32, CG_DTYPE_I8_UE8M7, 0u, 0, 1, 0, mix_scale, 1u
+    );
+    if (vrc != CG_ERR_OK) return vrc;
+    if (w->aux_ptr == 0u || (w->k_cols & 31) != 0) {
+        cg_runtime_set_last_error("cg_linear_exec: BMF requires non-NULL aux_ptr (v_bits) and K % 32 == 0");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (cg_runtime_has_role(ctx, "bmf_bitpack_x") != 1 ||
+        cg_runtime_has_role(ctx, "bmf_bmma_gemm") != 1 ||
+        cg_runtime_has_role(ctx, "bmf_epi_ue8m7") != 1) {
+        cg_runtime_set_last_error("cg_linear_exec: BMF nanoquant roles not available on active rung");
+        return CG_ERR_UNSUPPORTED_SM;
+    }
+    int32_t tile_rows = (w->group_size > 0) ? w->group_size : 16;
+    int32_t def_rank = (w->codec_id == 158u) ? 1 : ((w->codec_id == 159u) ? 2 : ((w->codec_id == 160u) ? 4 : 8));
+    int32_t rank = (w->bmf_rank > 0) ? w->bmf_rank : def_rank;
+    int32_t k_words = w->k_cols >> 5;
+    int32_t k_words_pad = (k_words + 7) & ~7;
+    uint64_t xb_words = 0u, xb_bytes = 0u, yint_el = 0u, yint_bytes = 0u, req = 0u;
+    if (!cg_pipe_mul_u64((uint64_t)x->m_tokens, (uint64_t)k_words_pad * 8u, &xb_words) ||
+        !cg_pipe_mul_u64(xb_words, 4u, &xb_bytes) ||
+        !cg_pipe_align_up(xb_bytes, 256u, &xb_bytes) ||
+        !cg_pipe_mul_u64((uint64_t)x->m_tokens, (uint64_t)w->n_rows, &yint_el) ||
+        !cg_pipe_mul_u64(yint_el, 4u, &yint_bytes) ||
+        !cg_pipe_add_u64(xb_bytes, yint_bytes, &req)) {
+        cg_runtime_set_last_error("cg_linear_exec: BMF scratch overflow");
+        return CG_ERR_OVERFLOW;
+    }
+    if (scratch_ptr == 0u) {
+        cg_runtime_set_last_error("cg_linear_exec: NULL scratch_ptr for BMF nanoquant");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (scratch_bytes < req) {
+        cg_runtime_set_last_error("cg_linear_exec: scratch_bytes too small for BMF nanoquant");
+        return CG_ERR_SCRATCH_TOO_SMALL;
+    }
+    const char* s_pack = NULL;
+    const char* s_gemm = NULL;
+    const char* s_epi = NULL;
+    if (cg_runtime_select_variant(ctx, "bmf_bitpack_x", x->m_tokens, w->n_rows, w->k_cols, &s_pack) < 0 || s_pack == NULL ||
+        cg_runtime_select_variant(ctx, "bmf_bmma_gemm", x->m_tokens, w->n_rows, w->k_cols, &s_gemm) < 0 || s_gemm == NULL ||
+        cg_runtime_select_variant(ctx, "bmf_epi_ue8m7", x->m_tokens, w->n_rows, w->k_cols, &s_epi) < 0 || s_epi == NULL) {
+        cg_runtime_set_last_error("cg_linear_exec: failed to select BMF nanoquant kernel variants");
+        return CG_ERR_UNSUPPORTED_SM;
+    }
+    uint64_t x_data = x->data_ptr, x_scales = x->scales_ptr;
+    uint64_t u_bits = w->data_ptr, v_bits = w->aux_ptr, alpha_tiles = w->scales_ptr;
+    uint64_t x_bits = scratch_ptr, y_int = scratch_ptr + xb_bytes;
+    uint64_t y_q = y->data_ptr, y_sc = y->scales_ptr;
+    int32_t m_tok = x->m_tokens, n_out = w->n_rows, k_cols = w->k_cols;
+    void* kp_pack[] = { &x_data, &x_bits, &m_tok, &k_cols, &k_words_pad };
+    int32_t gpr = (k_words_pad + 3) >> 2;
+    uint32_t gx_pack = (uint32_t)(((int64_t)m_tok * (int64_t)gpr + 3) / 4);
+    if (cg_runtime_launch_role(ctx, "bmf_bitpack_x", s_pack, gx_pack, 1u, 1u, 0u, stream, kp_pack) != 0) {
+        cg_runtime_set_last_error("cg_linear_exec: bmf_bitpack_x launch failed");
+        return CG_ERR_CUDA_ERROR;
+    }
+    void* kp_gemm[] = { &u_bits, &v_bits, &x_bits, &y_int, &m_tok, &n_out, &k_cols, &k_words_pad, &tile_rows, &rank };
+    uint32_t gx_gemm = (uint32_t)((n_out + tile_rows - 1) / tile_rows);
+    if (cg_runtime_launch_role(ctx, "bmf_bmma_gemm", s_gemm, gx_gemm, 1u, 1u, 0u, stream, kp_gemm) != 0) {
+        cg_runtime_set_last_error("cg_linear_exec: bmf_bmma_gemm launch failed");
+        return CG_ERR_CUDA_ERROR;
+    }
+    void* kp_epi[] = { &y_int, &alpha_tiles, &x_scales, &y_q, &y_sc, &m_tok, &n_out, &tile_rows };
+    if (cg_runtime_launch_role(ctx, "bmf_epi_ue8m7", s_epi, (uint32_t)m_tok, 1u, 1u, 0u, stream, kp_epi) != 0) {
+        cg_runtime_set_last_error("cg_linear_exec: bmf_epi_ue8m7 launch failed");
+        return CG_ERR_CUDA_ERROR;
+    }
+    cg_runtime_set_last_error(NULL);
+    return CG_ERR_OK;
+}
+
+static int32_t cg_pipe_linear_dispatch_base(
+    const CgRuntimeCtx* ctx, const CgActDesc* x, const CgWeightDesc* w,
+    const CgActDesc* res_opt, CgActDesc* y,
+    uint64_t scratch_ptr, uint64_t scratch_bytes,
+    const CgLinearOpts* opts, float mix_scale, void* stream
+) {
+    (void)ctx; (void)x; (void)res_opt; (void)y; (void)scratch_ptr; (void)scratch_bytes;
+    (void)opts; (void)mix_scale; (void)stream;
+    (void)cg_pipe_linear_validate;
+    (void)cg_pipe_linear_grid;
+    (void)cg_pipe_linear_run_bmf_nanoquant;
+    switch (w->codec_id) {
+@@CODEC_ABI_LINEAR_DISPATCH_CASES@@
+    default:
+        cg_runtime_set_last_error("cg_linear_exec: codec_id not emitted for active rung");
+        return CG_ERR_UNSUPPORTED_SM;
+    }
+}
+
+static int32_t cg_pipe_linear_validate_svd(
+    const CgRuntimeCtx* ctx, const CgActDesc* x, const CgWeightDesc* w, const CgActDesc* y,
+    uint64_t scratch_ptr, uint64_t scratch_bytes, uint64_t* out_z_sc_off
+) {
+    if (w->svd_rank < 0) {
+        cg_runtime_set_last_error("cg_linear_exec: negative svd_rank");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (w->svd_rank == 0) return CG_ERR_OK;
+    if (w->svd_rank != 16 && w->svd_rank != 32 && w->svd_rank != 64) {
+        cg_runtime_set_last_error("cg_linear_exec: svd_rank must be 0, 16, 32, or 64");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (w->svd_u_ptr == 0u || w->svd_v_ptr == 0u ||
+        w->svd_u_scales_ptr == 0u || w->svd_v_scales_ptr == 0u) {
+        cg_runtime_set_last_error("cg_linear_exec: NULL SVD U/V or scale pointer");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (y->dtype_id != CG_DTYPE_I8_UE8M7 || y->scales_ptr == 0u) {
+        cg_runtime_set_last_error("cg_linear_exec: SVD residual requires i8_ue8m7 output with non-NULL scales");
+        return CG_ERR_DTYPE_MISMATCH;
+    }
+    if (x->dtype_id != CG_DTYPE_I8_ROW_F32 && x->dtype_id != CG_DTYPE_I8_UE8M7) {
+        cg_runtime_set_last_error("cg_linear_exec: SVD residual requires int8 activation input");
+        return CG_ERR_DTYPE_MISMATCH;
+    }
+    if (x->scales_ptr == 0u) {
+        cg_runtime_set_last_error("cg_linear_exec: SVD residual requires non-NULL x->scales_ptr");
+        return CG_ERR_INVALID_ARG;
+    }
+    uint64_t mr = 0u, req = 0u, z_off = 0u;
+    if (!cg_pipe_mul_u64((uint64_t)x->m_tokens, (uint64_t)w->svd_rank, &mr) ||
+        !cg_pipe_mul_u64(mr, 4u, &req) ||
+        !cg_pipe_add_u64(req, 256u, &req) ||
+        !cg_pipe_align_up(mr, 256u, &z_off)) {
+        cg_runtime_set_last_error("cg_linear_exec: SVD scratch size overflow");
+        return CG_ERR_OVERFLOW;
+    }
+    if (scratch_ptr == 0u) {
+        cg_runtime_set_last_error("cg_linear_exec: NULL scratch_ptr for SVD residual");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (scratch_bytes < req) {
+        cg_runtime_set_last_error("cg_linear_exec: scratch_bytes too small for SVD residual");
+        return CG_ERR_SCRATCH_TOO_SMALL;
+    }
+    if (cg_runtime_has_role(ctx, "svd_residual_vx") != 1 ||
+        cg_runtime_has_role(ctx, "svd_residual_uz_add") != 1) {
+        cg_runtime_set_last_error("cg_linear_exec: svd_residual_vx/svd_residual_uz_add roles not available");
+        return CG_ERR_UNSUPPORTED_SM;
+    }
+    *out_z_sc_off = z_off;
+    return CG_ERR_OK;
+}
+
+static int32_t cg_pipe_linear_run_svd_residual(
+    const CgRuntimeCtx* ctx, const CgActDesc* x, const CgWeightDesc* w, CgActDesc* y,
+    uint64_t scratch_ptr, uint64_t z_sc_off, float mix_scale, void* stream
+) {
+    const char* vx_sym = NULL;
+    const char* uz_sym = NULL;
+    if (cg_runtime_select_variant(ctx, "svd_residual_vx", x->m_tokens, w->svd_rank, w->k_cols, &vx_sym) < 0 ||
+        vx_sym == NULL ||
+        cg_runtime_select_variant(ctx, "svd_residual_uz_add", x->m_tokens, w->n_rows, w->svd_rank, &uz_sym) < 0 ||
+        uz_sym == NULL) {
+        cg_runtime_set_last_error("cg_linear_exec: failed to select SVD residual kernel variants");
+        return CG_ERR_UNSUPPORTED_SM;
+    }
+    uint64_t z_i8 = scratch_ptr;
+    uint64_t z_sc = scratch_ptr + z_sc_off;
+    uint64_t x_data = x->data_ptr, x_scales = x->scales_ptr;
+    uint64_t v_data = w->svd_v_ptr, v_scales = w->svd_v_scales_ptr;
+    uint64_t u_data = w->svd_u_ptr, u_scales = w->svd_u_scales_ptr;
+    uint64_t y_data = y->data_ptr, y_scales = y->scales_ptr;
+    int32_t m_tok = x->m_tokens, r_rank = w->svd_rank, k_cols = w->k_cols, n_rows = w->n_rows;
+    int32_t x_is_ue8m7 = (x->dtype_id == CG_DTYPE_I8_UE8M7) ? 1 : 0;
+    void* kp_vx[] = {
+        &x_data, &x_scales, &v_data, &v_scales, &z_i8, &z_sc,
+        &m_tok, &r_rank, &k_cols, &x_is_ue8m7
+    };
+    uint32_t gx_vx = (uint32_t)((m_tok + 3) / 4);
+    if (cg_runtime_launch_role(ctx, "svd_residual_vx", vx_sym, gx_vx, 1u, 1u, 0u, stream, kp_vx) != 0) {
+        cg_runtime_set_last_error("cg_linear_exec: svd_residual_vx launch failed");
+        return CG_ERR_CUDA_ERROR;
+    }
+    void* kp_uz[] = {
+        &u_data, &u_scales, &z_i8, &z_sc, &y_data, &y_scales,
+        &m_tok, &n_rows, &r_rank, &mix_scale
+    };
+    uint32_t n_grp = (uint32_t)((n_rows + 127) / 128);
+    uint32_t gx_uz = (n_grp + 3u) / 4u;
+    if (cg_runtime_launch_role(ctx, "svd_residual_uz_add", uz_sym, gx_uz, (uint32_t)m_tok, 1u, 0u, stream, kp_uz) != 0) {
+        cg_runtime_set_last_error("cg_linear_exec: svd_residual_uz_add launch failed");
+        return CG_ERR_CUDA_ERROR;
+    }
+    return CG_ERR_OK;
+}
+
+int32_t cg_linear_exec(
+    const CgRuntimeCtx* ctx, const CgActDesc* x, const CgWeightDesc* w,
+    const CgActDesc* res_opt, CgActDesc* y,
+    uint64_t scratch_ptr, uint64_t scratch_bytes,
+    const CgLinearOpts* opts, void* stream
+) {
+    if (ctx == NULL || x == NULL || w == NULL || y == NULL) {
+        cg_runtime_set_last_error("cg_linear_exec: NULL ctx/x/w/y argument");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (x->struct_size != (uint32_t)sizeof(CgActDesc) || x->abi_version != CG_CODEC_ABI_VERSION ||
+        w->struct_size != (uint32_t)sizeof(CgWeightDesc) || w->abi_version != CG_CODEC_ABI_VERSION ||
+        y->struct_size != (uint32_t)sizeof(CgActDesc) || y->abi_version != CG_CODEC_ABI_VERSION) {
+        cg_runtime_set_last_error("cg_linear_exec: struct_size or abi_version mismatch");
+        return CG_ERR_ABI_MISMATCH;
+    }
+    if (res_opt != NULL &&
+        (res_opt->struct_size != (uint32_t)sizeof(CgActDesc) || res_opt->abi_version != CG_CODEC_ABI_VERSION)) {
+        cg_runtime_set_last_error("cg_linear_exec: res_opt struct_size or abi_version mismatch");
+        return CG_ERR_ABI_MISMATCH;
+    }
+    if (opts != NULL &&
+        (opts->struct_size != (uint32_t)sizeof(CgLinearOpts) || opts->abi_version != CG_CODEC_ABI_VERSION)) {
+        cg_runtime_set_last_error("cg_linear_exec: opts struct_size or abi_version mismatch");
+        return CG_ERR_ABI_MISMATCH;
+    }
+    if (w->codec_id == CG_CODEC_INVALID || cg_codec_to_name(w->codec_id) == NULL) {
+        cg_runtime_set_last_error("cg_linear_exec: invalid or unknown codec_id");
+        return CG_ERR_INVALID_CODEC;
+    }
+    if (x->m_tokens <= 0 || x->dim <= 0 || w->n_rows <= 0 || w->k_cols <= 0 ||
+        x->dim != w->k_cols || y->m_tokens != x->m_tokens || y->dim != w->n_rows ||
+        x->data_ptr == 0u || w->data_ptr == 0u || y->data_ptr == 0u) {
+        cg_runtime_set_last_error("cg_linear_exec: invalid tensor dimensions or NULL device pointer");
+        return CG_ERR_INVALID_ARG;
+    }
+    uint64_t z_sc_off = 0u;
+    int32_t svd_rc = cg_pipe_linear_validate_svd(ctx, x, w, y, scratch_ptr, scratch_bytes, &z_sc_off);
+    if (svd_rc != CG_ERR_OK) return svd_rc;
+    float mix_scale = (opts != NULL && opts->mix_scale != 0.0f) ? opts->mix_scale : 1.0f;
+    if (!(mix_scale == mix_scale) || (mix_scale - mix_scale) != 0.0f) {
+        cg_runtime_set_last_error("cg_linear_exec: mix_scale must be finite");
+        return CG_ERR_INVALID_ARG;
+    }
+    float base_mix = (w->svd_rank > 0) ? 1.0f : mix_scale;
+    int32_t base_rc = cg_pipe_linear_dispatch_base(ctx, x, w, res_opt, y, scratch_ptr, scratch_bytes, opts, base_mix, stream);
+    if (base_rc != CG_ERR_OK || w->svd_rank == 0) return base_rc;
+    return cg_pipe_linear_run_svd_residual(ctx, x, w, y, scratch_ptr, z_sc_off, mix_scale, stream);
+}
+#endif /* CG_PIPE_HAS_CODEC_ABI */

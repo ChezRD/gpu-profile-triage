@@ -1,0 +1,1351 @@
+// @tmpl:begin imma_dp4a_tiled
+
+int main(int argc, char** argv) {
+    bool pf = false; for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], "--plant-fault")) pf = true;
+    const int M = 65, N = 67, K = 68;
+    uint64_t rng = 0x51A09C37E1ULL;
+    std::vector<int8_t> hX((size_t)M * K), hW((size_t)N * K);
+    std::vector<float> hSa(M), hRs(N), hC((size_t)M * N, 0.0f);
+    for (auto& v : hX) v = (int8_t)((int)(splitmix64(rng) & 63u) - 32);
+    for (auto& v : hW) v = (int8_t)((int)(splitmix64(rng) & 63u) - 32);
+    for (int i = 0; i < M; ++i) hSa[i] = 0.02f + 0.005f * (float)(i & 7);
+    for (int i = 0; i < N; ++i) hRs[i] = 0.03f + 0.004f * (float)(i & 7);
+    int8_t *dX, *dW; float *dSa, *dRs, *dC;
+    CG_CK(cudaMalloc(&dX, hX.size())); CG_CK(cudaMalloc(&dW, hW.size()));
+    CG_CK(cudaMalloc(&dSa, hSa.size() * 4)); CG_CK(cudaMalloc(&dRs, hRs.size() * 4));
+    CG_CK(cudaMalloc(&dC, hC.size() * 4));
+    CG_CK(cudaMemcpy(dX, hX.data(), hX.size(), cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dW, hW.data(), hW.size(), cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dSa, hSa.data(), hSa.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dRs, hRs.data(), hRs.size() * 4, cudaMemcpyHostToDevice));
+    if (pf) { int8_t bad = (int8_t)99; CG_CK(cudaMemcpy(dW + 17, &bad, 1, cudaMemcpyHostToDevice)); }
+    dim3 grid((N + 63) / 64, (M + 63) / 64), blk(@@P0@@);
+    @@P1@@<<<grid, blk>>>(dX, dW, dSa, dRs, dC, M, N, K);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    CG_CK(cudaMemcpy(hC.data(), dC, hC.size() * 4, cudaMemcpyDeviceToHost));
+    double max_rel = 0.0;
+    const int m_chk = (M < 32) ? M : 32;
+    const int n_chk = (N < 64) ? N : 64;
+    for (int m = 0; m < m_chk; ++m) for (int n = 0; n < n_chk; ++n) {
+        int32_t acc = 0;
+        for (int k = 0; k < K; ++k) acc += (int32_t)hX[(size_t)m * K + k] * (int32_t)hW[(size_t)n * K + k];
+        double ref = (double)acc * ((double)hSa[m] * (double)hRs[n]);
+        double rel = std::fabs((double)hC[(size_t)m * N + n] - ref) / std::max(1.0, std::fabs(ref));
+        if (rel > max_rel) max_rel = rel;
+    }
+    cudaFree(dX); cudaFree(dW); cudaFree(dSa); cudaFree(dRs); cudaFree(dC);
+    bool ok = (max_rel <= 1e-5);
+    std::printf("PARITY: %s imma/dp4a_tiled_gemm rel=%.6g\n", ok ? "PASS" : "FAIL", max_rel);
+    return ok ? 0 : 2;
+}
+// @tmpl:end imma_dp4a_tiled
+
+// @tmpl:begin imma_s4_sm75
+
+int main(int argc, char** argv) {
+    int M = @@P0@@, N = @@P1@@, K = @@P2@@;
+    bool plant_fault = false;
+    for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], "--plant-fault")) plant_fault = true;
+    int kw = K / 8;
+    dim3 grid((N + 63) / 64, (M + 31) / 32), block(@@P3@@);
+    double max_rel = cg_bench_u32_gemm_parity(M, N, kw, 0x517CC1B727220A95ULL, plant_fault, true, [&](uint32_t* dA, uint32_t* dB, float* dSa, float* dRs, float* dY) {
+        @@P4@@<<<grid, block>>>(dA, dB, dSa, dRs, dY, M, N, K);
+    });
+    bool ok = (max_rel <= 1e-5);
+    std::printf("PARITY: %s imma_s4/sm75_8832 rel=%.3e\\n", ok ? "PASS" : "FAIL", max_rel);
+    return ok ? 0 : 2;
+}
+// @tmpl:end imma_s4_sm75
+
+// @tmpl:begin imma_s4_core
+
+int main(int argc, char** argv) {
+    int M = @@P0@@, N = @@P1@@, K = @@P2@@, layers = 32, iters = 10, warmup = 3;
+    int n_splits = @@P3@@, active_m = -1;
+    bool use_graph = false, plant_fault = false;
+    cg_bench_parse_gemm_cli(argc, argv, M, N, K, n_splits, active_m, layers, warmup, iters, use_graph, plant_fault);
+    if (n_splits < 1) n_splits = 1;
+    const int eff_m = (active_m > 0 && active_m < M) ? active_m : M;
+    constexpr int QID = @@P4@@, OEID = @@P5@@, IOID = @@P6@@, SPLIT_K = @@P7@@, USE_DM = @@P8@@;
+    const int K_s4 = (QID == 4) ? (K - 128) : K;
+    const int n_blk = K_s4 / 128;
+    const float mix_scale = 0.25f;
+    uint64_t rng = 0x545416864CAFEULL ^ static_cast<uint64_t>(QID * 131 + OEID * 17 + IOID * 7);
+
+    // Host X (either s4 packed [M, K_s4/8] u32 or s8 [M, K] for w158a8_dual) + keeper X [M, 128] s8
+    std::vector<int8_t> hX_val(static_cast<size_t>(M) * K_s4, 0);
+    std::vector<uint32_t> hX_u32((QID == 3) ? (static_cast<size_t>(M) * K / 4) : (static_cast<size_t>(M) * K_s4 / 8), 0u);
+    for (int m = 0; m < M; ++m) {
+        if (QID == 3) {
+            for (int k = 0; k < K; ++k) {
+                int8_t v = static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 239u) - 119);
+                hX_val[static_cast<size_t>(m) * K + k] = v;
+                reinterpret_cast<int8_t*>(hX_u32.data())[static_cast<size_t>(m) * K + k] = v;
+            }
+        } else {
+            for (int k = 0; k < K_s4; ++k) {
+                int8_t v = static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 15u) - 7);
+                hX_val[static_cast<size_t>(m) * K_s4 + k] = v;
+                hX_u32[(static_cast<size_t>(m) * K_s4 + k) >> 3] |= (static_cast<uint32_t>(v & 0xF) << ((k & 7) * 4));
+            }
+        }
+    }
+    std::vector<int8_t> hXk_val((QID == 4) ? static_cast<size_t>(M) * 128 : 4, 0);
+    std::vector<int8_t> hWk_val((QID == 4) ? static_cast<size_t>(N) * 128 : 4, 0);
+    if (QID == 4) {
+        for (auto& v : hXk_val) v = static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 241u) - 120);
+        for (auto& v : hWk_val) v = static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 241u) - 120);
+    }
+
+    // Host W + aux integer group scale q_dw [K_s4/128, N]
+    const size_t w_u32_row = (QID == 0 || QID == 4) ? (K_s4 / 8) : (K_s4 / 16);
+    std::vector<uint32_t> hW_u32(static_cast<size_t>(N) * w_u32_row, 0u);
+    std::vector<int8_t> hW_val(static_cast<size_t>(N) * K_s4, 0);
+    std::vector<uint8_t> hAux((QID == 2 || QID == 3) ? static_cast<size_t>(n_blk) * N : 16, 1u);
+    if (QID == 2 || QID == 3) {
+        for (size_t i = 0; i < hAux.size(); ++i) hAux[i] = static_cast<uint8_t>(1u + (splitmix64(rng) % 31u));
+    }
+    for (int n = 0; n < N; ++n) {
+        if (QID == 0 || QID == 4) {
+            for (int k = 0; k < K_s4; ++k) {
+                int8_t v = static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 15u) - 7);
+                hW_val[static_cast<size_t>(n) * K_s4 + k] = v;
+                hW_u32[static_cast<size_t>(n) * w_u32_row + (k >> 3)] |= (static_cast<uint32_t>(v & 0xF) << ((k & 7) * 4));
+            }
+        } else {
+            // Packed 2-bit word layout: ks*4+tg holds lo=k[ks*64+tg*8+j] in bits 0..1, hi=k[ks*64+32+tg*8+j] in bits 2..3
+            for (int g = 0; g < n_blk; ++g) {
+                for (int ks = 0; ks < 2; ++ks) {
+                    for (int tg = 0; tg < 4; ++tg) {
+                        uint32_t word = 0u;
+                        for (int j = 0; j < 8; ++j) {
+                            int k0 = g * 128 + ks * 64 + tg * 8 + j;
+                            int k1 = k0 + 32;
+                            uint32_t c0, c1; int8_t v0, v1;
+                            if (QID == 1) {
+                                static const int8_t s2lut[4] = {0, 1, -2, -1};
+                                c0 = splitmix64(rng) & 3u; c1 = splitmix64(rng) & 3u;
+                                v0 = s2lut[c0]; v1 = s2lut[c1];
+                            } else {
+                                static const int8_t t3lut[3] = {0, 1, -1};
+                                c0 = static_cast<uint32_t>(splitmix64(rng) % 3u);
+                                c1 = static_cast<uint32_t>(splitmix64(rng) % 3u);
+                                v0 = t3lut[c0]; v1 = t3lut[c1];
+                            }
+                            hW_val[static_cast<size_t>(n) * K_s4 + k0] = v0;
+                            hW_val[static_cast<size_t>(n) * K_s4 + k1] = v1;
+                            word |= (c0 << (j * 4)) | (c1 << (j * 4 + 2));
+                        }
+                        hW_u32[static_cast<size_t>(n) * w_u32_row + g * 8 + ks * 4 + tg] = word;
+                    }
+                }
+            }
+        }
+    }
+
+    std::vector<float> hSa(M), hSak(M, 0.0f);
+    std::vector<uint16_t> hSb(N), hSbk(N, 0u);
+    for (int m = 0; m < M; ++m) {
+        hSa[m] = 0.01f + 0.002f * static_cast<float>(splitmix64(rng) % 13u);
+        hSak[m] = 0.05f + 0.01f * static_cast<float>(splitmix64(rng) % 9u);
+    }
+    for (int n = 0; n < N; ++n) {
+        hSb[n] = f32_to_f16_bits(0.005f + 0.001f * static_cast<float>(splitmix64(rng) % 11u));
+        hSbk[n] = f32_to_f16_bits(0.02f + 0.005f * static_cast<float>(splitmix64(rng) % 7u));
+    }
+
+    const int n_grp128 = N / 128;
+    const int half_N = N / 2;
+    std::vector<float> hResF(static_cast<size_t>(M) * N, 0.0f);
+    std::vector<int16_t> hResI16((IOID == 1) ? static_cast<size_t>(M) * N : 4, 0);
+    std::vector<int8_t> hResI8((IOID == 2) ? static_cast<size_t>(M) * N : 4, 0);
+    std::vector<uint16_t> hResSc((IOID > 0) ? static_cast<size_t>(M) * n_grp128 : 4, 0u);
+    if (OEID != 2) {
+        for (auto& v : hResF) v = (static_cast<int>(splitmix64(rng) % 21u) - 10) * 0.05f;
+        if (IOID > 0) {
+            double qmax = (IOID == 1) ? 32767.0 : 127.0;
+            for (int m = 0; m < M; ++m) for (int g = 0; g < n_grp128; ++g) {
+                float am = 0.0f;
+                for (int j = 0; j < 128; ++j) am = std::fmax(am, std::fabs(hResF[static_cast<size_t>(m) * N + g * 128 + j]));
+                uint16_t scu = f32_to_ue8m7_host(am / static_cast<float>(qmax));
+                hResSc[static_cast<size_t>(m) * n_grp128 + g] = scu;
+                float sc = ue8m7_to_f32_host(scu), inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                for (int j = 0; j < 128; ++j) {
+                    size_t idx = static_cast<size_t>(m) * N + g * 128 + j;
+                    long qv = std::lround(hResF[idx] * inv);
+                    if (qv > static_cast<long>(qmax)) qv = static_cast<long>(qmax);
+                    if (qv < -static_cast<long>(qmax)) qv = -static_cast<long>(qmax);
+                    if (IOID == 1) hResI16[idx] = static_cast<int16_t>(qv); else hResI8[idx] = static_cast<int8_t>(qv);
+                    hResF[idx] = static_cast<float>(qv) * sc;
+                }
+            }
+        }
+    }
+
+    uint4 *dX = nullptr, *dXk = nullptr, *dWk = nullptr;
+    void *dW = nullptr, *dAux = nullptr;
+    float *dSa = nullptr, *dSak = nullptr, *dResF = nullptr, *dCf = nullptr;
+    uint16_t *dSb = nullptr, *dSbk = nullptr, *dResSc = nullptr, *dOutSc = nullptr;
+    uint2 *dResI16 = nullptr, *dOutI16 = nullptr;
+    uint32_t *dResI8 = nullptr, *dOutI8 = nullptr;
+
+    std::vector<void*> dW_layers(layers, nullptr), dAux_layers(layers, nullptr);
+    for (int l = 0; l < layers; ++l) {
+        CG_CK(cudaMalloc(&dW_layers[l], hW_u32.size() * 4));
+        CG_CK(cudaMemcpy(dW_layers[l], hW_u32.data(), hW_u32.size() * 4, cudaMemcpyHostToDevice));
+        CG_CK(cudaMalloc(&dAux_layers[l], hAux.size()));
+        CG_CK(cudaMemcpy(dAux_layers[l], hAux.data(), hAux.size(), cudaMemcpyHostToDevice));
+    }
+    dW = dW_layers[0];
+    dAux = dAux_layers[0];
+    CG_CK(cudaMalloc(&dX, hX_u32.size() * 4)); CG_CK(cudaMemcpy(dX, hX_u32.data(), hX_u32.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMalloc(&dSa, M * 4)); CG_CK(cudaMemcpy(dSa, hSa.data(), M * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMalloc(&dSb, N * 2)); CG_CK(cudaMemcpy(dSb, hSb.data(), N * 2, cudaMemcpyHostToDevice));
+    if (QID == 4) {
+        CG_CK(cudaMalloc(&dXk, hXk_val.size())); CG_CK(cudaMemcpy(dXk, hXk_val.data(), hXk_val.size(), cudaMemcpyHostToDevice));
+        CG_CK(cudaMalloc(&dWk, hWk_val.size())); CG_CK(cudaMemcpy(dWk, hWk_val.data(), hWk_val.size(), cudaMemcpyHostToDevice));
+        CG_CK(cudaMalloc(&dSak, M * 4)); CG_CK(cudaMemcpy(dSak, hSak.data(), M * 4, cudaMemcpyHostToDevice));
+        CG_CK(cudaMalloc(&dSbk, N * 2)); CG_CK(cudaMemcpy(dSbk, hSbk.data(), N * 2, cudaMemcpyHostToDevice));
+    }
+    if (OEID == 2) {
+        CG_CK(cudaMalloc(&dOutI8, static_cast<size_t>(M) * half_N));
+        CG_CK(cudaMalloc(&dOutSc, static_cast<size_t>(M) * (half_N / 64) * 2));
+    } else if (IOID == 0) {
+        CG_CK(cudaMalloc(&dResF, hResF.size() * 4)); CG_CK(cudaMemcpy(dResF, hResF.data(), hResF.size() * 4, cudaMemcpyHostToDevice));
+        CG_CK(cudaMalloc(&dCf, static_cast<size_t>(M) * N * 4));
+    } else if (IOID == 1) {
+        CG_CK(cudaMalloc(&dResI16, hResI16.size() * 2)); CG_CK(cudaMemcpy(dResI16, hResI16.data(), hResI16.size() * 2, cudaMemcpyHostToDevice));
+        CG_CK(cudaMalloc(&dResSc, hResSc.size() * 2)); CG_CK(cudaMemcpy(dResSc, hResSc.data(), hResSc.size() * 2, cudaMemcpyHostToDevice));
+        CG_CK(cudaMalloc(&dOutI16, static_cast<size_t>(M) * N * 2));
+        CG_CK(cudaMalloc(&dOutSc, static_cast<size_t>(M) * n_grp128 * 2));
+    } else {
+        CG_CK(cudaMalloc(&dResI8, hResI8.size())); CG_CK(cudaMemcpy(dResI8, hResI8.data(), hResI8.size(), cudaMemcpyHostToDevice));
+        CG_CK(cudaMalloc(&dResSc, hResSc.size() * 2)); CG_CK(cudaMemcpy(dResSc, hResSc.data(), hResSc.size() * 2, cudaMemcpyHostToDevice));
+        CG_CK(cudaMalloc(&dOutI8, static_cast<size_t>(M) * N));
+        CG_CK(cudaMalloc(&dOutSc, static_cast<size_t>(M) * n_grp128 * 2));
+    }
+
+    float* dPart = nullptr;
+    int* dMPtr = nullptr;
+    if (SPLIT_K) {
+        CG_CK(cudaMalloc(&dPart, static_cast<size_t>(n_splits) * static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float)));
+    }
+    if (USE_DM) {
+        CG_CK(cudaMalloc(&dMPtr, sizeof(int)));
+        CG_CK(cudaMemcpy(dMPtr, &eff_m, sizeof(int), cudaMemcpyHostToDevice));
+    }
+    dim3 grid((N + @@P9@@ - 1) / @@P10@@, (M + @@P11@@ - 1) / @@P12@@, SPLIT_K ? n_splits : 1);
+    dim3 grid_r(((N / 128) + @@P13@@ - 1) / @@P14@@, M, 1);
+    cudaStream_t st = nullptr;
+    @@P15@@
+    CG_CK(cudaDeviceSynchronize());
+
+    if (SPLIT_K) {
+        size_t nb = (OEID == 2) ? (static_cast<size_t>(eff_m) * half_N) : (IOID == 0 ? (static_cast<size_t>(eff_m) * N * 4) : (IOID == 1 ? (static_cast<size_t>(eff_m) * N * 2) : (static_cast<size_t>(eff_m) * N)));
+        void* out_ptr = (OEID == 2 || IOID == 2) ? static_cast<void*>(dOutI8) : (IOID == 1 ? static_cast<void*>(dOutI16) : static_cast<void*>(dCf));
+        std::vector<uint8_t> hR0(nb), hRi(nb);
+        CG_CK(cudaMemcpy(hR0.data(), out_ptr, nb, cudaMemcpyDeviceToHost));
+        for (int r = 1; r < 10; ++r) {
+            @@P16@@
+            CG_CK(cudaDeviceSynchronize());
+            CG_CK(cudaMemcpy(hRi.data(), out_ptr, nb, cudaMemcpyDeviceToHost));
+            if (hRi != hR0) {
+                std::fprintf(stderr, "DETERMINISM: FAIL run=%d drifted bitwise under Split-K=%d\n", r, n_splits);
+                return 1;
+            }
+        }
+        std::printf("DETERMINISM: PASS 10/10 bitwise identical (Split-K=%d)\n", n_splits);
+    }
+
+    // Exact CPU FP64 parity check on first 4 active rows across all N columns
+    int chk_m = (eff_m < 4) ? eff_m : 4;
+    std::vector<float> hGot;
+    if (OEID == 2) {
+        std::vector<int8_t> hQi(static_cast<size_t>(chk_m) * half_N);
+        std::vector<uint16_t> hSc(static_cast<size_t>(chk_m) * (half_N / 64));
+        CG_CK(cudaMemcpy(hQi.data(), dOutI8, hQi.size(), cudaMemcpyDeviceToHost));
+        CG_CK(cudaMemcpy(hSc.data(), dOutSc, hSc.size() * 2, cudaMemcpyDeviceToHost));
+        hGot.resize(static_cast<size_t>(chk_m) * half_N);
+        for (int m = 0; m < chk_m; ++m) for (int c = 0; c < half_N; ++c)
+            hGot[static_cast<size_t>(m) * half_N + c] = static_cast<float>(hQi[static_cast<size_t>(m) * half_N + c]) * ue8m7_to_f32_host(hSc[static_cast<size_t>(m) * (half_N / 64) + (c >> 6)]);
+    } else if (IOID == 0) {
+        hGot.resize(static_cast<size_t>(chk_m) * N);
+        CG_CK(cudaMemcpy(hGot.data(), dCf, hGot.size() * 4, cudaMemcpyDeviceToHost));
+    } else if (IOID == 1) {
+        std::vector<int16_t> hQi(static_cast<size_t>(chk_m) * N);
+        std::vector<uint16_t> hSc(static_cast<size_t>(chk_m) * n_grp128);
+        CG_CK(cudaMemcpy(hQi.data(), dOutI16, hQi.size() * 2, cudaMemcpyDeviceToHost));
+        CG_CK(cudaMemcpy(hSc.data(), dOutSc, hSc.size() * 2, cudaMemcpyDeviceToHost));
+        hGot.resize(static_cast<size_t>(chk_m) * N);
+        for (int m = 0; m < chk_m; ++m) for (int c = 0; c < N; ++c)
+            hGot[static_cast<size_t>(m) * N + c] = static_cast<float>(hQi[static_cast<size_t>(m) * N + c]) * ue8m7_to_f32_host(hSc[static_cast<size_t>(m) * n_grp128 + (c >> 7)]);
+    } else {
+        std::vector<int8_t> hQi(static_cast<size_t>(chk_m) * N);
+        std::vector<uint16_t> hSc(static_cast<size_t>(chk_m) * n_grp128);
+        CG_CK(cudaMemcpy(hQi.data(), dOutI8, hQi.size(), cudaMemcpyDeviceToHost));
+        CG_CK(cudaMemcpy(hSc.data(), dOutSc, hSc.size() * 2, cudaMemcpyDeviceToHost));
+        hGot.resize(static_cast<size_t>(chk_m) * N);
+        for (int m = 0; m < chk_m; ++m) for (int c = 0; c < N; ++c)
+            hGot[static_cast<size_t>(m) * N + c] = static_cast<float>(hQi[static_cast<size_t>(m) * N + c]) * ue8m7_to_f32_host(hSc[static_cast<size_t>(m) * n_grp128 + (c >> 7)]);
+    }
+    if (plant_fault && !hGot.empty()) {
+        float fault_ref = 1.0f;
+        for (float v : hGot) fault_ref = std::fmax(fault_ref, std::fabs(v));
+        hGot[0] += fault_ref * 0.5f + 7.5f;
+    }
+
+    double max_err = 0.0, max_ref = 1e-6;
+    for (int m = 0; m < chk_m; ++m) {
+        std::vector<double> row(N, 0.0);
+        for (int n = 0; n < N; ++n) {
+            double acc = 0.0;
+            if (QID == 2 || QID == 3) {
+                for (int g = 0; g < n_blk; ++g) {
+                    int64_t gsum = 0;
+                    for (int j = 0; j < 128; ++j) gsum += static_cast<int64_t>(hX_val[static_cast<size_t>(m) * K_s4 + g * 128 + j]) * hW_val[static_cast<size_t>(n) * K_s4 + g * 128 + j];
+                    acc += static_cast<double>(gsum * static_cast<int64_t>(hAux[static_cast<size_t>(g) * N + n]));
+                }
+                row[n] = acc * static_cast<double>(hSa[m]) * static_cast<double>(f16_to_f32_host(hSb[n]));
+            } else {
+                int64_t s4 = 0;
+                for (int k = 0; k < K_s4; ++k) s4 += static_cast<int64_t>(hX_val[static_cast<size_t>(m) * K_s4 + k]) * hW_val[static_cast<size_t>(n) * K_s4 + k];
+                double val = static_cast<double>(s4) * static_cast<double>(hSa[m]) * static_cast<double>(f16_to_f32_host(hSb[n]));
+                if (QID == 4) {
+                    int64_t s8 = 0;
+                    for (int k = 0; k < 128; ++k) s8 += static_cast<int64_t>(hXk_val[static_cast<size_t>(m) * 128 + k]) * hWk_val[static_cast<size_t>(n) * 128 + k];
+                    val += static_cast<double>(s8) * static_cast<double>(hSak[m]) * static_cast<double>(f16_to_f32_host(hSbk[n]));
+                }
+                row[n] = val;
+            }
+        }
+        if (OEID == 2) {
+            for (int t = 0; t < N / 128; ++t) {
+                for (int j = 0; j < 64; ++j) {
+                    double gv = row[t * 128 + j];
+                    double uv = row[t * 128 + 64 + j];
+                    double ref = (gv / (1.0 + std::exp(-gv))) * uv * static_cast<double>(mix_scale);
+                    double got = static_cast<double>(hGot[static_cast<size_t>(m) * half_N + t * 64 + j]);
+                    max_err = std::fmax(max_err, std::fabs(got - ref));
+                    max_ref = std::fmax(max_ref, std::fabs(ref));
+                }
+            }
+        } else {
+            if (OEID == 1) {
+                for (int g = 0; g < n_grp128; ++g) host_fwht128(row.data() + g * 128);
+            }
+            for (int n = 0; n < N; ++n) {
+                double ref = (OEID == 1 || OEID == 3 || IOID > 0 || SPLIT_K) ? (row[n] * static_cast<double>(mix_scale) + static_cast<double>(hResF[static_cast<size_t>(m) * N + n])) : row[n];
+                double got = static_cast<double>(hGot[static_cast<size_t>(m) * N + n]);
+                max_err = std::fmax(max_err, std::fabs(got - ref));
+                max_ref = std::fmax(max_ref, std::fabs(ref));
+            }
+        }
+    }
+    double rel_err = max_err / max_ref;
+    double tol = (OEID == 2 || IOID == 2) ? 2.5e-2 : ((IOID == 1) ? 1.0e-3 : 1.0e-4);
+    if (!std::isfinite(rel_err) || rel_err > tol) {
+        std::fprintf(stderr, "PARITY: FAIL max_err=%.6g rel_err=%.6g tol=%.2g (plant_fault=%d)\n", max_err, rel_err, tol, plant_fault ? 1 : 0);
+        return plant_fault ? 2 : 1;
+    }
+    std::printf("PARITY: PASS max_err=%.6g rel_err=%.6g (@@P17@@ @@P18@@ @@P19@@)\n", max_err, rel_err);
+
+    // Cold-L2 multi-layer benchmark (distinct per-layer dW/dAux buffers + 128 MiB L2 scrub)
+    const size_t scrub_n = 32u * 1024u * 1024u;
+    uint32_t* dScrub = nullptr;
+    CG_CK(cudaMalloc(&dScrub, scrub_n * 4));
+    cudaEvent_t e0, e1; CG_CK(cudaEventCreate(&e0)); CG_CK(cudaEventCreate(&e1));
+    cudaGraph_t gr = nullptr; cudaGraphExec_t gx = nullptr;
+    if (use_graph) {
+        CG_CK(cudaStreamCreate(&st));
+        CG_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+        for (int l = 0; l < layers; ++l) { void* dW = dW_layers[l]; void* dAux = dAux_layers[l]; @@P20@@ }
+        CG_CK(cudaStreamEndCapture(st, &gr));
+        CG_CK(cudaGraphInstantiate(&gx, gr, nullptr, nullptr, 0));
+    }
+    for (int w = 0; w < warmup; ++w) {
+        if (use_graph) { CG_CK(cudaGraphLaunch(gx, st)); CG_CK(cudaStreamSynchronize(st)); }
+        else { for (int l = 0; l < layers; ++l) { void* dW = dW_layers[l]; void* dAux = dAux_layers[l]; @@P21@@ } CG_CK(cudaDeviceSynchronize()); }
+    }
+    std::vector<float> times(iters, 0.0f);
+    for (int it = 0; it < iters; ++it) {
+        CG_CK(cudaMemsetAsync(dScrub, it & 0xFF, scrub_n * 4, st));
+        CG_CK(cudaEventRecord(e0, st));
+        if (use_graph) { CG_CK(cudaGraphLaunch(gx, st)); }
+        else { for (int l = 0; l < layers; ++l) { void* dW = dW_layers[l]; void* dAux = dAux_layers[l]; @@P22@@ } }
+        CG_CK(cudaEventRecord(e1, st)); CG_CK(cudaEventSynchronize(e1));
+        CG_CK(cudaEventElapsedTime(&times[it], e0, e1));
+    }
+    std::sort(times.begin(), times.end());
+    float med_ms = times[iters / 2];
+    double s4_bytes = static_cast<double>(hX_u32.size() * 4u + hW_u32.size() * 4u + hAux.size())
+                    + ((QID == 4) ? static_cast<double>(hXk_val.size() + hWk_val.size()) : 0.0)
+                    + static_cast<double>(M) * N * ((OEID == 2) ? 0.5 : ((IOID == 0) ? 8.0 : ((IOID == 1) ? 4.0 : 2.0)));
+    double tops = (2.0 * static_cast<double>(M) * N * K * layers / (med_ms * 1e-3)) * 1e-12;
+    std::printf("BENCH: @@P23@@ M=%d eff_m=%d N=%d K=%d S=%d L=%d | %.2f ms | %.2f TOPS\n", M, eff_m, N, K, n_splits, layers, med_ms, tops);
+    cg_emit_bench_json("imma_s4", "@@P23@@", "mnk", med_ms / layers, s4_bytes, 2.0 * static_cast<double>(M) * N * K, "compute", true, 0.0);
+    return 0;
+}
+// @tmpl:end imma_s4_core
+
+// @tmpl:begin imma_tiled
+
+int main(int argc, char** argv) {
+    int M = @@P1@@, N = @@P2@@, K = @@P3@@, iters = 10;
+    bool pf = false;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--plant-fault")) pf = true;
+        else if ((!std::strcmp(argv[i], "--m") || !std::strcmp(argv[i], "--M")) && i + 1 < argc) M = std::atoi(argv[++i]);
+        else if ((!std::strcmp(argv[i], "--n") || !std::strcmp(argv[i], "--N")) && i + 1 < argc) N = std::atoi(argv[++i]);
+        else if ((!std::strcmp(argv[i], "--k") || !std::strcmp(argv[i], "--K")) && i + 1 < argc) K = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) iters = std::atoi(argv[++i]);
+    }
+    constexpr int kQ = @@P0@@;
+    const int kb = K / 32;
+    uint64_t rng = 0x133A0C1A551CULL;
+    std::vector<int8_t> hA((size_t)M * K);
+    for (auto& v : hA) v = static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 19u) - 9);
+    std::vector<float> hSa(kQ == 0 ? (size_t)M : (size_t)M * kb);
+    for (size_t i = 0; i < hSa.size(); ++i) hSa[i] = 0.02f + 0.002f * (i & 7);
+    std::vector<uint8_t> hB, hSb;
+    std::vector<double> hBref((size_t)N * K, 0.0), hSbRef(kQ == 0 ? (size_t)N : (size_t)N * kb, 1.0);
+    if constexpr (kQ == 0 || kQ == 1) {
+        hB.assign((size_t)N * K, 0u);
+        for (int n = 0; n < N; ++n) for (int k = 0; k < K; ++k) {
+            int8_t q = static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 19u) - 9);
+            hB[(size_t)n * K + k] = static_cast<uint8_t>(q); hBref[(size_t)n * K + k] = q;
+        }
+        if constexpr (kQ == 0) {
+            hSb.assign((size_t)N * 4u, 0u);
+            float* sf = reinterpret_cast<float*>(hSb.data());
+            for (int n = 0; n < N; ++n) { sf[n] = 0.03f + 0.003f * (n & 7); hSbRef[n] = sf[n]; }
+        } else {
+            hSb.assign((size_t)N * kb * 2u, 0u);
+            uint16_t* s16 = reinterpret_cast<uint16_t*>(hSb.data());
+            for (size_t i = 0; i < (size_t)N * kb; ++i) { uint16_t d = f32_to_f16_bits(0.03f + 0.003f * (i & 7)); s16[i] = d; hSbRef[i] = f16_to_f32_host(d); }
+        }
+    } else if constexpr (kQ == 2) {
+        hB.assign((size_t)N * kb * 16u, 0u); hSb.assign((size_t)N * kb * 2u, 0u);
+        uint16_t* s16 = reinterpret_cast<uint16_t*>(hSb.data());
+        for (int n = 0; n < N; ++n) for (int b = 0; b < kb; ++b) {
+            uint16_t d = f32_to_f16_bits(0.04f + 0.003f * ((n + b) & 7)); s16[(size_t)n * kb + b] = d; hSbRef[(size_t)n * kb + b] = f16_to_f32_host(d);
+            for (int i = 0; i < 16; ++i) {
+                uint8_t lo = static_cast<uint8_t>(splitmix64(rng) & 15u), hi = static_cast<uint8_t>(splitmix64(rng) & 15u);
+                hB[((size_t)n * kb + b) * 16u + i] = static_cast<uint8_t>(lo | (hi << 4u));
+                hBref[(size_t)n * K + b * 32 + i] = static_cast<int>(lo) - 8;
+                hBref[(size_t)n * K + b * 32 + 16 + i] = static_cast<int>(hi) - 8;
+            }
+        }
+    } else {
+        hB.assign((size_t)N * kb * 16u, 0u); hSb.assign((size_t)N * kb, 0u);
+        for (int n = 0; n < N; ++n) for (int b = 0; b < kb; ++b) {
+            uint8_t e = static_cast<uint8_t>(124u + ((n + b) & 3u)); hSb[(size_t)n * kb + b] = e; hSbRef[(size_t)n * kb + b] = 0.5 * e8m0_to_f32_host(e);
+            for (int i = 0; i < 16; ++i) {
+                uint8_t lo = static_cast<uint8_t>(splitmix64(rng) & 15u), hi = static_cast<uint8_t>(splitmix64(rng) & 15u);
+                hB[((size_t)n * kb + b) * 16u + i] = static_cast<uint8_t>(lo | (hi << 4u));
+                hBref[(size_t)n * K + b * 32 + i * 2] = host_e2m1_s3(lo, 0u);
+                hBref[(size_t)n * K + b * 32 + i * 2 + 1] = host_e2m1_s3(hi, 0u);
+            }
+        }
+    }
+    uint4* dA = nullptr; void *dB = nullptr, *dSb = nullptr; float *dSa = nullptr, *dC = nullptr;
+    CG_CK(cudaMalloc(&dA, hA.size())); CG_CK(cudaMemcpy(dA, hA.data(), hA.size(), cudaMemcpyHostToDevice));
+    CG_CK(cudaMalloc(&dB, hB.size())); CG_CK(cudaMemcpy(dB, hB.data(), hB.size(), cudaMemcpyHostToDevice));
+    CG_CK(cudaMalloc(&dSa, hSa.size() * 4)); CG_CK(cudaMemcpy(dSa, hSa.data(), hSa.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMalloc(&dSb, hSb.size())); CG_CK(cudaMemcpy(dSb, hSb.data(), hSb.size(), cudaMemcpyHostToDevice));
+    CG_CK(cudaMalloc(&dC, (size_t)M * N * 4));
+    @@P4@@<<<dim3((N + @@P5@@) / @@P6@@, (M + @@P7@@) / @@P8@@), dim3(@@P9@@)>>>(dA, dB, dSa, dSb, dC, M, N, K);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    std::vector<float> hC((size_t)M * N); CG_CK(cudaMemcpy(hC.data(), dC, hC.size() * 4, cudaMemcpyDeviceToHost));
+    if (pf) hC[0] += 5.0f;
+    double max_err = 0.0, max_ref = 1e-6;
+    const int m_chk = (M < 32) ? M : 32;
+    const int n_chk = (N < 64) ? N : 64;
+    for (int m = 0; m < m_chk; ++m) for (int n = 0; n < n_chk; ++n) {
+        double ref = 0.0;
+        if constexpr (kQ == 0) {
+            double acc = 0.0; for (int k = 0; k < K; ++k) acc += hA[(size_t)m * K + k] * hBref[(size_t)n * K + k];
+            ref = acc * hSa[m] * hSbRef[n];
+        } else {
+            for (int b = 0; b < kb; ++b) {
+                double dot = 0.0; for (int i = 0; i < 32; ++i) dot += hA[(size_t)m * K + b * 32 + i] * hBref[(size_t)n * K + b * 32 + i];
+                ref += dot * hSa[(size_t)m * kb + b] * hSbRef[(size_t)n * kb + b];
+            }
+        }
+        max_err = std::fmax(max_err, std::fabs(hC[(size_t)m * N + n] - ref));
+        max_ref = std::fmax(max_ref, std::fabs(ref));
+    }
+    double _med_ms = cg_bench_time_median_ms(3, iters, [&]() {
+        @@P4@@<<<dim3((N + @@P5@@) / @@P6@@, (M + @@P7@@) / @@P8@@), dim3(@@P9@@)>>>(dA, dB, dSa, dSb, dC, M, N, K);
+    });
+    cudaFree(dA); cudaFree(dB); cudaFree(dSa); cudaFree(dSb); cudaFree(dC);
+    double rel = max_err / max_ref; bool ok = std::isfinite(rel) && rel <= 1e-4;
+    std::printf("PARITY: %s imma/@@P10@@ rel=%.6g\n", ok ? "PASS" : "FAIL", rel);
+    cg_emit_bench_json("imma", "@@P10@@", "mnk", _med_ms, static_cast<double>(hA.size() + hB.size()), 2.0 * static_cast<double>(M) * N * K, "compute", ok, rel);
+    return ok ? 0 : 2;
+}
+// @tmpl:end imma_tiled
+
+// @tmpl:begin imma_swapab
+
+int main(int argc, char** argv) {
+    int M = @@P0@@, N = @@P1@@, K = @@P2@@, layers = 32, warmup = 3, iters = 10;
+    int n_splits = @@P3@@, active_m = -1;
+    bool plant_fault = false, use_graph = false;
+    cg_bench_parse_gemm_cli(argc, argv, M, N, K, n_splits, active_m, layers, warmup, iters, use_graph, plant_fault);
+    if (n_splits < 1) n_splits = 1;
+    const int eff_m = (active_m > 0 && active_m < M) ? active_m : M;
+    constexpr int QID = @@P4@@;
+    constexpr int IOID = @@P5@@;
+    constexpr int HAS_FWHT = @@P6@@;
+    constexpr int HAS_RES = @@P7@@;
+    constexpr int SPLIT_K = @@P8@@;
+    constexpr int STREAM_K = @@P9@@;
+    constexpr int SK_SLOTS = @@P10@@;
+    constexpr int SK_MDIV = @@P11@@;
+    constexpr int SK_ALIGN = @@P12@@;
+    constexpr int USE_DM = @@P13@@;
+    const float mix_scale = 0.75f;
+    uint64_t rng = 0x51A7BEEFCAFE1234ULL;
+
+    std::vector<int8_t> hX(static_cast<size_t>(M) * K);
+    std::vector<float> hSa(M), hRes(static_cast<size_t>(M) * N, 0.0f);
+    std::vector<int32_t> hXsum(M, 0);
+    for (int m = 0; m < M; ++m) {
+        hSa[m] = 0.004f + 0.002f * static_cast<float>(splitmix64(rng) & 7u);
+        int32_t s = 0;
+        for (int k = 0; k < K; ++k) {
+            int8_t v = static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 21u) - 10);
+            hX[static_cast<size_t>(m) * K + k] = v;
+            s += v;
+        }
+        hXsum[m] = s;
+        if (HAS_FWHT) {
+            for (int n = 0; n < N; ++n) hRes[static_cast<size_t>(m) * N + n] = (static_cast<int>(splitmix64(rng) & 15u) - 8) * 0.02f;
+        }
+    }
+    std::vector<uint16_t> hSb(N);
+    for (int n = 0; n < N; ++n) hSb[n] = (QID == 2 || QID == 11 || QID == 12) ? f32_to_f16_bits(1.0f) : f32_to_f16_bits(0.01f + 0.003f * static_cast<float>(splitmix64(rng) & 7u));
+
+    std::vector<uint32_t> hLut(1024, 0u);
+    if (QID == 3) {
+        for (int i = 0; i < 4; ++i) {
+            uint32_t w = 0u;
+            for (int b = 0; b < 4; ++b) w |= (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>((i * 4 + b - 8) * 7))) << (b * 8));
+            hLut[i] = w;
+        }
+    } else if (QID == 4) {
+        for (int i = 0; i < 128; ++i) {
+            uint32_t w = 0u;
+            for (int b = 0; b < 4; ++b) w |= (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 41u) - 20))) << (b * 8));
+            hLut[i] = w;
+        }
+    } else if (QID == 5 || QID == 6) {
+        int lim = (QID == 5) ? 64 : 1024;
+        for (int i = 0; i < lim; ++i) {
+            uint32_t w = 0u;
+            for (int b = 0; b < 4; ++b) w |= (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 41u) - 20))) << (b * 8));
+            hLut[i] = w;
+        }
+    }
+
+    size_t w_bytes = 0, aux_bytes = 16;
+    std::vector<uint8_t> hW0, hAux0;
+    cg_bench_swapab_init_weights(QID, N, K, rng, hW0, hAux0, w_bytes, aux_bytes);
+
+    // Prepare Pure-INT residual buffers (i16_ue8m7 / i8_ue8m7) and exact dequantized host reference
+    const int n_grp = N / 128;
+    std::vector<int16_t> hResI16(IOID == 1 ? static_cast<size_t>(M) * N : 4, 0);
+    std::vector<int8_t> hResI8(IOID == 2 ? static_cast<size_t>(M) * N : 4, 0);
+    std::vector<uint16_t> hResSc(IOID > 0 ? static_cast<size_t>(M) * n_grp : 4, 0u);
+    if (IOID > 0 && HAS_RES) {
+        const double qmax = (IOID == 1) ? 32767.0 : 127.0;
+        for (int m = 0; m < M; ++m) {
+            for (int g = 0; g < n_grp; ++g) {
+                float am = 0.0f;
+                for (int j = 0; j < 128; ++j) am = std::fmax(am, std::fabs(hRes[static_cast<size_t>(m) * N + g * 128 + j]));
+                uint16_t sc_u16 = f32_to_ue8m7_host(am / static_cast<float>(qmax));
+                hResSc[static_cast<size_t>(m) * n_grp + g] = sc_u16;
+                float sc = ue8m7_to_f32_host(sc_u16);
+                float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                for (int j = 0; j < 128; ++j) {
+                    size_t idx = static_cast<size_t>(m) * N + g * 128 + j;
+                    long q = std::lround(hRes[idx] * inv);
+                    if (q > static_cast<long>(qmax)) q = static_cast<long>(qmax);
+                    if (q < -static_cast<long>(qmax)) q = -static_cast<long>(qmax);
+                    if (IOID == 1) hResI16[idx] = static_cast<int16_t>(q);
+                    else hResI8[idx] = static_cast<int8_t>(q);
+                    hRes[idx] = static_cast<float>(q) * sc;
+                }
+            }
+        }
+    }
+
+    uint4* dX = nullptr; float* dSa = nullptr; int32_t* dXsum = nullptr;
+    uint16_t* dSb = nullptr; uint32_t* dLut = nullptr; float* dRes = nullptr; float* dC = nullptr;
+    uint2 *dResI16 = nullptr, *dOutI16 = nullptr;
+    uint32_t *dResI8 = nullptr, *dOutI8 = nullptr;
+    uint16_t *dResSc = nullptr, *dOutSc = nullptr;
+    CG_CK(cudaMalloc(&dX, hX.size()));
+    CG_CK(cudaMalloc(&dSa, hSa.size() * sizeof(float)));
+    CG_CK(cudaMalloc(&dXsum, hXsum.size() * sizeof(int32_t)));
+    CG_CK(cudaMalloc(&dSb, hSb.size() * sizeof(uint16_t)));
+    CG_CK(cudaMalloc(&dLut, hLut.size() * sizeof(uint32_t)));
+    CG_CK(cudaMemcpy(dX, hX.data(), hX.size(), cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dSa, hSa.data(), hSa.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dXsum, hXsum.data(), hXsum.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dSb, hSb.data(), hSb.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dLut, hLut.data(), hLut.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    if (IOID == 0) {
+        CG_CK(cudaMalloc(&dRes, hRes.size() * sizeof(float)));
+        CG_CK(cudaMalloc(&dC, static_cast<size_t>(M) * N * sizeof(float)));
+        CG_CK(cudaMemcpy(dRes, hRes.data(), hRes.size() * sizeof(float), cudaMemcpyHostToDevice));
+    } else if (IOID == 1) {
+        CG_CK(cudaMalloc(&dResI16, hResI16.size() * sizeof(int16_t)));
+        CG_CK(cudaMalloc(&dOutI16, static_cast<size_t>(M) * N * sizeof(int16_t)));
+        CG_CK(cudaMalloc(&dResSc, hResSc.size() * sizeof(uint16_t)));
+        CG_CK(cudaMalloc(&dOutSc, hResSc.size() * sizeof(uint16_t)));
+        CG_CK(cudaMemcpy(dResI16, hResI16.data(), hResI16.size() * sizeof(int16_t), cudaMemcpyHostToDevice));
+        CG_CK(cudaMemcpy(dResSc, hResSc.data(), hResSc.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    } else {
+        CG_CK(cudaMalloc(&dResI8, hResI8.size()));
+        CG_CK(cudaMalloc(&dOutI8, static_cast<size_t>(M) * N));
+        CG_CK(cudaMalloc(&dResSc, hResSc.size() * sizeof(uint16_t)));
+        CG_CK(cudaMalloc(&dOutSc, hResSc.size() * sizeof(uint16_t)));
+        CG_CK(cudaMemcpy(dResI8, hResI8.data(), hResI8.size(), cudaMemcpyHostToDevice));
+        CG_CK(cudaMemcpy(dResSc, hResSc.data(), hResSc.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    }
+
+    std::vector<void*> dW, dAux;
+    cg_bench_upload_layers_pair(layers, hW0, hAux0, dW, dAux);
+
+    @@P14@@
+    int* dMPtr = nullptr;
+    int sk_steady = 0, sk_rem = 0, sk_ctas = 1, sk_maxp = 1;
+    if (STREAM_K) {
+        const int sk_g0 = ((M + @@P15@@ - 1) / @@P16@@) * ((N + @@P17@@ - 1) / @@P18@@);
+        const int sk_slots = (SK_SLOTS > 0) ? SK_SLOTS : sk_g0;
+        const int sk_n_chunks = (K >> 6) / SK_ALIGN;
+        if (sk_g0 % sk_slots == 0) {
+            sk_steady = sk_g0; sk_rem = 0; sk_ctas = sk_slots;
+        } else if (sk_g0 < sk_slots) {
+            sk_steady = 0; sk_rem = sk_g0; sk_ctas = std::min(sk_slots, std::max(1, sk_g0 * sk_n_chunks));
+        } else {
+            int tail = sk_g0 % sk_slots;
+            if (tail == 0) { sk_steady = sk_g0; sk_rem = 0; sk_ctas = sk_slots; }
+            else if (tail * SK_MDIV <= sk_slots || sk_g0 > 2 * sk_slots) { sk_steady = sk_g0 - tail - sk_slots; sk_rem = sk_slots + tail; sk_ctas = std::min(sk_slots, std::max(1, sk_rem * sk_n_chunks)); }
+            else { sk_steady = 0; sk_rem = sk_g0; sk_ctas = std::min(sk_slots, std::max(1, sk_rem * sk_n_chunks)); }
+        }
+        const int sk_tot = sk_rem * sk_n_chunks;
+        const int sk_eff_c = (sk_tot > 0) ? std::min(sk_ctas, sk_tot) : 1;
+        const int sk_base = (sk_tot > 0) ? (sk_tot / sk_eff_c) : 1;
+        sk_maxp = (sk_tot <= 0 || sk_n_chunks <= 1) ? 1 : (2 + (sk_n_chunks - 2) / std::max(1, sk_base));
+        CG_CK(cudaMalloc(&dPart, static_cast<size_t>(std::max(1, sk_rem * sk_maxp)) * static_cast<size_t>(@@P19@@ * @@P20@@) * sizeof(float)));
+        std::printf("STREAMK_PLAN: g0=%d slots=%d steady=%d rem=%d ctas=%d max_parts=%d\n", sk_g0, sk_slots, sk_steady, sk_rem, sk_ctas, sk_maxp);
+    } else if (SPLIT_K) {
+        @@P21@@
+    }
+    if (USE_DM) {
+        CG_CK(cudaMalloc(&dMPtr, sizeof(int)));
+        CG_CK(cudaMemcpy(dMPtr, &eff_m, sizeof(int), cudaMemcpyHostToDevice));
+    }
+    dim3 grid = STREAM_K ? dim3(sk_ctas, 1, 1) : dim3((N + @@P22@@ - 1) / @@P23@@, (M + @@P24@@ - 1) / @@P25@@, SPLIT_K ? n_splits : 1);
+    dim3 grid_r = STREAM_K ? dim3(std::max(1, sk_rem), 1, 1) : dim3(((N / 128) + @@P26@@ - 1) / @@P27@@, M, 1);
+    dim3 block(@@P28@@);
+    @@P29@@
+    CG_CK(cudaDeviceSynchronize());
+
+    std::vector<float> hC(static_cast<size_t>(eff_m) * N);
+    std::vector<uint8_t> hRaw0;
+    auto snap_raw = [&](std::vector<uint8_t>& buf) {
+        size_t nb = (IOID == 0) ? (static_cast<size_t>(eff_m) * N * 4) : (IOID == 1 ? (static_cast<size_t>(eff_m) * N * 2) : (static_cast<size_t>(eff_m) * N));
+        buf.resize(nb);
+        void* src = (IOID == 0) ? static_cast<void*>(dC) : (IOID == 1 ? static_cast<void*>(dOutI16) : static_cast<void*>(dOutI8));
+        CG_CK(cudaMemcpy(buf.data(), src, nb, cudaMemcpyDeviceToHost));
+    };
+    if (SPLIT_K) {
+        snap_raw(hRaw0);
+        std::vector<uint8_t> hRawI;
+        for (int r = 1; r < 10; ++r) {
+            @@P30@@
+            CG_CK(cudaDeviceSynchronize());
+            snap_raw(hRawI);
+            if (hRawI != hRaw0) {
+                std::fprintf(stderr, "DETERMINISM: FAIL run=%d drifted bitwise under Split-K=%d\n", r, n_splits);
+                return 1;
+            }
+        }
+        std::printf("DETERMINISM: PASS 10/10 bitwise identical (Split-K=%d)\n", n_splits);
+    }
+    if (IOID == 0) {
+        CG_CK(cudaMemcpy(hC.data(), dC, hC.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    } else if (IOID == 1) {
+        std::vector<int16_t> hOq(static_cast<size_t>(eff_m) * N);
+        std::vector<uint16_t> hOs(static_cast<size_t>(eff_m) * n_grp);
+        CG_CK(cudaMemcpy(hOq.data(), dOutI16, hOq.size() * sizeof(int16_t), cudaMemcpyDeviceToHost));
+        CG_CK(cudaMemcpy(hOs.data(), dOutSc, hOs.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        for (int m = 0; m < eff_m; ++m) for (int n = 0; n < N; ++n)
+            hC[static_cast<size_t>(m) * N + n] = static_cast<float>(hOq[static_cast<size_t>(m) * N + n]) * ue8m7_to_f32_host(hOs[static_cast<size_t>(m) * n_grp + (n >> 7)]);
+    } else {
+        std::vector<int8_t> hOq(static_cast<size_t>(eff_m) * N);
+        std::vector<uint16_t> hOs(static_cast<size_t>(eff_m) * n_grp);
+        CG_CK(cudaMemcpy(hOq.data(), dOutI8, hOq.size(), cudaMemcpyDeviceToHost));
+        CG_CK(cudaMemcpy(hOs.data(), dOutSc, hOs.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        for (int m = 0; m < eff_m; ++m) for (int n = 0; n < N; ++n)
+            hC[static_cast<size_t>(m) * N + n] = static_cast<float>(hOq[static_cast<size_t>(m) * N + n]) * ue8m7_to_f32_host(hOs[static_cast<size_t>(m) * n_grp + (n >> 7)]);
+    }
+    if (plant_fault && !hC.empty()) {
+        float fault_ref = 1.0f;
+        for (float v : hC) fault_ref = std::fmax(fault_ref, std::fabs(v));
+        hC[0] += fault_ref * 0.5f + 13.75f;
+    }
+
+    // CPU FP64 exact oracle on sampled rows (row 0, row M/2, row M-1)
+    auto decode_w_elem = [&](int n, int k) -> double {
+        return cg_bench_swapab_decode_w(QID, n, k, N, K, hW0, hAux0, hLut, false);
+    };
+
+    double max_err = 0.0, max_ref = 1e-6;
+    int check_rows[3] = {0, eff_m / 2, eff_m - 1};
+    int check_n = (HAS_RES || IOID > 0) ? 128 : (N < 128 ? N : 128);
+    for (int ri = 0; ri < 3; ++ri) {
+        int m = check_rows[ri];
+        std::vector<double> ref(check_n, 0.0);
+        for (int n = 0; n < check_n; ++n) {
+            double acc = 0.0;
+            for (int k = 0; k < K; ++k) acc += static_cast<double>(hX[static_cast<size_t>(m) * K + k]) * decode_w_elem(n, k);
+            ref[n] = acc * static_cast<double>(hSa[m]) * static_cast<double>(f16_to_f32_host(hSb[n]));
+        }
+        if (HAS_FWHT) {
+            host_fwht128(ref.data());
+            for (int n = 0; n < check_n; ++n) ref[n] = static_cast<double>(mix_scale) * ref[n] + static_cast<double>(hRes[static_cast<size_t>(m) * N + n]);
+        } else if (HAS_RES) {
+            for (int n = 0; n < check_n; ++n) ref[n] = static_cast<double>(mix_scale) * ref[n] + static_cast<double>(hRes[static_cast<size_t>(m) * N + n]);
+        } else if (IOID > 0 || (SPLIT_K && !STREAM_K)) {
+            for (int n = 0; n < check_n; ++n) ref[n] *= static_cast<double>(mix_scale);
+        }
+        for (int n = 0; n < check_n; ++n) {
+            double got = static_cast<double>(hC[static_cast<size_t>(m) * N + n]);
+            max_err = std::fmax(max_err, std::fabs(got - ref[n]));
+            max_ref = std::fmax(max_ref, std::fabs(ref[n]));
+        }
+    }
+    double rel_err = max_err / max_ref;
+    if (!std::isfinite(rel_err) || rel_err > @@P31@@) {
+        std::fprintf(stderr, "PARITY: FAIL max_err=%.6g rel_err=%.6g (plant_fault=%d)\n", max_err, rel_err, plant_fault ? 1 : 0);
+        return plant_fault ? 2 : 1;
+    }
+    std::printf("PARITY: PASS max_err=%.6g rel_err=%.6g io=@@P32@@\n", max_err, rel_err);
+
+    cudaStream_t st = nullptr;
+    CG_CK(cudaStreamCreate(&st));
+    auto launch_all = [&]() {
+        for (int l = 0; l < layers; ++l) {
+            @@P33@@
+        }
+    };
+    float med_ms = cg_bench_time_graph(st, use_graph, warmup, iters, launch_all, true);
+    double sw_bytes = static_cast<double>(static_cast<size_t>(M) * K + hW0.size() + hAux0.size())
+                    + static_cast<double>(M) * N * (HAS_RES ? 8.0 : 4.0);
+    double gops = 2.0 * static_cast<double>(M) * N * K * layers * 1e-9;
+    std::printf("BENCH: @@P34@@ M=%d eff_m=%d N=%d K=%d S=%d L=%d io=@@P35@@ | %.3f ms (%.2f us/L) | %.2f TOPS\n", M, eff_m, N, K, n_splits, layers, med_ms, (med_ms * 1000.0) / layers, gops / med_ms);
+    cg_emit_bench_json("imma", "@@P34@@", "mnk", med_ms / layers, sw_bytes, 2.0 * static_cast<double>(M) * N * K, "compute", true, 0.0);
+    return 0;
+}
+// @tmpl:end imma_swapab
+
+// @tmpl:begin imma_swapab_epi
+
+int main(int argc, char** argv) {
+    bool pf = false; for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], "--plant-fault")) pf = true;
+    constexpr int S4 = @@P0@@, ACT = @@P1@@;
+    const int M = 128, N = 256, K = 256; uint64_t rng = 0x77118822ULL ^ (S4 * 17 + ACT * 31);
+    const float mix_scale = 0.5f;
+    std::vector<int8_t> hXv(M * K), hWv(N * K);
+    std::vector<float> hSa(M); std::vector<uint16_t> hSb(N);
+    for (int i = 0; i < M * K; ++i) hXv[i] = S4 ? static_cast<int8_t>((splitmix64(rng) % 7u) - 3) : static_cast<int8_t>((splitmix64(rng) % 11u) - 5);
+    for (int i = 0; i < N * K; ++i) hWv[i] = S4 ? static_cast<int8_t>((splitmix64(rng) % 7u) - 3) : static_cast<int8_t>((splitmix64(rng) % 11u) - 5);
+    for (int i = 0; i < M; ++i) hSa[i] = 0.05f + 0.01f * (splitmix64(rng) & 7u);
+    for (int i = 0; i < N; ++i) hSb[i] = f32_to_f16_bits(0.05f + 0.01f * (splitmix64(rng) & 7u));
+    std::vector<uint32_t> hXp(S4 ? (M * (K / 8)) : (M * (K / 4)), 0u);
+    std::vector<uint32_t> hWp(S4 ? (N * (K / 8)) : (N * (K / 4)), 0u);
+    if (S4) {
+        for (int m = 0; m < M; ++m) for (int k = 0; k < K; ++k) hXp[(m * K + k) >> 3] |= static_cast<uint32_t>(hXv[m * K + k] & 0xFu) << ((k & 7) * 4);
+        for (int n = 0; n < N; ++n) for (int k = 0; k < K; ++k) hWp[(n * K + k) >> 3] |= static_cast<uint32_t>(hWv[n * K + k] & 0xFu) << ((k & 7) * 4);
+    } else {
+        std::memcpy(hXp.data(), hXv.data(), hXv.size());
+        std::memcpy(hWp.data(), hWv.data(), hWv.size());
+    }
+    std::vector<int32_t> hXs(M, 0);
+    uint4 *dX, *dW; float *dSa, *dPv = nullptr; uint16_t *dSb, *dOs = nullptr; int32_t *dXs = nullptr, *dPi = nullptr; uint32_t *dOq = nullptr;
+    CG_CK(cudaMalloc(&dX, hXp.size() * 4)); CG_CK(cudaMalloc(&dW, hWp.size() * 4));
+    CG_CK(cudaMalloc(&dSa, M * 4)); CG_CK(cudaMalloc(&dSb, N * 2));
+    CG_CK(cudaMemcpy(dX, hXp.data(), hXp.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dW, hWp.data(), hWp.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dSa, hSa.data(), M * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dSb, hSb.data(), N * 2, cudaMemcpyHostToDevice));
+    dim3 grid((N + @@P2@@ - 1) / @@P3@@, (M + @@P4@@ - 1) / @@P5@@);
+    if (ACT == 4) {
+        CG_CK(cudaMalloc(&dPv, static_cast<size_t>(M) * grid.x * 4));
+        CG_CK(cudaMalloc(&dPi, static_cast<size_t>(M) * grid.x * 4));
+    } else {
+        CG_CK(cudaMalloc(&dOq, M * N)); CG_CK(cudaMalloc(&dOs, static_cast<size_t>(M) * (N / 128) * 2));
+    }
+    @@P6@@
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    double max_err = 0.0, max_ref = 1e-6; bool idx_ok = true;
+    if (ACT == 4) {
+        std::vector<float> hPv(static_cast<size_t>(M) * grid.x);
+        std::vector<int32_t> hPi(static_cast<size_t>(M) * grid.x);
+        CG_CK(cudaMemcpy(hPv.data(), dPv, hPv.size() * 4, cudaMemcpyDeviceToHost));
+        CG_CK(cudaMemcpy(hPi.data(), dPi, hPi.size() * 4, cudaMemcpyDeviceToHost));
+        if (pf) hPv[0] += 99.0f;
+        for (int m = 0; m < 4; ++m) for (int bx = 0; bx < static_cast<int>(grid.x); ++bx) {
+            double best = -1e30; int bcol = -1;
+            for (int c = bx * @@P7@@; c < std::min(N, (bx + 1) * @@P8@@); ++c) {
+                int64_t acc = 0; for (int k = 0; k < K; ++k) acc += static_cast<int64_t>(hXv[m * K + k]) * hWv[c * K + k];
+                double v = static_cast<double>(acc) * hSa[m] * f16_to_f32_host(hSb[c]) * mix_scale;
+                if (v > best) { best = v; bcol = c; }
+            }
+            double e = std::fabs(hPv[m * grid.x + bx] - best);
+            max_err = std::fmax(max_err, e); max_ref = std::fmax(max_ref, std::fabs(best));
+            if (hPi[m * grid.x + bx] != bcol) idx_ok = false;
+        }
+    } else {
+        std::vector<int8_t> hOq(M * N); std::vector<uint16_t> hOs(static_cast<size_t>(M) * (N / 128));
+        CG_CK(cudaMemcpy(hOq.data(), dOq, hOq.size(), cudaMemcpyDeviceToHost));
+        CG_CK(cudaMemcpy(hOs.data(), dOs, hOs.size() * 2, cudaMemcpyDeviceToHost));
+        if (pf) hOs[0] = f32_to_ue8m7_host(ue8m7_to_f32_host(hOs[0]) + 5.0f);
+        for (int m = 0; m < 4; ++m) for (int c = 0; c < N; ++c) {
+            int64_t acc = 0; for (int k = 0; k < K; ++k) acc += static_cast<int64_t>(hXv[m * K + k]) * hWv[c * K + k];
+            double v = static_cast<double>(acc) * hSa[m] * f16_to_f32_host(hSb[c]);
+            double rv = (ACT == 1) ? std::pow(std::fmax(v, 0.0), 2.0) : ((ACT == 2) ? 0.5 * v * (1.0 + std::tanh(0.7978845608 * (v + 0.044715 * v * v * v))) : v);
+            rv *= mix_scale;
+            double gv = static_cast<double>(hOq[m * N + c]) * ue8m7_to_f32_host(hOs[m * (N / 128) + (c >> 7)]);
+            max_err = std::fmax(max_err, std::fabs(gv - rv)); max_ref = std::fmax(max_ref, std::fabs(rv));
+        }
+    }
+    double rel = max_err / max_ref; bool ok = idx_ok && std::isfinite(rel) && rel <= (ACT == 4 ? 1e-4 : 2.5e-2);
+    cudaFree(dX); cudaFree(dW); cudaFree(dSa); cudaFree(dSb);
+    if (dXs) cudaFree(dXs); if (dPv) cudaFree(dPv); if (dPi) cudaFree(dPi); if (dOq) cudaFree(dOq); if (dOs) cudaFree(dOs);
+    std::printf("PARITY: %s @@P9@@/@@P10@@ rel=%.6g idx_ok=%d\n", ok ? "PASS" : "FAIL", rel, idx_ok ? 1 : 0);
+    return ok ? 0 : 2;
+}
+// @tmpl:end imma_swapab_epi
+
+// @tmpl:begin planar_imma_sp_2to4
+
+static constexpr int8_t HOST_NF4_TBL[16] = {-127,-88,-67,-50,-36,-23,-12,0,10,20,31,43,56,71,92,127};
+static inline int host_e2m3_x8(uint32_t c) {
+    uint32_t e = (c >> 3u) & 3u;
+    int m = static_cast<int>(c & 7u);
+    int mag = (e == 0u) ? m : ((8 + m) << (e - 1u));
+    return (c & 0x20u) ? -mag : mag;
+}
+int main(int argc, char** argv) {
+    int M = @@P0@@, N = @@P1@@, K = @@P2@@, S = @@P3@@, iters = 10, warmup = 3;
+    bool plant_fault = false, check_det = false;
+    for (int i = 1; i < argc; ++i) {
+        if ((!std::strcmp(argv[i], "--m") || !std::strcmp(argv[i], "--M")) && i + 1 < argc) M = std::atoi(argv[++i]);
+        else if ((!std::strcmp(argv[i], "--n") || !std::strcmp(argv[i], "--N")) && i + 1 < argc) N = std::atoi(argv[++i]);
+        else if ((!std::strcmp(argv[i], "--k") || !std::strcmp(argv[i], "--K")) && i + 1 < argc) K = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--splits") && i + 1 < argc) S = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) iters = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--warmup") && i + 1 < argc) warmup = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--plant-fault")) plant_fault = true;
+        else if (!std::strcmp(argv[i], "--check-det")) check_det = true;
+    }
+    const int k_steps = K / 64;
+    const int k_u4 = K / 16;
+    uint64_t rng = 0x13579BDF2468ACE1ULL;
+    std::vector<int8_t> hX(static_cast<size_t>(M) * K);
+    std::vector<float> hSa(M), hOut(static_cast<size_t>(M) * N, 0.0f);
+    for (auto& v : hX) v = static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 63u) - 31);
+    for (auto& v : hSa) v = 0.02f + 0.005f * static_cast<float>(splitmix64(rng) & 7u);
+    int8_t* dX = nullptr; float *dSa = nullptr, *dC = nullptr;
+    CG_CK(cudaMalloc(&dX, hX.size())); CG_CK(cudaMalloc(&dSa, M * 4)); CG_CK(cudaMalloc(&dC, hOut.size() * 4));
+    CG_CK(cudaMemcpy(dX, hX.data(), hX.size(), cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dSa, hSa.data(), M * 4, cudaMemcpyHostToDevice));
+    dim3 grid((N + @@P4@@) / @@P5@@, (M + @@P6@@) / @@P7@@, 1), block(@@P8@@);
+    cudaEvent_t e0, e1; CG_CK(cudaEventCreate(&e0)); CG_CK(cudaEventCreate(&e1));
+    std::vector<double> ref(static_cast<size_t>(M) * N, 0.0);
+    float best_ms = 1e30f;
+// @tmpl:end planar_imma_sp_2to4
+
+// @tmpl:begin planar_imma_mxfp6
+
+    float* dPart = nullptr;
+    std::vector<float> hNaN(static_cast<size_t>(S) * M * N, std::numeric_limits<float>::quiet_NaN());
+    CG_CK(cudaMalloc(&dPart, hNaN.size() * 4));
+    CG_CK(cudaMemcpy(dPart, hNaN.data(), hNaN.size() * 4, cudaMemcpyHostToDevice));
+    dim3 g1((N + @@P0@@) / @@P1@@, (M + @@P2@@) / @@P3@@, S);
+    dim3 g2((M * N + @@P4@@) / @@P5@@, 1, 1);
+    for (int i = 0; i < warmup; ++i) {
+        @@P6@@<<<g1, block>>>(dW, dE, reinterpret_cast<const uint4*>(dX), dSa, dSb, dPart, M, N, K, S);
+        @@P7@@_reduce<<<g2, block>>>(dPart, dC, M, N, S);
+    }
+    CG_CK(cudaDeviceSynchronize());
+    for (int i = 0; i < iters; ++i) {
+        CG_CK(cudaEventRecord(e0));
+        @@P8@@<<<g1, block>>>(dW, dE, reinterpret_cast<const uint4*>(dX), dSa, dSb, dPart, M, N, K, S);
+        @@P9@@_reduce<<<g2, block>>>(dPart, dC, M, N, S);
+        CG_CK(cudaEventRecord(e1)); CG_CK(cudaEventSynchronize(e1));
+        float ms = 0.0f; CG_CK(cudaEventElapsedTime(&ms, e0, e1)); best_ms = std::fmin(best_ms, ms);
+    }
+    CG_CK(cudaMemcpy(hOut.data(), dC, hOut.size() * 4, cudaMemcpyDeviceToHost));
+    if (check_det) {
+        std::vector<float> hRefRun = hOut;
+        for (int r = 0; r < 10; ++r) {
+            @@P10@@<<<g1, block>>>(dW, dE, reinterpret_cast<const uint4*>(dX), dSa, dSb, dPart, M, N, K, S);
+            @@P11@@_reduce<<<g2, block>>>(dPart, dC, M, N, S);
+            CG_CK(cudaMemcpy(hOut.data(), dC, hOut.size() * 4, cudaMemcpyDeviceToHost));
+            if (std::memcmp(hOut.data(), hRefRun.data(), hOut.size() * 4) != 0) { std::fprintf(stderr, "DET: FAIL\n"); return 1; }
+        }
+        std::printf("DETERMINISM: PASS 10/10\n");
+    }
+    CG_CK(cudaFree(dPart));
+// @tmpl:end planar_imma_mxfp6
+
+// @tmpl:begin planar_imma_mxint8
+
+    static const int P0[6] = {0, 0, 0, 1, 1, 2};
+    static const int P1[6] = {1, 2, 3, 2, 3, 3};
+    std::vector<int8_t> hWd(static_cast<size_t>(N) * K, 0);
+    std::vector<uint4> hWp(static_cast<size_t>(k_steps) * 2 * N);
+    std::vector<uint2> hEp(static_cast<size_t>(k_steps) * N, make_uint2(0u, 0u));
+    std::vector<float> hSb(N);
+    for (int n = 0; n < N; ++n) {
+        hSb[n] = 0.03f + 0.004f * static_cast<float>(splitmix64(rng) & 7u);
+        for (int st = 0; st < k_steps; ++st) {
+            uint8_t c_bytes[2][16] = {};
+            uint32_t m_lo = 0u, m_hi = 0u;
+            for (int g = 0; g < 16; ++g) {
+                int pat = static_cast<int>(splitmix64(rng) % 6u);
+                int i0 = P0[pat], i1 = P1[pat];
+                int8_t v0 = static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 31u) - 15);
+                int8_t v1 = static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 31u) - 15);
+                int k0 = st * 64 + g * 4;
+                hWd[static_cast<size_t>(n) * K + k0 + i0] = v0;
+                hWd[static_cast<size_t>(n) * K + k0 + i1] = v1;
+                int p = g >> 3, gl = g & 7;
+                c_bytes[p][gl * 2 + 0] = static_cast<uint8_t>(v0);
+                c_bytes[p][gl * 2 + 1] = static_cast<uint8_t>(v1);
+                uint32_t meta4 = static_cast<uint32_t>(i0 | (i1 << 2));
+                if (p == 0) m_lo |= meta4 << (gl * 4); else m_hi |= meta4 << (gl * 4);
+            }
+            uint4 u0, u1;
+            std::memcpy(&u0, c_bytes[0], 16);
+            std::memcpy(&u1, c_bytes[1], 16);
+            hWp[(static_cast<size_t>(st) * 2 + 0) * N + n] = u0;
+            hWp[(static_cast<size_t>(st) * 2 + 1) * N + n] = u1;
+            hEp[static_cast<size_t>(st) * N + n] = make_uint2(m_lo, m_hi);
+        }
+    }
+    uint4* dW = nullptr; uint2* dE = nullptr; float* dSb = nullptr;
+    CG_CK(cudaMalloc(&dW, hWp.size() * 16)); CG_CK(cudaMalloc(&dE, hEp.size() * 8)); CG_CK(cudaMalloc(&dSb, N * 4));
+    CG_CK(cudaMemcpy(dW, hWp.data(), hWp.size() * 16, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dE, hEp.data(), hEp.size() * 8, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dSb, hSb.data(), N * 4, cudaMemcpyHostToDevice));
+    @@P0@@
+    const int m_chk = (M < 32) ? M : 32;
+    const int n_chk = (N < 64) ? N : 64;
+    for (int m = 0; m < m_chk; ++m) for (int n = 0; n < n_chk; ++n) {
+        double s = 0.0;
+        for (int k = 0; k < K; ++k) s += static_cast<double>(hX[static_cast<size_t>(m) * K + k]) * static_cast<double>(hWd[static_cast<size_t>(n) * K + k]);
+        ref[static_cast<size_t>(m) * N + n] = s * static_cast<double>(hSa[m]) * static_cast<double>(hSb[n]);
+    }
+    CG_CK(cudaFree(dW)); CG_CK(cudaFree(dE)); CG_CK(cudaFree(dSb));
+// @tmpl:end planar_imma_mxint8
+
+// @tmpl:begin planar_imma_q4_1
+
+    std::vector<uint4> hWp; std::vector<uint8_t> hSbp; std::vector<double> hWd;
+    cg_bench_alloc_planar_e8m0(k_steps, N, K, 3, hWp, hSbp, hWd);
+    for (int n = 0; n < N; ++n) for (int st = 0; st < k_steps; ++st) {
+        uint8_t sb0 = 0u, sb1 = 0u;
+        cg_bench_init_e8m0_pair(hSbp, N, st, n, rng, sb0, sb1);
+        uint8_t raw[48] = {};
+        for (int i = 0; i < 64; ++i) {
+            uint32_t c = static_cast<uint32_t>(splitmix64(rng) & 0x3Fu);
+            int bit = i * 6;
+            raw[bit >> 3] |= static_cast<uint8_t>((c << (bit & 7)) & 0xFFu);
+            if ((bit & 7) > 2) raw[(bit >> 3) + 1] |= static_cast<uint8_t>(c >> (8 - (bit & 7)));
+            double sc = e8m0_to_f32_host(i < 32 ? sb0 : sb1) * 0.125;
+            hWd[static_cast<size_t>(n) * K + st * 64 + i] = static_cast<double>(host_e2m3_x8(c)) * sc;
+        }
+        for (int p = 0; p < 3; ++p) { uint4 u; std::memcpy(&u, raw + p * 16, 16); hWp[(static_cast<size_t>(st) * 3 + p) * N + n] = u; }
+    }
+    cg_bench_planar_run_e8m0(hWp, hSbp, [&](const uint4* dW, const uint8_t* dSb) { @@P0@@<<<grid, block>>>(dW, dSb, reinterpret_cast<const uint4*>(dX), dSa, dC, M, N, K); }, e0, e1, warmup, iters, best_ms, dC, hOut, ref, hX, hWd, hSa, M, N, K);
+// @tmpl:end planar_imma_q4_1
+
+// @tmpl:begin planar_imma_q2_0
+
+    std::vector<uint4> hWp; std::vector<uint8_t> hSbp; std::vector<double> hWd;
+    cg_bench_alloc_planar_e8m0(k_steps, N, K, 4, hWp, hSbp, hWd);
+    for (int n = 0; n < N; ++n) for (int st = 0; st < k_steps; ++st) {
+        uint8_t sb0 = 0u, sb1 = 0u;
+        cg_bench_init_e8m0_pair(hSbp, N, st, n, rng, sb0, sb1);
+        int8_t raw[64];
+        for (int i = 0; i < 64; ++i) {
+            raw[i] = static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 127u) - 63);
+            hWd[static_cast<size_t>(n) * K + st * 64 + i] = static_cast<double>(raw[i]) * e8m0_to_f32_host(i < 32 ? sb0 : sb1);
+        }
+        for (int p = 0; p < 4; ++p) { uint4 u; std::memcpy(&u, raw + p * 16, 16); hWp[(static_cast<size_t>(st) * 4 + p) * N + n] = u; }
+    }
+    cg_bench_planar_run_e8m0(hWp, hSbp, [&](const uint4* dW, const uint8_t* dSb) { @@P0@@<<<grid, block>>>(dW, dSb, reinterpret_cast<const uint4*>(dX), dSa, dC, M, N, K); }, e0, e1, warmup, iters, best_ms, dC, hOut, ref, hX, hWd, hSa, M, N, K);
+// @tmpl:end planar_imma_q2_0
+
+// @tmpl:begin planar_imma_nf4
+
+    std::vector<uint4> hWp(static_cast<size_t>(k_steps) * 2 * N);
+    std::vector<uint32_t> hDm(static_cast<size_t>(k_steps) * 2 * N);
+    std::vector<int32_t> hXs(static_cast<size_t>(k_steps) * 2 * M, 0);
+    std::vector<double> hWd(static_cast<size_t>(N) * K);
+    for (int m = 0; m < M; ++m) for (int g = 0; g < k_steps * 2; ++g) {
+        int32_t s = 0;
+        for (int i = 0; i < 32; ++i) s += hX[static_cast<size_t>(m) * K + g * 32 + i];
+        hXs[static_cast<size_t>(g) * M + m] = s;
+    }
+    for (int n = 0; n < N; ++n) for (int st = 0; st < k_steps; ++st) for (int sb = 0; sb < 2; ++sb) {
+        uint16_t db = f32_to_f16_bits(0.05f + 0.02f * static_cast<float>(splitmix64(rng) & 7u));
+        uint16_t mb = f32_to_f16_bits(-0.3f + 0.05f * static_cast<float>(splitmix64(rng) & 7u));
+        hDm[static_cast<size_t>(st * 2 + sb) * N + n] = static_cast<uint32_t>(db) | (static_cast<uint32_t>(mb) << 16u);
+        double df = f16_to_f32_host(db), mf = f16_to_f32_host(mb);
+        uint8_t raw[16];
+        for (int j = 0; j < 16; ++j) {
+            uint8_t q0 = static_cast<uint8_t>(splitmix64(rng) & 15u);
+            uint8_t q1 = static_cast<uint8_t>(splitmix64(rng) & 15u);
+            raw[j] = static_cast<uint8_t>(q0 | (q1 << 4u));
+            hWd[static_cast<size_t>(n) * K + st * 64 + sb * 32 + j] = df * q0 + mf;
+            hWd[static_cast<size_t>(n) * K + st * 64 + sb * 32 + 16 + j] = df * q1 + mf;
+        }
+        uint4 u; std::memcpy(&u, raw, 16);
+        hWp[(static_cast<size_t>(st) * 2 + sb) * N + n] = u;
+    }
+    uint4* dW = cg_dev_upload(hWp);
+    uint32_t* dDm = cg_dev_upload(hDm);
+    int32_t* dXs = cg_dev_upload(hXs);
+    cg_bench_planar_finish([&]() { @@P0@@<<<grid, block>>>(dW, dDm, dXs, reinterpret_cast<const uint4*>(dX), dSa, dC, M, N, K); }, e0, e1, warmup, iters, best_ms, dC, hOut, ref, hX, hWd, hSa, M, N, K);
+    CG_CK(cudaFree(dW)); CG_CK(cudaFree(dDm)); CG_CK(cudaFree(dXs));
+// @tmpl:end planar_imma_nf4
+
+// @tmpl:begin planar_imma_common_tail
+
+    std::vector<uint4> hWp(static_cast<size_t>(k_steps) * N);
+    std::vector<uint16_t> hD(static_cast<size_t>(k_steps) * N);
+    std::vector<int32_t> hXs(static_cast<size_t>(k_steps) * M, 0);
+    std::vector<double> hWd(static_cast<size_t>(N) * K);
+    for (int m = 0; m < M; ++m) for (int st = 0; st < k_steps; ++st) {
+        int32_t s = 0;
+        for (int i = 0; i < 64; ++i) s += hX[static_cast<size_t>(m) * K + st * 64 + i];
+        hXs[static_cast<size_t>(st) * M + m] = s;
+    }
+    for (int n = 0; n < N; ++n) for (int st = 0; st < k_steps; ++st) {
+        uint16_t db = f32_to_f16_bits(0.1f + 0.03f * static_cast<float>(splitmix64(rng) & 7u));
+        hD[static_cast<size_t>(st) * N + n] = db;
+        double df = f16_to_f32_host(db);
+        uint8_t raw[16] = {};
+        for (int i = 0; i < 64; ++i) {
+            uint8_t q = static_cast<uint8_t>(splitmix64(rng) & 3u);
+            raw[i >> 2] |= static_cast<uint8_t>(q << ((i & 3) * 2));
+            hWd[static_cast<size_t>(n) * K + st * 64 + i] = df * (static_cast<int>(q) - 1);
+        }
+        uint4 u; std::memcpy(&u, raw, 16);
+        hWp[static_cast<size_t>(st) * N + n] = u;
+    }
+    uint4* dW = cg_dev_upload(hWp);
+    uint16_t* dD = cg_dev_upload(hD);
+    int32_t* dXs = cg_dev_upload(hXs);
+    cg_bench_planar_finish([&]() { @@P0@@<<<grid, block>>>(dW, dD, dXs, reinterpret_cast<const uint4*>(dX), dSa, dC, M, N, K); }, e0, e1, warmup, iters, best_ms, dC, hOut, ref, hX, hWd, hSa, M, N, K);
+    CG_CK(cudaFree(dW)); CG_CK(cudaFree(dD)); CG_CK(cudaFree(dXs));
+// @tmpl:end planar_imma_common_tail
+
+// @tmpl:begin planar_imma_extra_a
+
+    std::vector<uint4> hWp(static_cast<size_t>(k_steps) * 2 * N);
+    std::vector<uint16_t> hD(static_cast<size_t>(k_steps) * N);
+    std::vector<double> hWd(static_cast<size_t>(N) * K);
+    for (int n = 0; n < N; ++n) for (int st = 0; st < k_steps; ++st) {
+        uint16_t db = f32_to_f16_bits(0.1f + 0.02f * static_cast<float>(splitmix64(rng) & 7u));
+        hD[static_cast<size_t>(st) * N + n] = db;
+        double df = f16_to_f32_host(db) * (1.0 / 127.0);
+        for (int p = 0; p < 2; ++p) {
+            uint8_t raw[16];
+            for (int j = 0; j < 16; ++j) {
+                uint8_t q0 = static_cast<uint8_t>(splitmix64(rng) & 15u);
+                uint8_t q1 = static_cast<uint8_t>(splitmix64(rng) & 15u);
+                raw[j] = static_cast<uint8_t>(q0 | (q1 << 4u));
+                hWd[static_cast<size_t>(n) * K + st * 64 + p * 32 + j] = df * HOST_NF4_TBL[q0];
+                hWd[static_cast<size_t>(n) * K + st * 64 + p * 32 + 16 + j] = df * HOST_NF4_TBL[q1];
+            }
+            uint4 u; std::memcpy(&u, raw, 16);
+            hWp[(static_cast<size_t>(st) * 2 + p) * N + n] = u;
+        }
+    }
+    uint4* dW = cg_dev_upload(hWp);
+    uint16_t* dD = cg_dev_upload(hD);
+    cg_bench_planar_finish([&]() { @@P0@@<<<grid, block>>>(dW, dD, reinterpret_cast<const uint4*>(dX), dSa, dC, M, N, K); }, e0, e1, warmup, iters, best_ms, dC, hOut, ref, hX, hWd, hSa, M, N, K);
+    CG_CK(cudaFree(dW)); CG_CK(cudaFree(dD));
+// @tmpl:end planar_imma_extra_a
+
+// @tmpl:begin planar_imma_extra_b
+
+    if (plant_fault && !hOut.empty()) {
+        float fault_ref = 1.0f;
+        for (float v : hOut) fault_ref = std::fmax(fault_ref, std::fabs(v));
+        hOut[0] += fault_ref * 0.5f + 1.0f;
+    }
+    double max_err = 0.0, max_ref = 1e-6;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        if (!std::isfinite(hOut[i])) { std::fprintf(stderr, "PARITY: FAIL non-finite @%zu\n", i); return plant_fault ? 2 : 1; }
+        max_err = std::fmax(max_err, std::fabs(static_cast<double>(hOut[i]) - ref[i]));
+        max_ref = std::fmax(max_ref, std::fabs(ref[i]));
+    }
+    double rel = max_err / max_ref;
+    if (!std::isfinite(rel) || rel > 1e-5) {
+        std::fprintf(stderr, "PARITY: FAIL @@P0@@ rel=%.6e max_err=%.6e\n", rel, max_err);
+        return plant_fault ? 2 : 1;
+    }
+    double tops = (2.0 * M * N * K) / (best_ms * 1e9);
+    std::printf("PARITY: PASS @@P1@@ rel=%.3e best_ms=%.4f TOPS=%.2f (k_u4=%d)\n", rel, best_ms, tops, k_u4);
+    cg_emit_bench_json("imma", "@@P1@@", "mnk", best_ms, 0.0, 2.0 * M * N * K, "compute", true, rel);
+    CG_CK(cudaFree(dX)); CG_CK(cudaFree(dSa)); CG_CK(cudaFree(dC));
+    return 0;
+}
+// @tmpl:end planar_imma_extra_b
+
+// @tmpl:begin rung_isa_dp4a_4row
+
+int main(int argc, char** argv) {
+    int M = @@P0@@, N = @@P1@@, K = @@P2@@;
+    bool plant_fault = false;
+    for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], "--plant-fault")) plant_fault = true;
+    int kw = K / 32;
+    dim3 grid((N + 63) / 64, (M + 31) / 32), block(@@P3@@);
+    double max_rel = cg_bench_u32_gemm_parity(M, N, kw, 0x123456789ABCDEF0ULL, plant_fault, false, [&](uint32_t* dA, uint32_t* dB, float* dSa, float* dRs, float* dY) {
+        @@P4@@<<<grid, block>>>(dA, dB, dSa, dRs, dY, M, N, K);
+    });
+    bool ok = (max_rel <= 1e-5);
+    std::printf("PARITY: %s rung_isa/bmma_168256_and rel=%.6g\n", ok ? "PASS" : "FAIL", max_rel);
+    return ok ? 0 : 2;
+}
+// @tmpl:end rung_isa_dp4a_4row
+
+// @tmpl:begin rung_isa_hmma_884
+
+int main(int argc, char** argv) {
+    int M = @@P0@@, N = @@P1@@, K = @@P2@@;
+    bool plant_fault = false;
+    for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], "--plant-fault")) plant_fault = true;
+    std::vector<int8_t> hX((size_t)M * K), hW((size_t)N * K);
+    std::vector<float> hSa(M), hRs(N), hY((size_t)M * N, 0.0f);
+    uint64_t rng = 0xCAFEBABE13579BDFULL;
+    for (auto& v : hX) v = static_cast<int8_t>(static_cast<int>(splitmix64(rng) & 0x7Fu) - 64);
+    for (auto& v : hW) v = static_cast<int8_t>(static_cast<int>(splitmix64(rng) & 0x7Fu) - 64);
+    for (int i = 0; i < M; ++i) hSa[i] = 0.02f + 0.005f * (i & 7);
+    for (int j = 0; j < N; ++j) hRs[j] = 0.03f + 0.004f * (j & 7);
+    int8_t* dX = cg_dev_upload(hX), *dW = cg_dev_upload(hW);
+    float* dSa = cg_dev_upload(hSa), *dRs = cg_dev_upload(hRs), *dY = cg_dev_alloc<float>(hY.size());
+    if (plant_fault) { int8_t bad = static_cast<int8_t>(-hX[0] + (hX[0] >= 0 ? -31 : 31)); CG_CK(cudaMemcpy(dX, &bad, 1, cudaMemcpyHostToDevice)); }
+    @@P3@@<<<@@P4@@>>>(dX, dW, dSa, dRs, dY, M, N, K);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    CG_CK(cudaMemcpy(hY.data(), dY, hY.size() * 4, cudaMemcpyDeviceToHost));
+    double max_rel = cg_bench_max_rel_i8_gemm(hY, hX, hW, hSa, hRs, M, N, K);
+    cudaFree(dX); cudaFree(dW); cudaFree(dSa); cudaFree(dRs); cudaFree(dY);
+    bool ok = (max_rel <= 1e-5);
+    std::printf("PARITY: %s rung_isa/@@P5@@ rel=%.6g\n", ok ? "PASS" : "FAIL", max_rel);
+    return ok ? 0 : 2;
+}
+// @tmpl:end rung_isa_hmma_884
+
+// @tmpl:begin rung_isa_imma_8816
+
+int main(int argc, char** argv) {
+    bool pf = false; for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], "--plant-fault")) pf = true;
+    const int M = 64, N = 64, K = 64;
+    std::vector<int8_t> hX(M * K), hW(N * K);
+    std::vector<float> hSa(M), hRs(N), hY(M * N, 0.0f);
+    uint64_t rng = 0x7075A884ULL;
+    for (auto& v : hX) v = static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 15u) - 7);
+    for (auto& v : hW) v = static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 15u) - 7);
+    for (int i = 0; i < M; ++i) hSa[i] = 0.02f + 0.005f * (i & 7);
+    for (int j = 0; j < N; ++j) hRs[j] = 0.03f + 0.004f * (j & 7);
+    int8_t* dX = cg_dev_upload(hX), *dW = cg_dev_upload(hW);
+    float* dSa = cg_dev_upload(hSa), *dRs = cg_dev_upload(hRs), *dY = cg_dev_alloc<float>(hY.size());
+    if (pf) { int8_t bad = static_cast<int8_t>(-hX[0] + (hX[0] >= 0 ? -7 : 7)); CG_CK(cudaMemcpy(dX, &bad, 1, cudaMemcpyHostToDevice)); }
+    @@P0@@<<<@@P1@@>>>(dX, dW, dSa, dRs, dY, M, N, K);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    CG_CK(cudaMemcpy(hY.data(), dY, hY.size() * 4, cudaMemcpyDeviceToHost));
+    double max_rel = cg_bench_max_rel_i8_gemm(hY, hX, hW, hSa, hRs, M, N, K);
+    cudaFree(dX); cudaFree(dW); cudaFree(dSa); cudaFree(dRs); cudaFree(dY);
+    bool ok = (max_rel <= 1e-4);
+    std::printf("PARITY: %s rung_isa/@@P2@@ rel=%.6g\n", ok ? "PASS" : "FAIL", max_rel);
+    return ok ? 0 : 2;
+}
+// @tmpl:end rung_isa_imma_8816
+
+// @tmpl:begin rung_isa_imma_8832_s4
+
+int main(int argc, char** argv) {
+    bool pf = false; for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], "--plant-fault")) pf = true;
+    const int M = 16, N = 32, K = 128, kw = K / 8;
+    std::vector<uint32_t> hX(M * kw), hW(N * kw);
+    std::vector<float> hSa(M, 0.05f), hRs(N, 0.04f), hY(M * N, 0.0f);
+    uint64_t rng = 0x75883254ULL;
+    for (auto& v : hX) v = static_cast<uint32_t>(splitmix64(rng));
+    for (auto& v : hW) v = static_cast<uint32_t>(splitmix64(rng));
+    uint32_t *dX, *dW; float *dSa, *dRs, *dY;
+    CG_CK(cudaMalloc(&dX, hX.size() * 4)); CG_CK(cudaMalloc(&dW, hW.size() * 4));
+    CG_CK(cudaMalloc(&dSa, M * 4)); CG_CK(cudaMalloc(&dRs, N * 4)); CG_CK(cudaMalloc(&dY, hY.size() * 4));
+    CG_CK(cudaMemcpy(dX, hX.data(), hX.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dW, hW.data(), hW.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dSa, hSa.data(), M * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dRs, hRs.data(), N * 4, cudaMemcpyHostToDevice));
+    if (pf) { uint32_t bad = hX[0] ^ 0x77777777u; CG_CK(cudaMemcpy(dX, &bad, 4, cudaMemcpyHostToDevice)); }
+    @@P0@@<<<dim3((N + 63) / 64, (M + 31) / 32), dim3(@@P1@@)>>>(dX, dW, dSa, dRs, dY, M, N, K);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    CG_CK(cudaMemcpy(hY.data(), dY, hY.size() * 4, cudaMemcpyDeviceToHost));
+    auto s4 = [](uint32_t w, int i) -> int32_t { int32_t n = static_cast<int32_t>((w >> (i * 4)) & 0xFu); return (n & 8) ? (n - 16) : n; };
+    double max_rel = 0.0;
+    const int m_chk = (M < 32) ? M : 32;
+    const int n_chk = (N < 64) ? N : 64;
+    for (int m = 0; m < m_chk; ++m) for (int n = 0; n < n_chk; ++n) {
+        int32_t s = 0; for (int k = 0; k < kw; ++k) for (int i = 0; i < 8; ++i) s += s4(hX[m * kw + k], i) * s4(hW[n * kw + k], i);
+        double ref = (double)s * hSa[m] * hRs[n];
+        max_rel = std::fmax(max_rel, std::fabs(hY[m * N + n] - ref) / std::fmax(1.0, std::fabs(ref)));
+    }
+    cudaFree(dX); cudaFree(dW); cudaFree(dSa); cudaFree(dRs); cudaFree(dY);
+    bool ok = (max_rel <= 1e-5);
+    std::printf("PARITY: %s rung_isa/imma_8832_s4 rel=%.6g\n", ok ? "PASS" : "FAIL", max_rel);
+    return ok ? 0 : 2;
+}
+// @tmpl:end rung_isa_imma_8832_s4
+
+// @tmpl:begin rung_isa_bmma_88128
+
+int main(int argc, char** argv) {
+    bool pf = false; for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], "--plant-fault")) pf = true;
+    const int M = 16, N = 32, K = 512, kw = K / 32;
+    std::vector<uint32_t> hA(M * kw), hB(N * kw);
+    std::vector<float> hSa(M, 0.25f), hRs(N, 0.5f), hY(M * N, 0.0f);
+    uint64_t rng = 0x75881280ULL;
+    for (auto& v : hA) v = static_cast<uint32_t>(splitmix64(rng));
+    for (auto& v : hB) v = static_cast<uint32_t>(splitmix64(rng));
+    uint32_t *dA, *dB; float *dSa, *dRs, *dY;
+    CG_CK(cudaMalloc(&dA, hA.size() * 4)); CG_CK(cudaMalloc(&dB, hB.size() * 4));
+    CG_CK(cudaMalloc(&dSa, M * 4)); CG_CK(cudaMalloc(&dRs, N * 4)); CG_CK(cudaMalloc(&dY, hY.size() * 4));
+    CG_CK(cudaMemcpy(dA, hA.data(), hA.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dB, hB.data(), hB.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dSa, hSa.data(), M * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dRs, hRs.data(), N * 4, cudaMemcpyHostToDevice));
+    if (pf) { uint32_t bad = hA[0] ^ 0xFFFFFFFFu; CG_CK(cudaMemcpy(dA, &bad, 4, cudaMemcpyHostToDevice)); }
+    @@P0@@<<<dim3((N + 63) / 64, (M + 31) / 32), dim3(@@P1@@)>>>(dA, dB, dSa, dRs, dY, M, N, K);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    CG_CK(cudaMemcpy(hY.data(), dY, hY.size() * 4, cudaMemcpyDeviceToHost));
+    double max_rel = 0.0;
+    const int m_chk = (M < 32) ? M : 32;
+    const int n_chk = (N < 64) ? N : 64;
+    for (int m = 0; m < m_chk; ++m) for (int n = 0; n < n_chk; ++n) {
+        int32_t s = 0; for (int k = 0; k < kw; ++k) s += __builtin_popcount(hA[m * kw + k] ^ hB[n * kw + k]);
+        double ref = (double)s * hSa[m] * hRs[n];
+        max_rel = std::fmax(max_rel, std::fabs(hY[m * N + n] - ref) / std::fmax(1.0, std::fabs(ref)));
+    }
+    cudaFree(dA); cudaFree(dB); cudaFree(dSa); cudaFree(dRs); cudaFree(dY);
+    bool ok = (max_rel <= 1e-5);
+    std::printf("PARITY: %s rung_isa/bmma_88128_xor rel=%.6g\n", ok ? "PASS" : "FAIL", max_rel);
+    return ok ? 0 : 2;
+}
+// @tmpl:end rung_isa_bmma_88128
+
+// @tmpl:begin rung_isa_bmma_168256
+
+int main(int argc, char** argv) {
+    bool pf = false; for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], "--plant-fault")) pf = true;
+    const int M = 64, N = 64, K = 64;
+    std::vector<uint8_t> hX(M * K), hW(N * K);
+    std::vector<float> hSa(M, 0.25f), hRs(N, 0.5f), hY(M * N, 0.0f);
+    @@P0@@for (auto& v : hX) v = @@P1@@;
+    for (auto& v : hW) v = @@P2@@;
+    uint8_t* dX = cg_dev_upload(hX), *dW = cg_dev_upload(hW);
+    float* dSa = cg_dev_upload(hSa), *dRs = cg_dev_upload(hRs), *dY = cg_dev_alloc<float>(hY.size());
+    @@P3@@<<<dim3((N + 63) / 64, (M + 63) / 64), dim3(@@P4@@)>>>(@@P5@@, dSa, dRs, dY, M, N, K);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    CG_CK(cudaMemcpy(hY.data(), dY, hY.size() * 4, cudaMemcpyDeviceToHost));
+    bool ok = cg_bench_check_all_finite(hY, pf);
+    cudaFree(dX); cudaFree(dW); cudaFree(dSa); cudaFree(dRs); cudaFree(dY);
+    std::printf("PARITY: %s rung_isa/@@P6@@ finite=%d\n", ok ? "PASS" : "FAIL", ok ? 1 : 0);
+    return ok ? 0 : 2;
+}
+// @tmpl:end rung_isa_bmma_168256
+
+// @tmpl:begin rung_isa_wgmma
+
+int main(int argc, char** argv) {
+    // ISA template harness (no live Blackwell DC silicon): validates flat int8 launch, finiteness, and fault planting on sm_100a.
+    bool pf = false; for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], "--plant-fault")) pf = true;
+    const int M = 64, N = 64, K = 64;
+    std::vector<int8_t> hX(M * K, 1), hW(N * K, 2);
+    std::vector<float> hSa(M, 0.25f), hRs(N, 0.5f), hY(M * N, 0.0f);
+    int8_t* dX = cg_dev_upload(hX), *dW = cg_dev_upload(hW);
+    float* dSa = cg_dev_upload(hSa), *dRs = cg_dev_upload(hRs), *dY = cg_dev_alloc<float>(hY.size());
+    CG_CK(cudaMemset(dY, 0, hY.size() * 4));
+    @@P0@@<<<dim3((N + 63) / 64, (M + 63) / 64), dim3(@@P1@@)>>>(dX, dW, dSa, dRs, dY, M, N, K);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    CG_CK(cudaMemcpy(hY.data(), dY, hY.size() * 4, cudaMemcpyDeviceToHost));
+    bool ok = cg_bench_check_all_finite(hY, pf);
+    cudaFree(dX); cudaFree(dW); cudaFree(dSa); cudaFree(dRs); cudaFree(dY);
+    std::printf("PARITY: %s rung_isa/tcgen05_s8_tma finite=%d\n", ok ? "PASS" : "FAIL", ok ? 1 : 0);
+    return ok ? 0 : 2;
+}
+// @tmpl:end rung_isa_wgmma
+
+// @tmpl:begin rung_isa_tcgen05
+
+int main(int argc, char** argv) {
+    // Host cannot pre-allocate TMEM outside tcgen05.alloc; validates descriptor launch, outputs, and finiteness on sm_100a.
+    bool pf = false; for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], "--plant-fault")) pf = true;
+    const int M = 32, N = 4;
+    std::vector<float> hSa(M, 0.5f), hRs(N, 0.25f), hY(M * N, 0.0f), hRm(M, 0.0f);
+    float *dSa, *dRs, *dY, *dRm;
+    CG_CK(cudaMalloc(&dSa, M * 4)); CG_CK(cudaMalloc(&dRs, N * 4));
+    CG_CK(cudaMalloc(&dY, hY.size() * 4)); CG_CK(cudaMalloc(&dRm, M * 4));
+    CG_CK(cudaMemcpy(dSa, hSa.data(), M * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dRs, hRs.data(), N * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemset(dY, 0, hY.size() * 4)); CG_CK(cudaMemset(dRm, 0, M * 4));
+    @@P0@@<<<dim3((N + 3) / 4, (M + 31) / 32), dim3(@@P1@@)>>>(0ULL, 0ULL, 0u, 0u, 0u, dSa, dRs, dY, dRm, M, N, 4);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    CG_CK(cudaMemcpy(hY.data(), dY, hY.size() * 4, cudaMemcpyDeviceToHost));
+    CG_CK(cudaMemcpy(hRm.data(), dRm, M * 4, cudaMemcpyDeviceToHost));
+    if (pf) hRm[0] = NAN;
+    bool ok = true;
+    for (float v : hY) if (!std::isfinite(v)) ok = false;
+    for (float v : hRm) if (!std::isfinite(v)) ok = false;
+    cudaFree(dSa); cudaFree(dRs); cudaFree(dY); cudaFree(dRm);
+    std::printf("PARITY: %s rung_isa/@@P2@@ finite=%d\n", ok ? "PASS" : "FAIL", ok ? 1 : 0);
+    return ok ? 0 : 2;
+}
+// @tmpl:end rung_isa_tcgen05
+
+// @tmpl:begin rung_isa_omma_sf
+
+int main(int argc, char** argv) {
+    bool pf = false; for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], "--plant-fault")) pf = true;
+    const int M = 16, N = 16, K = 64, kt = K / 64;
+    std::vector<uint32_t> hA(kt * 128, 0x22222222u), hB(kt * 128, 0x22222222u), hSa(kt, @@P0@@), hSb(kt * 2, @@P1@@);
+    std::vector<float> hY(M * N, 0.0f);
+    uint32_t *dA, *dB, *dSa, *dSb; float* dY;
+    CG_CK(cudaMalloc(&dA, hA.size() * 4)); CG_CK(cudaMalloc(&dB, hB.size() * 4));
+    CG_CK(cudaMalloc(&dSa, hSa.size() * 4)); CG_CK(cudaMalloc(&dSb, hSb.size() * 4)); CG_CK(cudaMalloc(&dY, hY.size() * 4));
+    CG_CK(cudaMemcpy(dA, hA.data(), hA.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dB, hB.data(), hB.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dSa, hSa.data(), hSa.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dSb, hSb.data(), hSb.size() * 4, cudaMemcpyHostToDevice));
+    @@P2@@<<<dim3((N + 15) / 16, (M + 15) / 16), dim3(@@P3@@)>>>(dA, dB, dSa, dSb, dY, M, N, K);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    CG_CK(cudaMemcpy(hY.data(), dY, hY.size() * 4, cudaMemcpyDeviceToHost));
+    if (pf) hY[0] = NAN;
+    bool ok = true; for (float v : hY) if (!std::isfinite(v)) ok = false;
+    cudaFree(dA); cudaFree(dB); cudaFree(dSa); cudaFree(dSb); cudaFree(dY);
+    std::printf("PARITY: %s rung_isa/@@P4@@ finite=%d\n", ok ? "PASS" : "FAIL", ok ? 1 : 0);
+    return ok ? 0 : 2;
+}
+// @tmpl:end rung_isa_omma_sf

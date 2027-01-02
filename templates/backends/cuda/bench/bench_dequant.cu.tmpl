@@ -1,0 +1,31 @@
+// @tmpl:begin dequant_tile_bench
+int main() {
+    constexpr int kRows = 16;
+    constexpr int kCols = 256;
+    constexpr int kRawBytes = 16 * 1024;
+    uint8_t *d_w = nullptr, *d_sc = nullptr;
+    float4* d_out = nullptr;
+    uint32_t* d_lut = nullptr;
+    if (cudaMalloc(&d_w, kRawBytes) != cudaSuccess ||
+        cudaMalloc(&d_sc, kRawBytes) != cudaSuccess ||
+        cudaMalloc(&d_lut, 256u) != cudaSuccess ||
+        cudaMalloc(&d_out, static_cast<size_t>(kRows) * (kCols / 4) * sizeof(float4)) != cudaSuccess) {
+        std::fprintf(stderr, "CUDA alloc failed\n");
+        return 1;
+    }
+    cudaMemset(d_w, 0x3C, kRawBytes);
+    cudaMemset(d_sc, 0x3C, kRawBytes);
+    cudaMemset(d_lut, 0, 256u);
+    @@KERNEL_NAME@@<<<kRows, @@THREADS@@>>>(d_w, d_sc, nullptr, d_lut, d_out, 0, kRows, kCols);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        std::fprintf(stderr, "CUDA launch failed\n");
+        return 1;
+    }
+    cudaFree(d_w);
+    cudaFree(d_sc);
+    cudaFree(d_lut);
+    cudaFree(d_out);
+    std::printf("BENCH_DEQUANT_OK\n");
+    return 0;
+}
+// @tmpl:end dequant_tile_bench

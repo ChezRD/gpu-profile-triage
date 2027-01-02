@@ -1,0 +1,370 @@
+/* Pure-C11 GPU-side per-expert mixed-bpw MoE executor (zero D2H sync, zero host allocs, CUDA Graph safe). */
+#include "cg_codec_abi.h"
+#include "cg_runtime_loader.h"
+
+#include <limits.h>
+#include <stdint.h>
+#include <string.h>
+
+static int cg_moe_add_aligned(uint64_t cur, uint64_t add, uint64_t* out_end) {
+    if (cur > UINT64_MAX - add) {
+        return 0;
+    }
+    uint64_t sum = cur + add;
+    uint64_t rem = sum & 15u;
+    if (rem == 0u) {
+        *out_end = sum;
+        return 1;
+    }
+    uint64_t pad = 16u - rem;
+    if (sum > UINT64_MAX - pad) {
+        return 0;
+    }
+    *out_end = sum + pad;
+    return 1;
+}
+
+static int cg_moe_ranges_overlap(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen) {
+    if (alen == 0u || blen == 0u) {
+        return 0;
+    }
+    if (a <= b) {
+        return (b - a) < alen;
+    }
+    return (a - b) < blen;
+}
+
+static int cg_moe_basis_ok(uint32_t src_basis, uint32_t dst_basis, int32_t* out_fwht128) {
+    if (src_basis == dst_basis) {
+        *out_fwht128 = 0;
+        return 1;
+    }
+    if ((src_basis == CG_BASIS_NONE && dst_basis == CG_BASIS_FWHT_128) ||
+        (src_basis == CG_BASIS_FWHT_128 && dst_basis == CG_BASIS_NONE)) {
+        *out_fwht128 = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static int cg_moe_codec_wants_ue8m7(uint32_t cid) {
+    return (cid >= 210u && cid <= 216u) ? 1 : 0;
+}
+
+static int32_t cg_moe_prevalidate_expert(const CgWeightDesc* we, int32_t k_dim, float mix_scale) {
+    uint32_t cid = we->codec_id;
+    int32_t req_aux = (cid == 12u || (cid >= 154u && cid <= 161u) || (cid >= 210u && cid <= 216u)) ? 1 : 0;
+    int32_t req_lut = (cid >= 212u && cid <= 216u) ? 1 : 0;
+    int32_t no_mix = ((cid >= 111u && cid <= 117u) || (cid >= 151u && cid <= 161u) ||
+                      (cid >= 180u && cid <= 198u) || (cid >= 210u && cid <= 216u)) ? 1 : 0;
+    if (req_aux && we->aux_ptr == 0u) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: expert aux_ptr is NULL for codec requiring auxiliary data");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (req_lut && (we->lut_ptr == 0u || we->k_split < 0 || we->k_split > k_dim || (we->k_split & 127) != 0)) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: expert lut_ptr or k_split invalid");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (no_mix && !(mix_scale >= 0.999999f && mix_scale <= 1.000001f)) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: expert codec does not support mix_scale != 1.0");
+        return CG_ERR_INVALID_ARG;
+    }
+    return CG_ERR_OK;
+}
+
+static int cg_moe_mul_u64(uint64_t a, uint64_t b, uint64_t* out) {
+    if (a != 0u && b > UINT64_MAX / a) {
+        return 0;
+    }
+    *out = a * b;
+    return 1;
+}
+
+int32_t cg_moe_linear_exec(
+    const CgRuntimeCtx* ctx, const CgActDesc* x_slots,
+    const CgWeightDesc* experts_dev_table, int32_t num_experts,
+    uint64_t slot_experts_ptr, uint64_t route_weights_ptr, int32_t n_slots,
+    CgActDesc* y_slots, uint64_t scratch_ptr, uint64_t scratch_bytes,
+    const CgLinearOpts* opts, void* stream
+) {
+    if (ctx == NULL || x_slots == NULL || experts_dev_table == NULL || y_slots == NULL) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: NULL ctx/x_slots/experts_dev_table/y_slots");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (x_slots->struct_size != (uint32_t)sizeof(CgActDesc) || x_slots->abi_version != CG_CODEC_ABI_VERSION ||
+        y_slots->struct_size != (uint32_t)sizeof(CgActDesc) || y_slots->abi_version != CG_CODEC_ABI_VERSION) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: activation struct_size or abi_version mismatch");
+        return CG_ERR_ABI_MISMATCH;
+    }
+    if (opts != NULL &&
+        (opts->struct_size != (uint32_t)sizeof(CgLinearOpts) || opts->abi_version != CG_CODEC_ABI_VERSION)) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: opts struct_size or abi_version mismatch");
+        return CG_ERR_ABI_MISMATCH;
+    }
+    if (num_experts <= 0 || n_slots <= 0 ||
+        slot_experts_ptr == 0u || route_weights_ptr == 0u ||
+        x_slots->m_tokens != n_slots || y_slots->m_tokens != n_slots ||
+        x_slots->dim <= 0 || y_slots->dim <= 0 ||
+        x_slots->data_ptr == 0u || y_slots->data_ptr == 0u) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: invalid dims, counts, or NULL device pointer");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (x_slots->dtype_id != CG_DTYPE_I8_UE8M7 &&
+        x_slots->dtype_id != CG_DTYPE_I8_ROW_F32 &&
+        x_slots->dtype_id != CG_DTYPE_FP32) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: unsupported x_slots dtype_id");
+        return CG_ERR_DTYPE_MISMATCH;
+    }
+    if (y_slots->dtype_id != CG_DTYPE_I8_UE8M7 && y_slots->dtype_id != CG_DTYPE_FP32) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: unsupported y_slots dtype_id");
+        return CG_ERR_DTYPE_MISMATCH;
+    }
+    int32_t x_is_fp32 = (x_slots->dtype_id == CG_DTYPE_FP32) ? 1 : 0;
+    int32_t x_dtype_mode = x_is_fp32 ? 1 : ((x_slots->dtype_id == CG_DTYPE_I8_UE8M7) ? 2 : 0);
+    int32_t y_is_i8 = (y_slots->dtype_id == CG_DTYPE_I8_UE8M7) ? 1 : 0;
+    int32_t k_dim = x_slots->dim;
+    int32_t n_dim = y_slots->dim;
+    if (!x_is_fp32 && x_slots->scales_ptr == 0u) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: x_slots->scales_ptr is NULL for int8 input");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (y_is_i8 && (y_slots->scales_ptr == 0u || (n_dim & 127) != 0)) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: y_slots requires scales_ptr and n_dim % 128 == 0");
+        return CG_ERR_INVALID_ARG;
+    }
+    if ((k_dim & 3) != 0 || (x_dtype_mode != 0 && (k_dim & 127) != 0)) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: k_dim alignment invalid for MoE gather");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (opts != NULL && !((opts->mix_scale == opts->mix_scale) && ((opts->mix_scale - opts->mix_scale) == 0.0f))) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: opts->mix_scale must be finite");
+        return CG_ERR_INVALID_ARG;
+    }
+    float eff_mix = (opts != NULL && opts->mix_scale != 0.0f) ? opts->mix_scale : 1.0f;
+    int32_t any_ue8m7_expert = 0;
+    uint64_t max_sub_scratch = 0u;
+    for (int32_t e = 0; e < num_experts; ++e) {
+        const CgWeightDesc* we = &experts_dev_table[e];
+        if (we->struct_size != (uint32_t)sizeof(CgWeightDesc) || we->abi_version != CG_CODEC_ABI_VERSION) {
+            cg_runtime_set_last_error("cg_moe_linear_exec: expert weight struct_size or abi_version mismatch");
+            return CG_ERR_ABI_MISMATCH;
+        }
+        if (we->codec_id == CG_CODEC_INVALID || cg_codec_to_name(we->codec_id) == NULL) {
+            cg_runtime_set_last_error("cg_moe_linear_exec: invalid or unknown expert codec_id");
+            return CG_ERR_INVALID_CODEC;
+        }
+        if (we->n_rows != n_dim || we->k_cols != k_dim || we->data_ptr == 0u) {
+            cg_runtime_set_last_error("cg_moe_linear_exec: expert weight shape or pointer mismatch");
+            return CG_ERR_INVALID_ARG;
+        }
+        int32_t need_fwht = 0;
+        if (!cg_moe_basis_ok(x_slots->basis_id, we->basis_id, &need_fwht)) {
+            cg_runtime_set_last_error("cg_moe_linear_exec: unsupported basis transition for expert");
+            return CG_ERR_BASIS_MISMATCH;
+        }
+        if ((need_fwht || cg_moe_codec_wants_ue8m7(we->codec_id)) && (k_dim & 127) != 0) {
+            cg_runtime_set_last_error("cg_moe_linear_exec: FWHT-128 or UE8M7 expert requires k_dim % 128 == 0");
+            return CG_ERR_INVALID_ARG;
+        }
+        if (cg_moe_codec_wants_ue8m7(we->codec_id)) {
+            any_ue8m7_expert = 1;
+        }
+        int32_t pvrc = cg_moe_prevalidate_expert(we, k_dim, eff_mix);
+        if (pvrc != CG_ERR_OK) {
+            return pvrc;
+        }
+        if (we->svd_rank > 0) {
+            uint64_t z_i8 = 0u, z_sc = 0u, z_off = 0u, z_tot = 0u;
+            if (!cg_moe_mul_u64((uint64_t)n_slots, (uint64_t)we->svd_rank, &z_i8) ||
+                !cg_moe_mul_u64((uint64_t)n_slots, 4u, &z_sc) ||
+                !cg_moe_add_aligned(0u, z_i8, &z_off) ||
+                !cg_moe_add_aligned(z_off, z_sc, &z_tot)) {
+                cg_runtime_set_last_error("cg_moe_linear_exec: expert SVD scratch overflow");
+                return CG_ERR_OVERFLOW;
+            }
+            if (z_tot > max_sub_scratch) {
+                max_sub_scratch = z_tot;
+            }
+        }
+    }
+
+    if (cg_runtime_has_role(ctx, "moe_bucket_slots") != 1 ||
+        cg_runtime_has_role(ctx, "moe_gather_basis") != 1 ||
+        cg_runtime_has_role(ctx, "moe_scatter_weighted") != 1) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: required MoE bucket/gather/scatter roles missing");
+        return CG_ERR_UNSUPPORTED_SM;
+    }
+
+    uint64_t u_e = (uint64_t)num_experts;
+    uint64_t u_s = (uint64_t)n_slots;
+    uint64_t u_k = (uint64_t)k_dim;
+    uint64_t u_n = (uint64_t)n_dim;
+    uint64_t sz_counts = 0u, sz_slots = 0u, sz_xg = 0u, sz_sa = 0u, sz_xs = 0u, sz_yt = 0u, sz_ys = 0u;
+    uint64_t tmp_es = 0u, tmp_sn = 0u, tmp_xbytes = 0u, tmp_ybytes = 0u;
+    uint64_t sa_row_bytes = (any_ue8m7_expert && ((u_k >> 7u) * 2u > 4u)) ? ((u_k >> 7u) * 2u) : 4u;
+    if (!cg_moe_mul_u64(u_e, 4u, &sz_counts) ||
+        !cg_moe_mul_u64(u_e, u_s, &tmp_es) || !cg_moe_mul_u64(tmp_es, 4u, &sz_slots) ||
+        !cg_moe_mul_u64(u_s, u_k, &sz_xg) ||
+        !cg_moe_mul_u64(u_s, sa_row_bytes, &sz_sa) ||
+        !cg_moe_mul_u64(u_s, 4u, &sz_xs) ||
+        !cg_moe_mul_u64(u_s, u_n, &tmp_sn) ||
+        !cg_moe_mul_u64(tmp_sn, y_is_i8 ? 1u : 4u, &sz_yt) ||
+        (y_is_i8 && !cg_moe_mul_u64(u_s, (u_n >> 7u) * 2u, &sz_ys)) ||
+        !cg_moe_mul_u64(sz_xg, x_is_fp32 ? 4u : 1u, &tmp_xbytes) ||
+        !cg_moe_mul_u64(tmp_sn, y_is_i8 ? 1u : 4u, &tmp_ybytes)) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: scratch size overflow");
+        return CG_ERR_OVERFLOW;
+    }
+
+    uint64_t off_counts = 0u, off_slots = 0u, off_xg = 0u, off_sa = 0u, off_xs = 0u, off_yt = 0u, off_ys = 0u, total = 0u;
+    if (!cg_moe_add_aligned(off_counts, sz_counts, &off_slots) ||
+        !cg_moe_add_aligned(off_slots, sz_slots, &off_xg) ||
+        !cg_moe_add_aligned(off_xg, sz_xg, &off_sa) ||
+        !cg_moe_add_aligned(off_sa, sz_sa, &off_xs) ||
+        !cg_moe_add_aligned(off_xs, sz_xs, &off_yt) ||
+        !cg_moe_add_aligned(off_yt, sz_yt, &off_ys) ||
+        !cg_moe_add_aligned(off_ys, sz_ys, &total)) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: scratch layout overflow");
+        return CG_ERR_OVERFLOW;
+    }
+    uint64_t total_with_sub = total;
+    if (max_sub_scratch > 0u && !cg_moe_add_aligned(total, max_sub_scratch, &total_with_sub)) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: scratch layout overflow");
+        return CG_ERR_OVERFLOW;
+    }
+    if (scratch_ptr == 0u || scratch_bytes < total_with_sub) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: scratch_bytes too small");
+        return CG_ERR_SCRATCH_TOO_SMALL;
+    }
+    if ((scratch_ptr & 15u) != 0u) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: scratch_ptr must be 16-byte aligned");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (cg_moe_ranges_overlap(x_slots->data_ptr, tmp_xbytes, y_slots->data_ptr, tmp_ybytes) ||
+        cg_moe_ranges_overlap(scratch_ptr, total, x_slots->data_ptr, tmp_xbytes) ||
+        cg_moe_ranges_overlap(scratch_ptr, total, y_slots->data_ptr, tmp_ybytes)) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: aliasing between x_slots, y_slots, and scratch");
+        return CG_ERR_INVALID_ARG;
+    }
+
+    const char* sym_bkt = NULL;
+    const char* sym_gath = NULL;
+    const char* sym_scat = NULL;
+    if (cg_runtime_select_variant(ctx, "moe_bucket_slots", n_slots, num_experts, 1, &sym_bkt) < 0 || sym_bkt == NULL ||
+        cg_runtime_select_variant(ctx, "moe_gather_basis", n_slots, k_dim, 1, &sym_gath) < 0 || sym_gath == NULL ||
+        cg_runtime_select_variant(ctx, "moe_scatter_weighted", n_slots, n_dim, 1, &sym_scat) < 0 || sym_scat == NULL) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: failed to select MoE helper kernel variants");
+        return CG_ERR_UNSUPPORTED_SM;
+    }
+
+    uint64_t d_counts = scratch_ptr + off_counts;
+    uint64_t d_slots = scratch_ptr + off_slots;
+    uint64_t d_xg = scratch_ptr + off_xg;
+    uint64_t d_sa = scratch_ptr + off_sa;
+    uint64_t d_xs = scratch_ptr + off_xs;
+    uint64_t d_yt = scratch_ptr + off_yt;
+    uint64_t d_ys = y_is_i8 ? (scratch_ptr + off_ys) : 0u;
+
+    void* bkt_params[] = {
+        &slot_experts_ptr,
+        &d_counts,
+        &d_slots,
+        &n_slots,
+        &num_experts
+    };
+    if (cg_runtime_launch_role(
+            ctx, "moe_bucket_slots", sym_bkt, (uint32_t)num_experts, 1u, 1u, 0u, stream, bkt_params
+        ) != 0) {
+        cg_runtime_set_last_error("cg_moe_linear_exec: moe_bucket_slots launch failed");
+        return CG_ERR_CUDA_ERROR;
+    }
+
+    uint64_t x_data_p = x_slots->data_ptr;
+    uint64_t x_sc_p = x_slots->scales_ptr;
+    uint64_t x_sum_p = x_slots->row_sum_ptr;
+    uint64_t y_data_p = y_slots->data_ptr;
+    uint64_t y_sc_p = y_is_i8 ? y_slots->scales_ptr : 0u;
+
+    for (int32_t e = 0; e < num_experts; ++e) {
+        const CgWeightDesc* we = &experts_dev_table[e];
+        int32_t do_fwht = 0;
+        (void)cg_moe_basis_ok(x_slots->basis_id, we->basis_id, &do_fwht);
+        int32_t wants_ue8m7 = cg_moe_codec_wants_ue8m7(we->codec_id);
+        int32_t eff_x_mode = wants_ue8m7 ? (x_dtype_mode | 4) : x_dtype_mode;
+        int32_t e_idx = e;
+        void* gath_params[] = {
+            &x_data_p,
+            &x_sc_p,
+            &x_sum_p,
+            &d_counts,
+            &d_slots,
+            &d_xg,
+            &d_sa,
+            &d_xs,
+            &e_idx,
+            &n_slots,
+            &k_dim,
+            &eff_x_mode,
+            &do_fwht
+        };
+        if (cg_runtime_launch_role(
+                ctx, "moe_gather_basis", sym_gath, (uint32_t)n_slots, 1u, 1u, 0u, stream, gath_params
+            ) != 0) {
+            cg_runtime_set_last_error("cg_moe_linear_exec: moe_gather_basis launch failed");
+            return CG_ERR_CUDA_ERROR;
+        }
+
+        CgActDesc x_e;
+        memset(&x_e, 0, sizeof(x_e));
+        x_e.struct_size = (uint32_t)sizeof(CgActDesc);
+        x_e.abi_version = CG_CODEC_ABI_VERSION;
+        x_e.dtype_id = wants_ue8m7 ? CG_DTYPE_I8_UE8M7 : CG_DTYPE_I8_ROW_F32;
+        x_e.basis_id = we->basis_id;
+        x_e.m_tokens = n_slots;
+        x_e.dim = k_dim;
+        x_e.data_ptr = d_xg;
+        x_e.scales_ptr = d_sa;
+        x_e.row_sum_ptr = wants_ue8m7 ? 0u : d_xs;
+
+        CgActDesc y_e;
+        memset(&y_e, 0, sizeof(y_e));
+        y_e.struct_size = (uint32_t)sizeof(CgActDesc);
+        y_e.abi_version = CG_CODEC_ABI_VERSION;
+        y_e.dtype_id = y_slots->dtype_id;
+        y_e.basis_id = CG_BASIS_NONE;
+        y_e.m_tokens = n_slots;
+        y_e.dim = n_dim;
+        y_e.data_ptr = d_yt;
+        y_e.scales_ptr = d_ys;
+
+        uint64_t sub_scratch_ptr = (scratch_bytes > total) ? (scratch_ptr + total) : 0u;
+        uint64_t sub_scratch_bytes = (scratch_bytes > total) ? (scratch_bytes - total) : 0u;
+        int32_t lrc = cg_linear_exec(ctx, &x_e, we, NULL, &y_e, sub_scratch_ptr, sub_scratch_bytes, opts, stream);
+        if (lrc != CG_ERR_OK) {
+            return lrc;
+        }
+
+        void* scat_params[] = {
+            &d_yt,
+            &d_ys,
+            &d_counts,
+            &d_slots,
+            &route_weights_ptr,
+            &y_data_p,
+            &y_sc_p,
+            &e_idx,
+            &n_slots,
+            &n_dim,
+            &y_is_i8
+        };
+        if (cg_runtime_launch_role(
+                ctx, "moe_scatter_weighted", sym_scat, (uint32_t)n_slots, 1u, 1u, 0u, stream, scat_params
+            ) != 0) {
+            cg_runtime_set_last_error("cg_moe_linear_exec: moe_scatter_weighted launch failed");
+            return CG_ERR_CUDA_ERROR;
+        }
+    }
+
+    cg_runtime_set_last_error(NULL);
+    return CG_ERR_OK;
+}

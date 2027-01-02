@@ -1,0 +1,80 @@
+/* Pure-C11 ARM NEON dot-product primitives (aarch64 SDOT / vdotq_s32).
+ * Clean zero-warning stub on non-ARM targets.
+ */
+#include <stddef.h>
+#include <stdint.h>
+
+#if (defined(__aarch64__) || defined(__ARM_NEON)) && defined(__ARM_FEATURE_DOTPROD)
+#include <arm_neon.h>
+
+int32_t cg_cpu_neon_available_tu(void) {
+    return 1;
+}
+
+int32_t cg_cpu_dot_s8_s8_neon(const int8_t* w_s8, const int8_t* x_s8, int32_t k) {
+    int32x4_t acc = vdupq_n_s32(0);
+    int32_t i = 0;
+    for (; i + 16 <= k; i += 16) {
+        int8x16_t wv = vld1q_s8(w_s8 + i);
+        int8x16_t xv = vld1q_s8(x_s8 + i);
+        acc = vdotq_s32(acc, wv, xv);
+    }
+    int32_t sum = vaddvq_s32(acc);
+    for (; i < k; ++i) {
+        sum += (int32_t)w_s8[i] * (int32_t)x_s8[i];
+    }
+    return sum;
+}
+
+int32_t cg_cpu_dot_u8_s8_neon(const uint8_t* w_u8, const int8_t* x_s8, int32_t k) {
+    int32_t sum = 0;
+    const int8x16_t bias = vdupq_n_s8((int8_t)-128);
+    int32x4_t acc = vdupq_n_s32(0);
+    int32x4_t acc_x = vdupq_n_s32(0);
+    const int8x16_t ones = vdupq_n_s8(1);
+    int32_t i = 0;
+    for (; i + 16 <= k; i += 16) {
+        int8x16_t ws = vsubq_s8(vreinterpretq_s8_u8(vld1q_u8(w_u8 + i)), bias);
+        int8x16_t xv = vld1q_s8(x_s8 + i);
+        acc = vdotq_s32(acc, ws, xv);
+        acc_x = vdotq_s32(acc_x, ones, xv);
+    }
+    sum = vaddvq_s32(acc) + 128 * vaddvq_s32(acc_x);
+    for (; i < k; ++i) {
+        sum += (int32_t)w_u8[i] * (int32_t)x_s8[i];
+    }
+    return sum;
+}
+
+int32_t cg_cpu_dot_u4_s8_neon(const uint8_t* w_u4, const int8_t* x_s8, int32_t k) {
+    return cg_cpu_dot_s8_s8_neon((const int8_t*)w_u4, x_s8, k);
+}
+
+#else
+
+int32_t cg_cpu_neon_available_tu(void) {
+    return 0;
+}
+
+int32_t cg_cpu_dot_u4_s8_neon(const uint8_t* w_u4, const int8_t* x_s8, int32_t k) {
+    (void)w_u4;
+    (void)x_s8;
+    (void)k;
+    return 0;
+}
+
+int32_t cg_cpu_dot_u8_s8_neon(const uint8_t* w_u8, const int8_t* x_s8, int32_t k) {
+    (void)w_u8;
+    (void)x_s8;
+    (void)k;
+    return 0;
+}
+
+int32_t cg_cpu_dot_s8_s8_neon(const int8_t* w_s8, const int8_t* x_s8, int32_t k) {
+    (void)w_s8;
+    (void)x_s8;
+    (void)k;
+    return 0;
+}
+
+#endif

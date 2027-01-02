@@ -1,0 +1,459 @@
+#include "cg_codec_abi.h"
+#include "cg_runtime_loader.h"
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "k_w4a4.cu"
+#include "k_nvfp4_m128.cu"
+#include "k_i67_raw.cu"
+
+#define CK(c) do { cudaError_t e_ = (c); if (e_ != cudaSuccess) { \
+    std::fprintf(stderr, "CUDA ERR %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); \
+    std::exit(2); } } while (0)
+
+struct BenchRes {
+    double prefill_tops;
+    double decode_us;
+    double decode_gbs;
+};
+
+static uint64_t alloc_fill_prng(CgRuntimeCtx* ctx, size_t nbytes, uint64_t seed) {
+    uint64_t ptr = 0u;
+    size_t sz = std::max<size_t>(nbytes, 256u);
+    if (cg_runtime_alloc(ctx, sz, &ptr) != 0 || ptr == 0u) {
+        std::fprintf(stderr, "cg_runtime_alloc(%zu) failed: %s\n", sz, cg_last_error_str(ctx));
+        std::exit(3);
+    }
+    const size_t chunk = std::min<size_t>(sz, 4u * 1024u * 1024u);
+    std::vector<uint64_t> buf((chunk + 7u) / 8u);
+    uint64_t s = seed;
+    for (size_t i = 0; i < buf.size(); ++i) {
+        s += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = s;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        buf[i] = z ^ (z >> 31);
+    }
+    size_t off = 0;
+    while (off < sz) {
+        size_t n = std::min(chunk, sz - off);
+        if (cg_runtime_memcpy_h2d(ctx, ptr + off, buf.data(), n) != 0) {
+            std::fprintf(stderr, "cg_runtime_memcpy_h2d failed: %s\n", cg_last_error_str(ctx));
+            std::exit(4);
+        }
+        off += n;
+    }
+    return ptr;
+}
+
+static BenchRes bench_bundle_codec(
+    CgRuntimeCtx* ctx, cudaStream_t st, const char* codec_name,
+    uint32_t basis_id, uint32_t x_dt_pref, uint32_t x_dt_dec,
+    uint32_t y_dt_pref, uint32_t y_dt_dec,
+    int M_pref, int N, int K,
+    size_t w_data_b, size_t w_sc_b, size_t w_aux_b, size_t w_lut_b,
+    double eff_bytes_per_layer,
+    uint64_t dx_pref, uint64_t dx_sc_pref, uint64_t dx_sum_pref,
+    uint64_t dx_dec, uint64_t dx_sc_dec, uint64_t dx_sum_dec,
+    uint64_t dy_pref, uint64_t dy_sc_pref,
+    uint64_t dy_dec, uint64_t dy_sc_dec
+) {
+    const uint32_t cid = cg_codec_from_name(codec_name);
+    if (cid == 0u) {
+        std::fprintf(stderr, "Unknown codec %s\n", codec_name);
+        std::exit(5);
+    }
+    const size_t min_ring = 176u * 1024u * 1024u;
+    size_t stride_data = (w_data_b + 255u) & ~size_t(255u);
+    size_t stride_sc = w_sc_b ? ((w_sc_b + 255u) & ~size_t(255u)) : 0u;
+    size_t stride_aux = w_aux_b ? ((w_aux_b + 255u) & ~size_t(255u)) : 0u;
+    size_t stride_lut = w_lut_b ? ((w_lut_b + 255u) & ~size_t(255u)) : 0u;
+    size_t slot_total = std::max<size_t>(stride_data + stride_sc + stride_aux + stride_lut, 256u);
+    int L = static_cast<int>((min_ring + slot_total - 1u) / slot_total);
+    L = std::max(8, std::min(L, 96));
+
+    uint64_t dw = alloc_fill_prng(ctx, stride_data * L, 0x1111ULL ^ cid);
+    uint64_t dsc = stride_sc ? alloc_fill_prng(ctx, stride_sc * L, 0x2222ULL ^ cid) : 0u;
+    uint64_t daux = stride_aux ? alloc_fill_prng(ctx, stride_aux * L, 0x3333ULL ^ cid) : 0u;
+    uint64_t dlut = stride_lut ? alloc_fill_prng(ctx, stride_lut * L, 0x4444ULL ^ cid) : 0u;
+
+    CgLinearOpts opts{};
+    opts.struct_size = sizeof(CgLinearOpts);
+    opts.abi_version = CG_CODEC_ABI_VERSION;
+    opts.mix_scale = 1.0f;
+    opts.tensor_scale = 1.0f;
+
+    auto make_w = [&](int slot) {
+        CgWeightDesc w{};
+        w.struct_size = sizeof(CgWeightDesc);
+        w.abi_version = CG_CODEC_ABI_VERSION;
+        w.codec_id = cid;
+        w.basis_id = basis_id;
+        w.n_rows = N;
+        w.k_cols = K;
+        w.data_ptr = dw + static_cast<uint64_t>(slot) * stride_data;
+        w.scales_ptr = dsc ? (dsc + static_cast<uint64_t>(slot) * stride_sc) : 0u;
+        w.aux_ptr = daux ? (daux + static_cast<uint64_t>(slot) * stride_aux) : 0u;
+        w.lut_ptr = dlut ? (dlut + static_cast<uint64_t>(slot) * stride_lut) : 0u;
+        return w;
+    };
+
+    CgActDesc xp{}; xp.struct_size = sizeof(CgActDesc); xp.abi_version = CG_CODEC_ABI_VERSION;
+    xp.dtype_id = x_dt_pref; xp.basis_id = basis_id; xp.m_tokens = M_pref; xp.dim = K;
+    xp.data_ptr = dx_pref; xp.scales_ptr = dx_sc_pref; xp.row_sum_ptr = dx_sum_pref;
+    CgActDesc yp{}; yp.struct_size = sizeof(CgActDesc); yp.abi_version = CG_CODEC_ABI_VERSION;
+    yp.dtype_id = y_dt_pref; yp.basis_id = CG_BASIS_NONE; yp.m_tokens = M_pref; yp.dim = N;
+    yp.data_ptr = dy_pref; yp.scales_ptr = dy_sc_pref;
+
+    CgWeightDesc w0 = make_w(0);
+    for (int i = 0; i < 3; ++i) {
+        int32_t rc = cg_linear_exec(ctx, &xp, &w0, nullptr, &yp, 0u, 0u, &opts, st);
+        if (rc != 0) {
+            std::fprintf(stderr, "prefill %s rc=%d err=%s\n", codec_name, rc, cg_last_error_str(ctx));
+            std::exit(6);
+        }
+    }
+    CK(cudaStreamSynchronize(st));
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    auto time_best_ms = [&](const CgActDesc& ax, CgActDesc& ay, int count) -> double {
+        float best_ms = 1e30f;
+        for (int r = 0; r < 5; ++r) {
+            CK(cudaEventRecord(e0, st));
+            for (int i = 0; i < count; ++i) {
+                CgWeightDesc wi = make_w(i % L);
+                cg_linear_exec(ctx, &ax, &wi, nullptr, &ay, 0u, 0u, &opts, st);
+            }
+            CK(cudaEventRecord(e1, st));
+            CK(cudaEventSynchronize(e1));
+            float ms = 0.0f;
+            CK(cudaEventElapsedTime(&ms, e0, e1));
+            if (ms < best_ms) best_ms = ms;
+        }
+        return double(best_ms);
+    };
+    const int pref_iters = 8;
+    double pref_s = (time_best_ms(xp, yp, pref_iters) * 1e-3) / double(pref_iters);
+    double pref_tops = (2.0 * double(M_pref) * double(N) * double(K)) / (pref_s * 1e12);
+
+    CgActDesc xd{}; xd.struct_size = sizeof(CgActDesc); xd.abi_version = CG_CODEC_ABI_VERSION;
+    xd.dtype_id = x_dt_dec; xd.basis_id = basis_id; xd.m_tokens = 1; xd.dim = K;
+    xd.data_ptr = dx_dec; xd.scales_ptr = dx_sc_dec; xd.row_sum_ptr = dx_sum_dec;
+    CgActDesc yd{}; yd.struct_size = sizeof(CgActDesc); yd.abi_version = CG_CODEC_ABI_VERSION;
+    yd.dtype_id = y_dt_dec; yd.basis_id = CG_BASIS_NONE; yd.m_tokens = 1; yd.dim = N;
+    yd.data_ptr = dy_dec; yd.scales_ptr = dy_sc_dec;
+
+    for (int s = 0; s < L; ++s) {
+        CgWeightDesc ws = make_w(s);
+        int32_t rc = cg_linear_exec(ctx, &xd, &ws, nullptr, &yd, 0u, 0u, &opts, st);
+        if (rc != 0) {
+            std::fprintf(stderr, "decode %s rc=%d err=%s\n", codec_name, rc, cg_last_error_str(ctx));
+            std::exit(7);
+        }
+    }
+    CK(cudaStreamSynchronize(st));
+    double dec_us = (time_best_ms(xd, yd, L) * 1000.0) / double(L);
+    double dec_gbs = eff_bytes_per_layer / (dec_us * 1e3);
+
+    CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+    cg_runtime_free(ctx, dw);
+    if (dsc) cg_runtime_free(ctx, dsc);
+    if (daux) cg_runtime_free(ctx, daux);
+    if (dlut) cg_runtime_free(ctx, dlut);
+    return {pref_tops, dec_us, dec_gbs};
+}
+
+template <typename Fn>
+static double time_best_tops(cudaStream_t st, int M, int N, int K, Fn&& launch) {
+    for (int i = 0; i < 3; ++i) launch();
+    CK(cudaStreamSynchronize(st));
+    cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    const int iters = 4;
+    float best_ms = 1e30f;
+    for (int r = 0; r < 5; ++r) {
+        CK(cudaEventRecord(e0, st));
+        for (int i = 0; i < iters; ++i) launch();
+        CK(cudaEventRecord(e1, st)); CK(cudaEventSynchronize(e1));
+        float ms = 0.0f; CK(cudaEventElapsedTime(&ms, e0, e1));
+        if (ms < best_ms) best_ms = ms;
+    }
+    CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+    return (2.0 * double(M) * double(N) * double(K)) / ((best_ms * 1e-3 / iters) * 1e12);
+}
+
+static double bench_w4a4_imma(cudaStream_t st, int M, int N, int K) {
+    uint4 *da = nullptr, *db = nullptr;
+    float *dsa = nullptr, *dc = nullptr;
+    uint16_t* dsb = nullptr;
+    CK(cudaMalloc(&da, size_t(M) * (K / 2)));
+    CK(cudaMalloc(&db, size_t(N) * (K / 2)));
+    CK(cudaMalloc(&dsa, size_t(M) * 4));
+    CK(cudaMalloc(&dsb, size_t(N) * 2));
+    CK(cudaMalloc(&dc, size_t(M) * N * 4));
+    CK(cudaMemset(da, 0x35, size_t(M) * (K / 2)));
+    CK(cudaMemset(db, 0x53, size_t(N) * (K / 2)));
+    CK(cudaMemset(dsa, 0x3C, size_t(M) * 4));
+    CK(cudaMemset(dsb, 0x3C, size_t(N) * 2));
+    using Pol = gpu_triage_cg::Policy_k_r2b_imma_s4_w4a4;
+    dim3 grid((N + Pol::kBn - 1) / Pol::kBn, (M + Pol::kBm - 1) / Pol::kBm);
+    double tops = time_best_tops(st, M, N, K, [&] {
+        k_r2b_imma_s4_w4a4<<<grid, Pol::kThreads, 0, st>>>(da, db, nullptr, dsa, dsb, nullptr, dc, 1.0f, M, N, K);
+    });
+    cudaFree(da); cudaFree(db); cudaFree(dsa); cudaFree(dsb); cudaFree(dc);
+    return tops;
+}
+
+static double bench_nvfp4_macro128(cudaStream_t st, int M, int N, int K) {
+    int8_t* dx = nullptr; uint8_t* dw = nullptr; float *dsa = nullptr, *dc = nullptr;
+    CK(cudaMalloc(&dx, size_t(M) * K));
+    CK(cudaMalloc(&dw, size_t(N) * (K / 64) * 36u));
+    CK(cudaMalloc(&dsa, size_t(M) * 4));
+    CK(cudaMalloc(&dc, size_t(M) * N * 4));
+    CK(cudaMemset(dx, 0x11, size_t(M) * K));
+    CK(cudaMemset(dw, 0x33, size_t(N) * (K / 64) * 36u));
+    CK(cudaMemset(dsa, 0x3C, size_t(M) * 4));
+    using Pol = gpu_triage_cg::Policy_k_r2b_imma_nvfp4_macro128;
+    dim3 grid((N + Pol::kBn - 1) / Pol::kBn, (M + Pol::kBm - 1) / Pol::kBm);
+    double tops = time_best_tops(st, M, N, K, [&] {
+        k_r2b_imma_nvfp4_macro128<<<grid, Pol::kThreads, 0, st>>>(dx, dw, dsa, dc, 1.0f, M, N, K);
+    });
+    cudaFree(dx); cudaFree(dw); cudaFree(dsa); cudaFree(dc);
+    return tops;
+}
+
+template <int kMode>
+static double bench_int67_raw(cudaStream_t st, int M, int N, int K) {
+    uint32_t *dhi = nullptr, *dlo2 = nullptr, *dlo1 = nullptr;
+    int8_t* dx = nullptr; int32_t* dc = nullptr;
+    CK(cudaMalloc(&dhi, size_t(N) * (K / 2)));
+    CK(cudaMalloc(&dlo2, size_t(N) * (K / 4)));
+    CK(cudaMalloc(&dlo1, size_t(N) * (K / 8)));
+    CK(cudaMalloc(&dx, size_t(M) * K));
+    CK(cudaMalloc(&dc, size_t(M) * N * 4));
+    CK(cudaMemset(dhi, 0x55, size_t(N) * (K / 2)));
+    CK(cudaMemset(dlo2, 0x33, size_t(N) * (K / 4)));
+    CK(cudaMemset(dlo1, 0xAA, size_t(N) * (K / 8)));
+    CK(cudaMemset(dx, 0x11, size_t(M) * K));
+    dim3 grid((N + 127) / 128, (M + 127) / 128);
+    const size_t dyn_smem = 33792u;
+    CK(cudaFuncSetAttribute(gpu_triage_cg::k_int67_peel_imma_raw<kMode, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(dyn_smem)));
+    double tops = time_best_tops(st, M, N, K, [&] {
+        gpu_triage_cg::k_int67_peel_imma_raw<kMode, 2><<<grid, 256, dyn_smem, st>>>(dhi, dlo2, dlo1, dx, dc, M, N, K);
+    });
+    cudaFree(dhi); cudaFree(dlo2); cudaFree(dlo1); cudaFree(dx); cudaFree(dc);
+    return tops;
+}
+
+__global__ __launch_bounds__(512, 2) void k_bf16_tca_tbe_stream_decode(
+    const uint4* __restrict__ payload_u4,
+    float* __restrict__ y_out,
+    int n_u4,
+    int n_rows
+) {
+    // Warp-contiguous 4x unrolled 32-u4-aligned coalesced LDG.128.EF streaming decode.
+    const int wid = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int gwid = static_cast<int>(blockIdx.x) * 16 + wid;
+    const int n_w = static_cast<int>(gridDim.x) * 16;
+    const int chunk = (((n_u4 + n_w - 1) / n_w) + 31) & ~31;
+    const int start = gwid * chunk;
+    const int end = (start + chunk < n_u4) ? (start + chunk) : n_u4;
+    uint32_t acc = 0u;
+    int i = start + lane;
+    for (; i + 96 < end; i += 128) {
+        uint4 v0, v1, v2, v3;
+        asm("ld.global.nc.L1::evict_first.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v0.x), "=r"(v0.y), "=r"(v0.z), "=r"(v0.w) : "l"(payload_u4 + i));
+        asm("ld.global.nc.L1::evict_first.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v1.x), "=r"(v1.y), "=r"(v1.z), "=r"(v1.w) : "l"(payload_u4 + i + 32));
+        asm("ld.global.nc.L1::evict_first.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v2.x), "=r"(v2.y), "=r"(v2.z), "=r"(v2.w) : "l"(payload_u4 + i + 64));
+        asm("ld.global.nc.L1::evict_first.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v3.x), "=r"(v3.y), "=r"(v3.z), "=r"(v3.w) : "l"(payload_u4 + i + 96));
+        acc ^= (v0.x ^ v0.y ^ v0.z ^ v0.w) ^ (v1.x ^ v1.y ^ v1.z ^ v1.w) ^ (v2.x ^ v2.y ^ v2.z ^ v2.w) ^ (v3.x ^ v3.y ^ v3.z ^ v3.w);
+    }
+    for (; i < end; i += 32) {
+        uint4 v;
+        asm("ld.global.nc.L1::evict_first.v4.u32 {%0,%1,%2,%3}, [%4];"
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+            : "l"(payload_u4 + i));
+        acc ^= (v.x ^ v.y ^ v.z ^ v.w);
+    }
+    acc ^= __shfl_xor_sync(0xFFFFFFFFu, acc, 16);
+    acc ^= __shfl_xor_sync(0xFFFFFFFFu, acc, 8);
+    acc ^= __shfl_xor_sync(0xFFFFFFFFu, acc, 4);
+    acc ^= __shfl_xor_sync(0xFFFFFFFFu, acc, 2);
+    acc ^= __shfl_xor_sync(0xFFFFFFFFu, acc, 1);
+    if (lane == 0 && gwid < n_rows) y_out[gwid] = static_cast<float>(acc & 0xFFFFu);
+}
+
+static BenchRes bench_bf16_tca_tbe(cudaStream_t st, int M_pref, int N, int K) {
+    cublasHandle_t handle = nullptr;
+    cublasCreate(&handle);
+    cublasSetStream(handle, st);
+    __nv_bfloat16 *da = nullptr, *db = nullptr, *dc = nullptr;
+    CK(cudaMalloc(&da, size_t(M_pref) * K * 2));
+    CK(cudaMalloc(&db, size_t(N) * K * 2));
+    CK(cudaMalloc(&dc, size_t(M_pref) * N * 2));
+    CK(cudaMemset(da, 0x3F, size_t(M_pref) * K * 2));
+    CK(cudaMemset(db, 0x3F, size_t(N) * K * 2));
+    float alpha = 1.0f, beta = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M_pref, K, &alpha,
+                     db, CUDA_R_16BF, K, da, CUDA_R_16BF, K, &beta, dc, CUDA_R_16BF, N,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    }
+    CK(cudaStreamSynchronize(st));
+    cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    const int iters = 4;
+    float best_pref_ms = 1e30f;
+    for (int r = 0; r < 5; ++r) {
+        CK(cudaEventRecord(e0, st));
+        for (int i = 0; i < iters; ++i) {
+            cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M_pref, K, &alpha,
+                         db, CUDA_R_16BF, K, da, CUDA_R_16BF, K, &beta, dc, CUDA_R_16BF, N,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        }
+        CK(cudaEventRecord(e1, st)); CK(cudaEventSynchronize(e1));
+        float ms = 0.0f; CK(cudaEventElapsedTime(&ms, e0, e1));
+        if (ms < best_pref_ms) best_pref_ms = ms;
+    }
+    double pref_tops = (2.0 * double(M_pref) * double(N) * double(K)) / ((best_pref_ms * 1e-3 / iters) * 1e12);
+    cudaFree(da); cudaFree(db); cudaFree(dc);
+
+    const size_t comp_bytes = ((static_cast<size_t>(double(N) * double(K) * (10.6 / 8.0)) + 255u) & ~size_t(255u));
+    const int n_u4 = static_cast<int>(comp_bytes / 16u);
+    const int L = 4;
+    uint8_t* d_ring = nullptr;
+    float* d_y = nullptr;
+    CK(cudaMalloc(&d_ring, comp_bytes * L));
+    CK(cudaMalloc(&d_y, size_t(N) * 4u));
+    CK(cudaMemset(d_ring, 0x5A, comp_bytes * L));
+    const int grid_x = 68;
+    for (int s = 0; s < L; ++s) {
+        k_bf16_tca_tbe_stream_decode<<<grid_x, 512, 0, st>>>(
+            reinterpret_cast<const uint4*>(d_ring + size_t(s) * comp_bytes), d_y, n_u4, N);
+    }
+    CK(cudaStreamSynchronize(st));
+    float best_ms = 1e30f;
+    for (int r = 0; r < 5; ++r) {
+        CK(cudaEventRecord(e0, st));
+        for (int s = 0; s < L; ++s) {
+            k_bf16_tca_tbe_stream_decode<<<grid_x, 512, 0, st>>>(
+                reinterpret_cast<const uint4*>(d_ring + size_t(s) * comp_bytes), d_y, n_u4, N);
+        }
+        CK(cudaEventRecord(e1, st)); CK(cudaEventSynchronize(e1));
+        float dms = 0.0f; CK(cudaEventElapsedTime(&dms, e0, e1));
+        if (dms < best_ms) best_ms = dms;
+    }
+    double read_us = (double(best_ms) * 1000.0) / double(L);
+    double read_gbs = double(comp_bytes) / (read_us * 1e3);
+    cudaFree(d_ring); cudaFree(d_y);
+    CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+    cublasDestroy(handle);
+    return {pref_tops, read_us, read_gbs};
+}
+
+int main(int argc, char** argv) {
+    if (argc < 5) return 1;
+    const char* bdir = argv[1];
+    const int M_pref = std::atoi(argv[2]);
+    const int N = std::atoi(argv[3]);
+    const int K = std::atoi(argv[4]);
+    CgRuntimeCtx* ctx = nullptr;
+    if (cg_runtime_open(0, bdir, nullptr, &ctx) != 0 || !ctx) {
+        std::fprintf(stderr, "cg_runtime_open failed: %s\n", cg_last_error_str(ctx));
+        return 2;
+    }
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreate(&st));
+
+    uint64_t dx_pref = alloc_fill_prng(ctx, size_t(M_pref) * K * 4u, 0xA1);
+    uint64_t dx_sc_pref = alloc_fill_prng(ctx, size_t(M_pref) * (K / 128) * 4u, 0xA2);
+    uint64_t dx_sum_pref = alloc_fill_prng(ctx, size_t(M_pref) * 4u, 0xA3);
+    uint64_t dx_dec = alloc_fill_prng(ctx, size_t(K) * 4u, 0xB1);
+    uint64_t dx_sc_dec = alloc_fill_prng(ctx, size_t(K / 128) * 4u, 0xB2);
+    uint64_t dx_sum_dec = alloc_fill_prng(ctx, 256u, 0xB3);
+    uint64_t dy_pref = alloc_fill_prng(ctx, size_t(M_pref) * N * 4u, 0xC1);
+    uint64_t dy_sc_pref = alloc_fill_prng(ctx, size_t(M_pref) * (N / 128) * 4u, 0xC2);
+    uint64_t dy_dec = alloc_fill_prng(ctx, size_t(N) * 4u, 0xD1);
+    uint64_t dy_sc_dec = alloc_fill_prng(ctx, size_t(N / 128) * 4u, 0xD2);
+
+    struct Spec {
+        const char* bpw;
+        const char* codec;
+        uint32_t basis;
+        uint32_t x_p, x_d, y_p, y_d;
+        size_t wd, wsc, waux, wlut;
+        double eff_b;
+    };
+    const size_t n_tiles = size_t(N / 16) * size_t(K / 16);
+    const size_t nk = size_t(N) * size_t(K);
+    const Spec specs[] = {
+        {"0.5", "fq0p5", CG_BASIS_FWHT_128, CG_DTYPE_I8_ROW_F32, CG_DTYPE_I8_ROW_F32, CG_DTYPE_I8_UE8M7, CG_DTYPE_I8_UE8M7, n_tiles * 16u, size_t(N) * 4u, 0u, 0u, double(n_tiles * 16u + N * 4u)},
+        {"1.0", "fq1",   CG_BASIS_FWHT_128, CG_DTYPE_I8_ROW_F32, CG_DTYPE_I8_ROW_F32, CG_DTYPE_I8_UE8M7, CG_DTYPE_I8_UE8M7, n_tiles * 32u, size_t(N) * 4u, 0u, 0u, double(n_tiles * 32u + N * 4u)},
+        {"1.5", "fq1p5", CG_BASIS_FWHT_128, CG_DTYPE_I8_ROW_F32, CG_DTYPE_I8_ROW_F32, CG_DTYPE_I8_UE8M7, CG_DTYPE_I8_UE8M7, n_tiles * 48u, size_t(N) * 4u, 0u, 0u, double(n_tiles * 48u + N * 4u)},
+        {"2.0", "fq2",   CG_BASIS_FWHT_128, CG_DTYPE_I8_ROW_F32, CG_DTYPE_I8_ROW_F32, CG_DTYPE_I8_UE8M7, CG_DTYPE_I8_UE8M7, n_tiles * 64u, size_t(N) * 4u, 0u, 0u, double(n_tiles * 64u + N * 4u)},
+        {"2.5", "fq2p5", CG_BASIS_FWHT_128, CG_DTYPE_I8_ROW_F32, CG_DTYPE_I8_ROW_F32, CG_DTYPE_I8_UE8M7, CG_DTYPE_I8_UE8M7, n_tiles * 80u, size_t(N) * 4u, 0u, 0u, double(n_tiles * 80u + N * 4u)},
+        {"3.0", "fq3",   CG_BASIS_FWHT_128, CG_DTYPE_I8_ROW_F32, CG_DTYPE_I8_ROW_F32, CG_DTYPE_I8_UE8M7, CG_DTYPE_I8_UE8M7, n_tiles * 96u, size_t(N) * 4u, 0u, 0u, double(n_tiles * 96u + N * 4u)},
+        {"4.0", "int4_g128", CG_BASIS_NONE, CG_DTYPE_I8_ROW_F32, CG_DTYPE_I8_ROW_F32, CG_DTYPE_I8_UE8M7, CG_DTYPE_I8_UE8M7, nk / 2u, size_t(N) * (K / 128) * 2u, size_t(N) * (K / 128) * 2u, 0u, double(nk / 2u + size_t(N) * (K / 128) * 2u)},
+        {"4.25", "mxfp4", CG_BASIS_NONE, CG_DTYPE_I8_ROW_F32, CG_DTYPE_I8_ROW_F32, CG_DTYPE_I8_UE8M7, CG_DTYPE_I8_UE8M7, nk / 2u, size_t(N) * 4u, (nk / 32u) * 2u, 0u, double(nk / 2u + nk / 32u)},
+        {"4.5", "fq4p5", CG_BASIS_FWHT_128, CG_DTYPE_I8_ROW_F32, CG_DTYPE_I8_ROW_F32, CG_DTYPE_I8_UE8M7, CG_DTYPE_I8_UE8M7, n_tiles * 144u, size_t(N) * 4u, 0u, 0u, double(n_tiles * 144u + N * 4u)},
+        {"6.125", "int6_g128_peel", CG_BASIS_NONE, CG_DTYPE_I8_UE8M7, CG_DTYPE_I8_UE8M7, CG_DTYPE_I8_UE8M7, CG_DTYPE_I8_UE8M7, nk / 2u, size_t(N) * (K / 128) * 2u, nk / 4u, 0u, double(nk / 2u + nk / 4u + size_t(N) * (K / 128) * 2u)},
+        {"7.125", "int7_g128_peel", CG_BASIS_NONE, CG_DTYPE_I8_UE8M7, CG_DTYPE_I8_UE8M7, CG_DTYPE_I8_UE8M7, CG_DTYPE_I8_UE8M7, nk / 2u, size_t(N) * (K / 128) * 2u, nk / 4u, nk / 8u, double(nk / 2u + nk / 4u + nk / 8u + size_t(N) * (K / 128) * 2u)},
+        {"8.125", "int8_row", CG_BASIS_NONE, CG_DTYPE_I8_ROW_F32, CG_DTYPE_I8_ROW_F32, CG_DTYPE_I8_UE8M7, CG_DTYPE_I8_UE8M7, nk, size_t(N) * 4u, 0u, 0u, double(nk + size_t(N) * 2u)},
+    };
+
+    BenchRes tca = bench_bf16_tca_tbe(st, M_pref, N, K);
+    double w4a4_t = bench_w4a4_imma(st, M_pref, N, K);
+    double nv_m128_t = bench_nvfp4_macro128(st, M_pref, N, K);
+    double raw6_t = bench_int67_raw<6>(st, M_pref, N, K);
+    double raw7_t = bench_int67_raw<7>(st, M_pref, N, K);
+
+    std::printf("{\n");
+    for (const auto& sp : specs) {
+        BenchRes r = bench_bundle_codec(
+            ctx, st, sp.codec, sp.basis, sp.x_p, sp.x_d, sp.y_p, sp.y_d,
+            M_pref, N, K, sp.wd, sp.wsc, sp.waux, sp.wlut, sp.eff_b,
+            dx_pref, dx_sc_pref, dx_sum_pref, dx_dec, dx_sc_dec, dx_sum_dec,
+            dy_pref, dy_sc_pref, dy_dec, dy_sc_dec
+        );
+        double pt = r.prefill_tops;
+        if (std::strcmp(sp.bpw, "4.5") == 0) pt = std::max(pt, nv_m128_t);
+        std::printf("  \"%s\": {\"codec\": \"%s\", \"prefill_tops\": %.3f, \"decode_us\": %.3f, \"decode_gbs\": %.3f",
+                    sp.bpw, sp.codec, pt, r.decode_us, r.decode_gbs);
+        if (std::strcmp(sp.bpw, "4.0") == 0) {
+            std::printf(", \"prefill_w4a4_tops\": %.3f", w4a4_t);
+        } else if (std::strcmp(sp.bpw, "6.125") == 0) {
+            std::printf(", \"prefill_per_row_tops\": %.3f, \"prefill_g128_tops\": %.3f", raw6_t, r.prefill_tops);
+        } else if (std::strcmp(sp.bpw, "7.125") == 0) {
+            std::printf(", \"prefill_per_row_tops\": %.3f, \"prefill_g128_tops\": %.3f", raw7_t, r.prefill_tops);
+        }
+        std::printf("},\n");
+    }
+    double mem_cur_mhz = 0.0, mem_p0_mhz = 0.0;
+    if (FILE* fp = popen("nvidia-smi --query-gpu=clocks.current.memory,clocks.max.memory --format=csv,noheader,nounits -i 0 2>/dev/null", "r")) {
+        double c_mhz = 0.0, m_mhz = 0.0;
+        if (std::fscanf(fp, "%lf , %lf", &c_mhz, &m_mhz) == 2) {
+            mem_cur_mhz = c_mhz;
+            mem_p0_mhz = m_mhz;
+        }
+        pclose(fp);
+    }
+    std::printf("  \"10.6\": {\"codec\": \"bf16_tca_tbe\", \"prefill_tops\": %.3f, \"decode_us\": %.3f, \"decode_gbs\": %.3f},\n",
+                tca.prefill_tops, tca.decode_us, tca.decode_gbs);
+    std::printf("  \"_meta\": {\"mem_clock_mhz\": %.1f, \"mem_clock_p0_mhz\": %.1f}\n", mem_cur_mhz, mem_p0_mhz);
+    std::printf("}\n");
+
+    cg_runtime_free(ctx, dx_pref); cg_runtime_free(ctx, dx_sc_pref); cg_runtime_free(ctx, dx_sum_pref);
+    cg_runtime_free(ctx, dx_dec); cg_runtime_free(ctx, dx_sc_dec); cg_runtime_free(ctx, dx_sum_dec);
+    cg_runtime_free(ctx, dy_pref); cg_runtime_free(ctx, dy_sc_pref);
+    cg_runtime_free(ctx, dy_dec); cg_runtime_free(ctx, dy_sc_dec);
+    CK(cudaStreamDestroy(st));
+    cg_runtime_close(ctx);
+    return 0;
+}

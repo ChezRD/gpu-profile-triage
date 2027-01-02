@@ -1,0 +1,574 @@
+// Extracted CUDA kernel wrapper templates for `wrappers_gemm.py`.
+
+// @tmpl:begin swapab_reduce_g128_body
+    gpu_triage_cg::swapab_splitk_reduce_group128_impl<gpu_triage_cg::@@POLICY_STRUCT@@, @@RES_TY@@, @@FWHT_TY@@>(
+        d_part, @@OUT_ARGS@@, mix_scale, m_dim, n_dim, n_splits, @@DM_ARG@@
+    );
+// @tmpl:end swapab_reduce_g128_body
+
+// @tmpl:begin planar_mx_params
+    const uint4* __restrict__ w_planar, const uint8_t* __restrict__ sb_planar,
+    const uint4* __restrict__ x_u4, const float* __restrict__ scale_a,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c, int m_dim, int n_dim, int k_dim
+) {
+// @tmpl:end planar_mx_params
+
+// @tmpl:begin gemm_f32_params
+    const uint4* __restrict__ a_u4,
+    const void* __restrict__ b_raw,
+    const float* __restrict__ scale_a,
+    const void* __restrict__ scale_b,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c,
+    int m_dim,
+    int n_dim,
+    int k_dim
+) {
+// @tmpl:end gemm_f32_params
+
+// @tmpl:begin swapab_in_params
+    const uint4* __restrict__ x_u4,
+    const void* __restrict__ w_raw,
+    const uint32_t* __restrict__ g_lut,
+    const void* __restrict__ w_aux,
+    const float* __restrict__ scale_a,
+    const int32_t* __restrict__ x_sum,
+@@SB_PARAM@@
+// @tmpl:end swapab_in_params
+
+// @tmpl:begin swapab_tail
+    float mix_scale,
+    int m_dim,
+    int n_dim,
+    int k_dim@@DM_PARAM@@
+) {
+    gpu_triage_cg::imma_swapab_sm80_impl<gpu_triage_cg::@@POLICY_STRUCT@@, gpu_triage_cg::@@W_TY@@, gpu_triage_cg::@@EPI_TY@@, gpu_triage_cg::@@LICM_TY@@, false, @@DM_TPL@@>(x_u4, w_raw, g_lut, w_aux, scale_a, x_sum, @@SB_F16_ARG@@, @@CALL_OUT_ARGS@@, mix_scale, m_dim, n_dim, k_dim, 1, 1, @@DM_ARG@@, @@SB_F32_ARG@@);
+}
+// @tmpl:end swapab_tail
+
+// @tmpl:begin imma_s4_keeper_params
+    const uint4* __restrict__ x_keep_u4,
+    const uint4* __restrict__ w_keep_u4,
+    const float* __restrict__ scale_a_keep,
+    const uint16_t* __restrict__ scale_b_keep_f16,
+// @tmpl:end imma_s4_keeper_params
+
+// @tmpl:begin imma_s4_argmax_out_params
+    // FP32_BOUNDARY(reason=split_partial, proof=Per-CTA row argmax partial values [M, gridDim.x] for deterministic Stage-2 reduce; 4*M*G bytes)
+    float* __restrict__ d_part_val,
+    int32_t* __restrict__ d_part_idx,
+// @tmpl:end imma_s4_argmax_out_params
+
+// @tmpl:begin imma_s4_f32_out_params
+    const float* __restrict__ res_in,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c,
+// @tmpl:end imma_s4_f32_out_params
+
+// @tmpl:begin imma_s4_int_out_params
+    @@RES_PTR_IN@@ __restrict__ res_q_in,
+    const uint16_t* __restrict__ res_scales_in,
+    @@OUT_PTR_Q@@ __restrict__ d_out_q,
+    uint16_t* __restrict__ d_out_scales,
+// @tmpl:end imma_s4_int_out_params
+
+// @tmpl:begin imma_s4_splitk_stage1
+// Stage-1 launch geometry: grid = ((n_dim + @@BN@@ - 1) / @@BN@@, (m_dim + @@BM@@ - 1) / @@BM@@, n_splits [rec=@@S_REC@@]), block = (@@THREADS@@, 1, 1) | Split-K (0 ATOM/RED)@@TAG_NOTE@@
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint4* __restrict__ x_u4,
+    const void* __restrict__ w_raw,
+    const void* __restrict__ w_aux,
+@@KEEPER_PARAMS@@    const float* __restrict__ scale_a,
+    const uint16_t* __restrict__ scale_b_f16,
+    // FP32_BOUNDARY(reason=split_partial, proof=Split-K Stage-1 partial GEMM [S, M, N] consumed once by Stage-2 deterministic reduce)
+    float* __restrict__ d_part,
+    float mix_scale,
+    int m_dim,
+    int n_dim,
+    int k_dim,
+    int n_splits@@DM_PARAM@@
+) {
+    gpu_triage_cg::imma_s4_sm80_impl<gpu_triage_cg::@@POLICY_STRUCT@@, gpu_triage_cg::@@W_TY@@, gpu_triage_cg::@@LOOP_TYPE@@, gpu_triage_cg::@@KEEPER_TYPE@@, gpu_triage_cg::SwapEpiSplitkPart, gpu_triage_cg::@@LICM_TY@@, true, @@DM_TPL@@>(
+        x_u4, w_raw, w_aux, @@KEEPER_ARGS@@, nullptr, nullptr, d_part, nullptr, mix_scale, m_dim, n_dim, k_dim, n_splits, @@DM_ARG@@
+    );
+}
+// @tmpl:end imma_s4_splitk_stage1
+
+// @tmpl:begin imma_s4_splitk_reduce_silu_i8out
+
+// Stage-2 launch geometry: grid = (((n_dim / 128) + @@WARPS_CTA@@ - 1) / @@WARPS_CTA@@, m_dim, 1), block = (@@THREADS@@, 1, 1) | deterministic SiLU*up -> int8x4+UE8M7
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@_reduce(
+    // FP32_BOUNDARY(reason=split_partial, proof=Split-K Stage-1 partial GEMM [S, M, N] consumed once by Stage-2 deterministic reduce)
+    const float* __restrict__ d_part,
+    uint32_t* __restrict__ d_out_i8,
+    uint16_t* __restrict__ d_out_scales,
+    float mix_scale,
+    int m_dim,
+    int n_dim,
+    int n_splits@@DM_PARAM@@
+) {
+    gpu_triage_cg::s4_splitk_reduce_silu_i8out_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        d_part, d_out_i8, d_out_scales, mix_scale, m_dim, n_dim, n_splits, @@DM_ARG@@
+    );
+}
+// @tmpl:end imma_s4_splitk_reduce_silu_i8out
+
+// @tmpl:begin imma_s4_splitk_reduce
+
+// Stage-2 launch geometry: grid = (((n_dim / 128) + @@WARPS_CTA@@ - 1) / @@WARPS_CTA@@, m_dim, 1), block = (@@THREADS@@, 1, 1) | deterministic Split-K reduce
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@_reduce(
+    // FP32_BOUNDARY(reason=split_partial, proof=Split-K Stage-1 partial GEMM [S, M, N] consumed once by Stage-2 deterministic reduce)
+    const float* __restrict__ d_part,
+@@OUT_PARAMS@@    float mix_scale,
+    int m_dim,
+    int n_dim,
+    int n_splits@@DM_PARAM@@
+) {
+@@RED_G128_BODY@@
+}
+// @tmpl:end imma_s4_splitk_reduce
+
+// @tmpl:begin imma_s4_single
+// Launch geometry: grid = ((n_dim + @@BN@@ - 1) / @@BN@@, (m_dim + @@BM@@ - 1) / @@BM@@, 1), block = (@@THREADS@@, 1, 1)@@TAG_NOTE@@
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint4* __restrict__ x_u4,
+    const void* __restrict__ w_raw,
+    const void* __restrict__ w_aux,
+@@KEEPER_PARAMS@@    const float* __restrict__ scale_a,
+    const uint16_t* __restrict__ scale_b_f16,
+@@OUT_PARAMS@@    float mix_scale,
+    int m_dim,
+    int n_dim,
+    int k_dim@@DM_PARAM@@
+) {
+    gpu_triage_cg::imma_s4_sm80_impl<gpu_triage_cg::@@POLICY_STRUCT@@, gpu_triage_cg::@@W_TY@@, gpu_triage_cg::@@LOOP_TYPE@@, gpu_triage_cg::@@KEEPER_TYPE@@, gpu_triage_cg::@@EPI_TY@@, gpu_triage_cg::@@LICM_TY@@, false, @@DM_TPL@@>(x_u4, w_raw, w_aux, @@KEEPER_ARGS@@, @@OUT_ARGS@@, mix_scale, m_dim, n_dim, k_dim, 1, @@DM_ARG@@);
+}
+// @tmpl:end imma_s4_single
+
+// @tmpl:begin dp4a_tiled_gemm
+// Launch geometry: grid = ((n_dim + @@BN_M1@@) / @@BN@@, (m_dim + @@BM_M1@@) / @@BM@@, 1), block = (@@THREADS@@, 1, 1) | Legacy-compatible @@BM@@x@@BN@@x32 tiled dp4a INT8 GEMM (0-BC XOR swizzle)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int8_t* __restrict__ x_i8,
+    const int8_t* __restrict__ w_i8,
+    const float* __restrict__ scale_a,
+    const float* __restrict__ row_scales,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Tiled dp4a GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c,
+    int m_dim,
+    int n_dim,
+    int k_dim
+) {
+    gpu_triage_cg::dp4a_tiled_gemm_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(x_i8, w_i8, scale_a, row_scales, d_c, m_dim, n_dim, k_dim);
+}
+// @tmpl:end dp4a_tiled_gemm
+
+// @tmpl:begin modern_nvfp4_k16
+// Launch geometry: grid = ((n_dim + 63) / 64, (m_dim + 31) / 32, 1), block = (@@THREADS@@, 1, 1) | Tiled 32x64x64 SwapAB exact K=16 IMMA.16816
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int8_t* __restrict__ x_i8, const uint8_t* __restrict__ w_blocks, const float* __restrict__ scale_a,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c, float tensor_scale, int m_dim, int n_dim, int k_dim
+) {
+    gpu_triage_cg::modern_imma_nvfp4_k16_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(x_i8, w_blocks, scale_a, d_c, tensor_scale, m_dim, n_dim, k_dim);
+}
+// @tmpl:end modern_nvfp4_k16
+
+// @tmpl:begin modern_nvfp4_k16_i8
+// Launch geometry: grid = ((n_dim + 127) / 128, (m_dim + @@BM_M1@@) / @@BM@@, 1), block = (@@THREADS@@, 1, 1) | Tiled SwapAB exact K=16 IMMA.16816 (i8_ue8m7 out)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int8_t* __restrict__ x_i8, const uint8_t* __restrict__ w_blocks, const float* __restrict__ scale_a,
+    const uint32_t* __restrict__ res_q_in, const uint16_t* __restrict__ res_scales_in,
+    uint32_t* __restrict__ d_out_q, uint16_t* __restrict__ d_out_scales,
+    float mix_scale, float tensor_scale, int m_dim, int n_dim, int k_dim
+) {
+    gpu_triage_cg::modern_imma_nvfp4_k16_i8_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        x_i8, w_blocks, scale_a, res_q_in, res_scales_in, d_out_q, d_out_scales, mix_scale, tensor_scale, m_dim, n_dim, k_dim
+    );
+}
+// @tmpl:end modern_nvfp4_k16_i8
+
+// @tmpl:begin modern_nvfp4_2limb_f16
+// Launch geometry: grid = ((n_dim + 15) / 16, 1, 1), block = (@@THREADS@@, 1, 1) | Ampere 2-limb FP16 HMMA.16816 (M<=4, 8-warp Split-K)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ x_f32, const uint8_t* __restrict__ w_blocks,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M<=4, N] consumed by host/epilogue; 4*M*N bytes)
+    float* __restrict__ d_c, float tensor_scale, int m_dim, int n_dim, int k_dim
+) {
+    gpu_triage_cg::modern_nvfp4_2limb_f16_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(x_f32, w_blocks, d_c, tensor_scale, m_dim, n_dim, k_dim);
+}
+// @tmpl:end modern_nvfp4_2limb_f16
+
+// @tmpl:begin modern_nvfp4_macro128
+// Launch geometry: grid = ((n_dim + 63) / 64, (m_dim + 31) / 32, 1), block = (@@THREADS@@, 1, 1) | Tiled 32x64x128 SwapAB Macro-128 Pure-INT IMMA.16832.S8
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int8_t* __restrict__ x_i8, const uint8_t* __restrict__ w_blocks, const float* __restrict__ scale_a,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c, float tensor_scale, int m_dim, int n_dim, int k_dim
+) {
+    gpu_triage_cg::modern_nvfp4_macro128_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(x_i8, w_blocks, scale_a, d_c, tensor_scale, m_dim, n_dim, k_dim);
+}
+// @tmpl:end modern_nvfp4_macro128
+
+// @tmpl:begin modern_nvfp4_qmma
+// Launch geometry: grid = ((n_dim + @@BN_M1@@) / @@BN@@, (m_dim + @@BM_M1@@) / @@BM@@, 1), block = (@@THREADS@@, 1, 1) | Double-buffered @@BM@@x@@BN@@x64 SwapAB sm_89+ LUT QMMA.16832.F32
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint8_t* __restrict__ x_e4m3, const uint8_t* __restrict__ w_blocks, const float* __restrict__ scale_a,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c, float tensor_scale, int m_dim, int n_dim, int k_dim
+) {
+    gpu_triage_cg::modern_qmma_nvfp4_f32_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(x_e4m3, w_blocks, scale_a, d_c, tensor_scale, m_dim, n_dim, k_dim);
+}
+// @tmpl:end modern_nvfp4_qmma
+
+// @tmpl:begin modern_fp8_qmma
+// Launch geometry: grid = ((n_dim + 63) / 64, (m_dim + 31) / 32, 1), block = (@@THREADS@@, 1, 1) | Tiled 32x64x64 SwapAB sm_89+ QMMA.16832.F32
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint32_t* __restrict__ x_e4m3_u32, const uint32_t* __restrict__ w_fp8_u32,
+    const float* __restrict__ scale_a, const void* __restrict__ w_scales,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c, int m_dim, int n_dim, int k_dim
+) {
+    gpu_triage_cg::modern_qmma_fp8_f32_impl<gpu_triage_cg::@@POLICY_STRUCT@@, gpu_triage_cg::@@SCALE_TYPE@@, gpu_triage_cg::@@MMA_TYPE@@>(x_e4m3_u32, w_fp8_u32, scale_a, w_scales, d_c, m_dim, n_dim, k_dim);
+}
+// @tmpl:end modern_fp8_qmma
+
+// @tmpl:begin modern_fp8_qmma_i8
+// Launch geometry: grid = ((n_dim + 127) / 128, (m_dim + @@BM_M1@@) / @@BM@@, 1), block = (@@THREADS@@, 1, 1) | Tiled SwapAB sm_89+ QMMA.16832.F32 (i8_ue8m7 out)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint32_t* __restrict__ x_e4m3_u32, const uint32_t* __restrict__ w_fp8_u32,
+    const float* __restrict__ scale_a, const void* __restrict__ w_scales,
+    const uint32_t* __restrict__ res_q_in, const uint16_t* __restrict__ res_scales_in,
+    uint32_t* __restrict__ d_out_q, uint16_t* __restrict__ d_out_scales,
+    float mix_scale, int m_dim, int n_dim, int k_dim
+) {
+    gpu_triage_cg::modern_qmma_fp8_i8_ue8m7_impl<gpu_triage_cg::@@POLICY_STRUCT@@, gpu_triage_cg::@@SCALE_TYPE@@, gpu_triage_cg::@@MMA_TYPE@@>(
+        x_e4m3_u32, w_fp8_u32, scale_a, w_scales, res_q_in, res_scales_in,
+        d_out_q, d_out_scales, mix_scale, m_dim, n_dim, k_dim
+    );
+}
+// @tmpl:end modern_fp8_qmma_i8
+
+// @tmpl:begin gguf_imma_splitk_f32_out_params
+    const float* __restrict__ res_in,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c,
+// @tmpl:end gguf_imma_splitk_f32_out_params
+
+// @tmpl:begin gguf_imma_splitk_int_out_params
+    @@RES_PTR_IN@@ __restrict__ res_q_in,
+    const uint16_t* __restrict__ res_scales_in,
+    @@OUT_PTR_Q@@ __restrict__ d_out_q,
+    uint16_t* __restrict__ d_out_scales,
+// @tmpl:end gguf_imma_splitk_int_out_params
+
+// @tmpl:begin gguf_imma_splitk_stage1
+// Stage-1 launch geometry: grid = ((n_dim + @@BN_M1@@) / @@BN@@, (m_dim + @@BM_M1@@) / @@BM@@, n_splits [rec=@@S_REC@@]), block = (@@THREADS@@, 1, 1) | Split-K GGUF SwapAB IMMA.16832.S8
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int8_t* __restrict__ x_i8, const uint8_t* __restrict__ w_blocks, const uint32_t* __restrict__ g_lut,
+    const float* __restrict__ scale_a,
+    // FP32_BOUNDARY(reason=split_partial, proof=Split-K Stage-1 partial GEMM [S, M, N] consumed once by Stage-2 deterministic reduce)
+    float* __restrict__ d_part,
+    int m_dim, int n_dim, int k_dim, int n_splits@@DM_PARAM@@
+) {
+    gpu_triage_cg::@@IMPL_FN@@<gpu_triage_cg::@@POLICY_STRUCT@@, @@CODEC_TPL@@gpu_triage_cg::SwapEpiSplitkPart, true@@BIAS_TPL@@>(
+        x_i8, w_blocks, g_lut, scale_a, nullptr, nullptr, d_part, nullptr, 1.0f, m_dim, n_dim, k_dim, n_splits, @@DM_ARG@@
+    );
+}
+// @tmpl:end gguf_imma_splitk_stage1
+
+// @tmpl:begin gguf_imma_splitk_reduce
+
+// Stage-2 launch geometry: grid = (((n_dim / 128) + @@WARPS_M1@@) / @@WARPS_CTA@@, m_dim, 1), block = (@@THREADS@@, 1, 1) | deterministic Split-K reduce (@@IO_DTYPE@@)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@_reduce(
+    // FP32_BOUNDARY(reason=split_partial, proof=Split-K Stage-1 partial GEMM [S, M, N] consumed once by Stage-2 deterministic reduce)
+    const float* __restrict__ d_part,
+@@RED_PARAMS@@    float mix_scale, int m_dim, int n_dim, int n_splits@@DM_PARAM@@
+) {
+@@RED_G128_BODY@@
+}
+// @tmpl:end gguf_imma_splitk_reduce
+
+// @tmpl:begin gguf_imma_epi_f32_out_params
+    const float* __restrict__ res_in,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c,
+// @tmpl:end gguf_imma_epi_f32_out_params
+
+// @tmpl:begin gguf_imma_epi_int_out_params
+    @@RES_PTR_IN@@ __restrict__ res_q_in,
+    const uint16_t* __restrict__ res_scales_in,
+    @@OUT_PTR_Q@@ __restrict__ d_out_q,
+    uint16_t* __restrict__ d_out_scales,
+// @tmpl:end gguf_imma_epi_int_out_params
+
+// @tmpl:begin gguf_imma_epi
+// Launch geometry: grid = ((n_dim + @@BN_M1@@) / @@BN@@, (m_dim + @@BM_M1@@) / @@BM@@, 1), block = (@@THREADS@@, 1, 1) | Tiled SwapAB IMMA.16832.S8 GGUF (@@OUT_EPILOGUE@@, @@IO_DTYPE@@)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int8_t* __restrict__ x_i8, const uint8_t* __restrict__ w_blocks, const uint32_t* __restrict__ g_lut,
+    const float* __restrict__ scale_a,
+@@OUT_PARAMS@@    float mix_scale, int m_dim, int n_dim, int k_dim@@DM_PARAM@@
+) {
+    gpu_triage_cg::@@IMPL_FN@@<gpu_triage_cg::@@POLICY_STRUCT@@, @@CODEC_TPL@@@@EPI_TY@@, false@@BIAS_TPL@@>(
+        x_i8, w_blocks, g_lut, scale_a, @@OUT_ARGS@@, mix_scale, m_dim, n_dim, k_dim, 1, @@DM_ARG@@
+    );
+}
+// @tmpl:end gguf_imma_epi
+
+// @tmpl:begin gguf_imma_plain
+// Launch geometry: grid = ((n_dim + @@BN_M1@@) / @@BN@@, (m_dim + @@BM_M1@@) / @@BM@@, 1), block = (@@THREADS@@, 1, 1) | Tiled SwapAB IMMA.16832.S8 GGUF (@@BM@@x@@BN@@x64)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int8_t* __restrict__ x_i8, const uint8_t* __restrict__ w_blocks, const uint32_t* __restrict__ g_lut,
+    const float* __restrict__ scale_a,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c, int m_dim, int n_dim, int k_dim
+) {
+    gpu_triage_cg::@@IMPL_FN@@<gpu_triage_cg::@@POLICY_STRUCT@@, @@CODEC_TPL@@gpu_triage_cg::SwapEpiPlain, false@@BIAS_TPL@@>(
+        x_i8, w_blocks, g_lut, scale_a, nullptr, nullptr, d_c, nullptr, 1.0f, m_dim, n_dim, k_dim, 1, nullptr
+    );
+}
+// @tmpl:end gguf_imma_plain
+
+// @tmpl:begin planar_sp_2to4_splitk_stage1
+// Stage-1 launch geometry: grid = ((n_dim + @@BN_M1@@) / @@BN@@, (m_dim + @@BM_M1@@) / @@BM@@, n_splits [rec=@@S_REC@@]), block = (@@THREADS@@, 1, 1) | 2:4 IMMA.SP m16n8k64.s8 Split-K (0 ATOM/RED)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint4* __restrict__ w_comp_planar, const uint2* __restrict__ meta_planar,
+    const uint4* __restrict__ x_u4, const float* __restrict__ scale_a, const float* __restrict__ scale_b,
+    // FP32_BOUNDARY(reason=split_partial, proof=Split-K Stage-1 partial GEMM [S, M, N] consumed once by deterministic Stage-2 reduce)
+    float* __restrict__ d_part, int m_dim, int n_dim, int k_dim, int n_splits
+) {
+    gpu_triage_cg::planar_sp_2to4_s8_splitk_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        w_comp_planar, meta_planar, x_u4, scale_a, scale_b, d_part, m_dim, n_dim, k_dim, n_splits
+    );
+}
+// @tmpl:end planar_sp_2to4_splitk_stage1
+
+// @tmpl:begin planar_sp_2to4_splitk_reduce
+
+// Stage-2 launch geometry: grid = ((m_dim * n_dim + @@THREADS_M1@@) / @@THREADS@@, 1, 1), block = (@@THREADS@@, 1, 1) | deterministic Split-K reduce
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@_reduce(
+    // FP32_BOUNDARY(reason=split_partial, proof=Split-K Stage-1 partial GEMM [S, M, N] consumed once by deterministic Stage-2 reduce)
+    const float* __restrict__ d_part,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c, int m_dim, int n_dim, int n_splits
+) {
+    gpu_triage_cg::planar_splitk_reduce_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(d_part, d_c, m_dim * n_dim, n_splits);
+}
+// @tmpl:end planar_sp_2to4_splitk_reduce
+
+// @tmpl:begin planar_sp_2to4_single
+// Launch geometry: grid = ((n_dim + @@BN_M1@@) / @@BN@@, (m_dim + @@BM_M1@@) / @@BM@@, 1), block = (@@THREADS@@, 1, 1) | 2:4 IMMA.SP m16n8k64.s8 planar SwapAB
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint4* __restrict__ w_comp_planar, const uint2* __restrict__ meta_planar,
+    const uint4* __restrict__ x_u4, const float* __restrict__ scale_a, const float* __restrict__ scale_b,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c, int m_dim, int n_dim, int k_dim
+) {
+    gpu_triage_cg::planar_sp_2to4_s8_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        w_comp_planar, meta_planar, x_u4, scale_a, scale_b, d_c, m_dim, n_dim, k_dim
+    );
+}
+// @tmpl:end planar_sp_2to4_single
+
+// @tmpl:begin planar_mxfp6_e2m3
+// Launch geometry: grid = ((n_dim + @@BN_M1@@) / @@BN@@, (m_dim + @@BM_M1@@) / @@BM@@, 1), block = (@@THREADS@@, 1, 1) | FlatK16B planar MXFP6 E2M3 SwapAB
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@PLANAR_MX_PARAMS@@
+    gpu_triage_cg::planar_imma_mxfp6_e2m3_impl<gpu_triage_cg::@@POLICY_STRUCT@@, gpu_triage_cg::@@POLICY_STRUCT@@::kLutMode, gpu_triage_cg::@@POLICY_STRUCT@@::kUnrollSb>(
+        w_planar, sb_planar, x_u4, scale_a, d_c, m_dim, n_dim, k_dim
+    );
+}
+// @tmpl:end planar_mxfp6_e2m3
+
+// @tmpl:begin planar_mxint8
+// Launch geometry: grid = ((n_dim + @@BN_M1@@) / @@BN@@, (m_dim + @@BM_M1@@) / @@BM@@, 1), block = (@@THREADS@@, 1, 1) | FlatK16B planar MXINT8 SwapAB
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@PLANAR_MX_PARAMS@@
+    gpu_triage_cg::planar_imma_mxint8_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        w_planar, sb_planar, x_u4, scale_a, d_c, m_dim, n_dim, k_dim
+    );
+}
+// @tmpl:end planar_mxint8
+
+// @tmpl:begin planar_q4_1
+// Launch geometry: grid = ((n_dim + @@BN_M1@@) / @@BN@@, (m_dim + @@BM_M1@@) / @@BM@@, 1), block = (@@THREADS@@, 1, 1) | FlatK16B planar Q4_1 u8.s8 SwapAB
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint4* __restrict__ w_planar, const uint32_t* __restrict__ dm_planar,
+    const int32_t* __restrict__ x_sum32, const uint4* __restrict__ x_u4, const float* __restrict__ scale_a,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c, int m_dim, int n_dim, int k_dim
+) {
+    gpu_triage_cg::planar_imma_q4_1_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        w_planar, dm_planar, x_sum32, x_u4, scale_a, d_c, m_dim, n_dim, k_dim
+    );
+}
+// @tmpl:end planar_q4_1
+
+// @tmpl:begin planar_q2_0
+// Launch geometry: grid = ((n_dim + @@BN_M1@@) / @@BN@@, (m_dim + @@BM_M1@@) / @@BM@@, 1), block = (@@THREADS@@, 1, 1) | FlatK16B planar Q2_0 u8.s8 SwapAB
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint4* __restrict__ w_planar, const uint16_t* __restrict__ d_planar,
+    const int32_t* __restrict__ x_sum64, const uint4* __restrict__ x_u4, const float* __restrict__ scale_a,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c, int m_dim, int n_dim, int k_dim
+) {
+    gpu_triage_cg::planar_imma_q2_0_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        w_planar, d_planar, x_sum64, x_u4, scale_a, d_c, m_dim, n_dim, k_dim
+    );
+}
+// @tmpl:end planar_q2_0
+
+// @tmpl:begin planar_nf4
+// Launch geometry: grid = ((n_dim + @@BN_M1@@) / @@BN@@, (m_dim + @@BM_M1@@) / @@BM@@, 1), block = (@@THREADS@@, 1, 1) | FlatK16B planar NF4 SwapAB
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint4* __restrict__ w_planar, const uint16_t* __restrict__ d_planar,
+    const uint4* __restrict__ x_u4, const float* __restrict__ scale_a,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c, int m_dim, int n_dim, int k_dim
+) {
+    gpu_triage_cg::planar_imma_nf4_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        w_planar, d_planar, x_u4, scale_a, d_c, m_dim, n_dim, k_dim
+    );
+}
+// @tmpl:end planar_nf4
+
+// @tmpl:begin mxfp4_swapab
+// Launch geometry: grid = ((n_dim + @@BN@@ - 1) / @@BN@@, (m_dim + @@BM@@ - 1) / @@BM@@, 1), block = (@@THREADS@@, 1, 1) | SwapAB @@BM@@x@@BN@@x@@BK@@ MXFP4 IMMA.16832.S8
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@GEMM_F32_PARAMS@@
+    gpu_triage_cg::imma_mxfp4_swapab_sm80_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        a_u4, b_raw, scale_a, scale_b, d_c, m_dim, n_dim, k_dim
+    );
+}
+// @tmpl:end mxfp4_swapab
+
+// @tmpl:begin swapab_streamk_stage1
+// Stage-1 launch geometry: grid = (n_ctas_s1 [rec=@@LAUNCH_CTAS@@], 1, 1), block = (@@THREADS@@, 1, 1) | persistent Stream-K (steady=@@STEADY_TILES@@, rem=@@REM_TILES@@, max_parts=@@MAX_PARTS@@, k_step_align=@@K_STEP_ALIGN@@, 0 ATOM/RED)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@SWAPAB_IN_PARAMS@@    // FP32_BOUNDARY(reason=host_boundary, proof=Stream-K direct-write steady/single-owner FP32 output matrix [M, N]; 4*M*N bytes)
+    float* __restrict__ d_c,
+    // FP32_BOUNDARY(reason=split_partial, proof=Stream-K bounded tile partials [rem_tiles, max_parts, kBm, kBn] consumed once by Stage-2 reduce)
+    float* __restrict__ d_part,
+    int m_dim,
+    int n_dim,
+    int k_dim,
+    int steady_tiles,
+    int max_parts
+) {
+    gpu_triage_cg::imma_swapab_sm80_impl<gpu_triage_cg::@@POLICY_STRUCT@@, gpu_triage_cg::@@W_TY@@, gpu_triage_cg::SwapEpiPlain, gpu_triage_cg::@@LICM_TY@@, false, false, 0, gpu_triage_cg::SwapModeStreamK>(
+        x_u4, w_raw, g_lut, w_aux, scale_a, x_sum, @@SB_F16_ARG@@, nullptr, nullptr, d_c, nullptr, 1.0f, m_dim, n_dim, k_dim, 1, @@K_STEP_ALIGN@@, nullptr, @@SB_F32_ARG@@, d_part, steady_tiles, max_parts
+    );
+}
+// @tmpl:end swapab_streamk_stage1
+
+// @tmpl:begin swapab_streamk_reduce
+
+// Stage-2 launch geometry: grid = (rem_tiles [rec=@@REM_TILES_GRID@@], 1, 1), block = (@@THREADS@@, 1, 1) | deterministic Stream-K merge (0 ATOM/RED)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@_reduce(
+    // FP32_BOUNDARY(reason=split_partial, proof=Stream-K bounded tile partials [rem_tiles, max_parts, kBm, kBn] consumed once by Stage-2 reduce)
+    const float* __restrict__ d_part,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Stream-K Stage-2 merged FP32 output matrix [M, N]; 4*M*N bytes)
+    float* __restrict__ d_c,
+    int m_dim,
+    int n_dim,
+    int k_dim,
+    int steady_tiles,
+    int max_parts,
+    int n_ctas_s1
+) {
+    gpu_triage_cg::swapab_streamk_reduce_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        d_part, d_c, m_dim, n_dim, k_dim, steady_tiles, max_parts, n_ctas_s1, @@K_STEP_ALIGN@@, nullptr
+    );
+}
+// @tmpl:end swapab_streamk_reduce
+
+// @tmpl:begin swapab_splitk_f32_out_params
+    const float* __restrict__ res_in,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c,
+// @tmpl:end swapab_splitk_f32_out_params
+
+// @tmpl:begin swapab_splitk_int_out_params
+    @@RES_PTR_IN@@ __restrict__ res_q_in,
+    const uint16_t* __restrict__ res_scales_in,
+    @@OUT_PTR_Q@@ __restrict__ d_out_q,
+    uint16_t* __restrict__ d_out_scales,
+// @tmpl:end swapab_splitk_int_out_params
+
+// @tmpl:begin swapab_splitk_reduce_ue8m7_call
+    gpu_triage_cg::swapab_splitk_reduce_group128_ue8m7_impl<gpu_triage_cg::@@POLICY_STRUCT@@, @@PART_TYPE@@, @@RES_TY@@, @@FWHT_TY@@>(
+        d_part, d_part_scales, @@RED_ARGS@@, mix_scale, m_dim, n_dim, n_splits, @@DM_ARG@@
+    );
+// @tmpl:end swapab_splitk_reduce_ue8m7_call
+
+
+// @tmpl:begin swapab_splitk_stage1
+// Launch geometry (Stage-1): grid = ((n_dim + @@BN@@ - 1) / @@BN@@, (m_dim + @@BM@@ - 1) / @@BM@@, n_splits [rec=@@S_REC@@]), block = (@@THREADS@@, 1, 1) | Split-K k_step_align=@@K_STEP_ALIGN@@ part_dtype=@@PART_DTYPE@@ (0 ATOM/RED)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@SWAPAB_IN_PARAMS@@@@S1_PART_PARAMS@@    float mix_scale,
+    int m_dim,
+    int n_dim,
+    int k_dim,
+    int n_splits@@DM_PARAM@@
+) {
+    gpu_triage_cg::imma_swapab_sm80_impl<gpu_triage_cg::@@POLICY_STRUCT@@, gpu_triage_cg::@@W_TY@@, @@S1_EPI_TYPE@@, gpu_triage_cg::@@LICM_TY@@, true, @@DM_TPL@@@@S1_TPL_TAIL@@>(x_u4, w_raw, g_lut, w_aux, scale_a, x_sum, @@SB_F16_ARG@@, nullptr, nullptr, @@S1_CALL_TAIL@@);
+}
+// @tmpl:end swapab_splitk_stage1
+
+// @tmpl:begin swapab_splitk_reduce
+
+// Launch geometry (Stage-2): grid = (((n_dim / 128) + @@WARPS_CTA@@ - 1) / @@WARPS_CTA@@, m_dim, 1), block = (@@THREADS@@, 1, 1) | deterministic Split-K reduce (@@PART_DTYPE@@ -> @@IO_DTYPE@@)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@_reduce(
+@@S2_PART_PARAMS@@@@RED_PARAMS@@    float mix_scale,
+    int m_dim,
+    int n_dim,
+    int n_splits@@DM_PARAM@@
+) {
+@@S2_CALL@@}
+// @tmpl:end swapab_splitk_reduce
+
+// @tmpl:begin swapab_act_i8out
+// Launch geometry: grid = ((n_dim + @@BN@@ - 1) / @@BN@@, (m_dim + @@BM@@ - 1) / @@BM@@, 1), block = (@@THREADS@@, 1, 1) | fused @@OUT_EPILOGUE@@ -> int8x4+UE8M7
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@SWAPAB_IN_PARAMS@@    uint32_t* __restrict__ d_out_i8,
+    uint16_t* __restrict__ d_out_scales,
+@@SWAPAB_TAIL@@
+// @tmpl:end swapab_act_i8out
+
+// @tmpl:begin swapab_argmax_partial
+// Launch geometry: grid = ((n_dim + @@BN@@ - 1) / @@BN@@, (m_dim + @@BM@@ - 1) / @@BM@@, 1), block = (@@THREADS@@, 1, 1) | deterministic row argmax partials (0 ATOM/RED)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@SWAPAB_IN_PARAMS@@    // FP32_BOUNDARY(reason=split_partial, proof=Per-CTA row argmax partial values [M, gridDim.x] for deterministic Stage-2 reduce; 4*M*G bytes)
+    float* __restrict__ d_part_val,
+    int32_t* __restrict__ d_part_idx,
+@@SWAPAB_TAIL@@
+// @tmpl:end swapab_argmax_partial
+
+// @tmpl:begin swapab_f32_out
+// Launch geometry: grid = ((n_dim + @@BN@@ - 1) / @@BN@@, (m_dim + @@BM@@ - 1) / @@BM@@, 1), block = (@@THREADS@@, 1, 1)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@SWAPAB_IN_PARAMS@@    const float* __restrict__ res_in,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c,
+@@SWAPAB_TAIL@@
+// @tmpl:end swapab_f32_out
+
+// @tmpl:begin swapab_int_out
+// Launch geometry: grid = ((n_dim + @@BN@@ - 1) / @@BN@@, (m_dim + @@BM@@ - 1) / @@BM@@, 1), block = (@@THREADS@@, 1, 1) | Pure-INT @@IO_DTYPE@@ residual/output
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@SWAPAB_IN_PARAMS@@    @@RES_PTR_IN@@ __restrict__ res_q_in,
+    const uint16_t* __restrict__ res_scales_in,
+    @@OUT_PTR_Q@@ __restrict__ d_out_q,
+    uint16_t* __restrict__ d_out_scales,
+@@SWAPAB_TAIL@@
+// @tmpl:end swapab_int_out
+
+// @tmpl:begin imma_tiled_gemm
+// Launch geometry: grid = ((n_dim + @@BN@@ - 1) / @@BN@@, (m_dim + @@BM@@ - 1) / @@BM@@, 1), block = (@@THREADS@@, 1, 1)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@GEMM_F32_PARAMS@@
+    gpu_triage_cg::@@IMPL_FN@@<gpu_triage_cg::@@POLICY_STRUCT@@, gpu_triage_cg::@@STAGER_TYPE@@, gpu_triage_cg::@@SCALER_TYPE@@>(
+        a_u4, b_raw, scale_a, scale_b, d_c, m_dim, n_dim, k_dim
+    );
+}
+// @tmpl:end imma_tiled_gemm

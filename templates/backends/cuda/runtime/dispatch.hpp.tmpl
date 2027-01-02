@@ -1,0 +1,202 @@
+#pragma once
+// Auto-generated multi-rung dispatch header (select target via -DCG_TARGET_RUNG=<rung> in CMake).
+// Zero #if __CUDA_ARCH__ guards; safe for both pure host C++20 and CUDA translation units.
+#include <cstdint>
+#include "cg_bundle_api.h"
+#include "cg_ring_abi.h"
+
+struct CgRungInfo {
+    const char* rung;
+    const char* anchor_sm;
+    int sm_num;
+    const char* compiler_track;
+    int kernel_count;
+};
+
+struct CgKernelLaunchSpec {
+    const char* role;
+    const char* kernel_name;
+    int threads;
+    int min_ctas;
+    int max_regs;
+    int static_smem_bytes;
+    int ctas_per_sm;
+};
+
+struct CgVariantDesc {
+    const char* symbol;
+    int bm;
+    int bn;
+    int bk;
+    int split_k;
+    int threads_per_cta;
+    int min_blocks_per_sm;
+    int static_smem_bytes;
+    int dyn_smem_bytes;
+    int min_m;
+    int max_m;
+    uint32_t required_isa_mask;
+};
+
+struct CgDeviceGeom {
+    int sm_count;
+    int l2_bytes;
+    int max_smem_per_sm;
+    int max_warps_per_sm;
+};
+
+struct CgStreamkPlan {
+    int steady_tiles;
+    int tail_tiles;
+    int rem_tiles;
+    int merge_ctas;
+    bool enabled;
+};
+
+// Pure-integer deterministic cold variant selector (1-to-1 parity with Python `select_cold_variant`).
+inline constexpr int cg_select_variant(
+    const CgVariantDesc* variants,
+    int count,
+    int m_dim,
+    int n_dim,
+    int k_dim,
+    int sm_count,
+    int max_smem_per_sm,
+    int max_warps_per_sm,
+    uint32_t isa_mask
+) {
+    int best_idx = -1;
+    int best_in_range = -1;
+    int best_split_match = -1;
+    int best_spec = -2147483647;
+    int best_min_blk = -1;
+    for (int idx = 0; idx < count; ++idx) {
+        const CgVariantDesc& v = variants[idx];
+        if ((v.required_isa_mask & ~isa_mask) != 0u) continue;
+        if (v.static_smem_bytes + v.dyn_smem_bytes > max_smem_per_sm) continue;
+        const int threads = (v.threads_per_cta >= 32) ? v.threads_per_cta : 128;
+        const int min_blk = (v.min_blocks_per_sm >= 1) ? v.min_blocks_per_sm : 1;
+        if (((threads + 31) / 32) * min_blk > max_warps_per_sm) continue;
+        const int bm = (v.bm >= 1) ? v.bm : 64;
+        const int bn = (v.bn >= 1) ? v.bn : 64;
+        const int eff_m = (m_dim >= 1) ? m_dim : 1;
+        const int eff_n = (n_dim >= 1) ? n_dim : 1;
+        const int g0 = ((eff_m + bm - 1) / bm) * ((eff_n + bn - 1) / bn);
+        const int sm_slots = ((sm_count >= 1) ? sm_count : 1) * min_blk;
+        const bool sm_starved = (g0 < sm_slots) && (k_dim >= 256);
+        const int split_match = ((v.split_k > 1) == sm_starved) ? 1 : 0;
+        const int min_m = (v.min_m >= 1) ? v.min_m : 1;
+        const int in_range = (m_dim >= min_m && (v.max_m == 0 || m_dim <= v.max_m)) ? 1 : 0;
+        const int diff = (m_dim >= min_m) ? (m_dim - min_m) : (min_m - m_dim);
+        const int spec = in_range ? min_m : -diff;
+        cg_variant_rank_update(
+            idx, in_range, split_match, spec, min_blk,
+            &best_idx, &best_in_range, &best_split_match, &best_spec, &best_min_blk
+        );
+    }
+    return best_idx;
+}
+
+inline constexpr int cg_plan_split_kv(int batch, int n_heads, int seq_len, int sm_count, int ctas_per_sm = 1, int max_splits = 64, int page_tokens = 32, int p_prologue = 8) {
+    if (batch <= 0 || n_heads <= 0 || seq_len <= 0 || sm_count <= 0) return 1;
+    int p_max = (seq_len + page_tokens - 1) / page_tokens;
+    int g0 = batch * n_heads;
+    int slots = sm_count * (ctas_per_sm > 0 ? ctas_per_sm : 1);
+    int best_s = 1;
+    int base_cost = ((g0 + slots - 1) / slots) * (p_max + p_prologue);
+    int best_cost = base_cost;
+    int s_cap = max_splits < (p_max / 2) ? max_splits : (p_max / 2);
+    int tok_cap = seq_len / 256;
+    if (tok_cap < 1) tok_cap = 1;
+    if (tok_cap < s_cap) s_cap = tok_cap;
+    for (int s = 2; s <= s_cap; ++s) {
+        int waves = (g0 * s + slots - 1) / slots;
+        int ps = (p_max + s - 1) / s;
+        int c = waves * (ps + p_prologue);
+        if (c < best_cost) { best_cost = c; best_s = s; }
+    }
+    return (best_s > 1 && 6 * best_cost < 5 * base_cost) ? best_s : 1;
+}
+
+inline constexpr int cg_plan_split_k(int m, int n, int k_eff, int bm, int bn, int sm_count, int ctas_per_sm, int max_splits = 10, int k_align = 64) {
+    if (bm <= 0 || bn <= 0 || sm_count <= 0) return 1;
+    int g0 = ((m + bm - 1) / bm) * ((n + bn - 1) / bn);
+    int slots = sm_count * (ctas_per_sm > 0 ? ctas_per_sm : 1);
+    int k_chunks = (k_align > 0) ? (k_eff / k_align) : 1;
+    if (g0 <= 0 || slots <= 0 || g0 >= slots || k_chunks < 2) return 1;
+    int need = (slots + g0 - 1) / g0;
+    int s_cap = (k_chunks >= 4) ? (k_chunks / 2) : k_chunks;
+    if (max_splits < s_cap) s_cap = max_splits;
+    int s = need < s_cap ? need : s_cap;
+    return (s >= 2) ? s : 1;
+}
+
+inline constexpr int cg_plan_l2_group_m(int m, int n, int k, int bm, int bn, double l2_bytes, double bytes_a = 1.0, double bytes_b = 1.0) {
+    if (bm <= 0 || bn <= 0 || l2_bytes <= 0.0) return 1;
+    int mb = (m + bm - 1) / bm;
+    int nb = (n + bn - 1) / bn;
+    if (mb <= 1 || nb <= 1) return 1;
+    if (static_cast<double>(n) * static_cast<double>(k) * bytes_b <= 0.7 * l2_bytes) return 1;
+    double r = 0.12 + 0.28 * (bytes_b / (bytes_a > 1e-6 ? bytes_a : 1e-6));
+    if (r > 0.5) r = 0.5;
+    int ub = static_cast<int>(((1.0 - r) * l2_bytes) / (static_cast<double>(bm) * static_cast<double>(k) * bytes_a));
+    if (ub <= 1) return 1;
+    int g = (ub > mb) ? mb : ub;
+    return (g >= 1) ? g : 1;
+}
+
+inline constexpr CgStreamkPlan cg_plan_streamk_merge(int m, int n, int bm, int bn, int sm_count, int ctas_per_sm = 1, int merge_div = 10) {
+    if (bm <= 0 || bn <= 0 || sm_count <= 0) return CgStreamkPlan{0, 0, 0, 0, false};
+    int g0 = ((m + bm - 1) / bm) * ((n + bn - 1) / bn);
+    int slots = sm_count * (ctas_per_sm > 0 ? ctas_per_sm : 1);
+    if (slots <= 0 || g0 <= slots) return CgStreamkPlan{g0, 0, 0, 0, false};
+    int sm_waves = (g0 + sm_count - 1) / sm_count;
+    if (g0 * 10 >= sm_count * sm_waves * 9) return CgStreamkPlan{g0, 0, 0, 0, false};
+    int tail = g0 % slots;
+    if (tail == 0) return CgStreamkPlan{g0, 0, 0, 0, false};
+    int div = (merge_div > 0) ? merge_div : 10;
+    bool use_2w = (tail * div <= slots);
+    int steady = use_2w ? (g0 - tail - slots) : (g0 - tail);
+    int rem = use_2w ? (slots + tail) : tail;
+    return CgStreamkPlan{steady, tail, rem, use_2w ? slots : (rem < slots ? rem : slots), use_2w};
+}
+
+// Pre-capture workspace sizing helpers (allocate 1x shared static arena before CUDA Graph capture; 0 cudaMalloc in hot loop).
+inline constexpr uint64_t cg_align_up_u64(uint64_t x, uint64_t a = 256u) {
+    return (a > 1u) ? (((x + a - 1u) / a) * a) : x;
+}
+
+inline constexpr uint64_t cg_workspace_bytes_splitk(int m_max, int n, int n_splits, int part_elem_bytes = 4) {
+    if (m_max <= 0 || n <= 0 || n_splits <= 1 || part_elem_bytes <= 0) return 0u;
+    return cg_align_up_u64(static_cast<uint64_t>(n_splits) * static_cast<uint64_t>(m_max) * static_cast<uint64_t>(n) * static_cast<uint64_t>(part_elem_bytes));
+}
+
+inline constexpr uint64_t cg_workspace_bytes_splitkv(int batch_max, int n_q_heads, int head_dim, int n_splits) {
+    if (batch_max <= 0 || n_q_heads <= 0 || head_dim <= 0 || n_splits <= 1) return 0u;
+    uint64_t rows = static_cast<uint64_t>(batch_max) * static_cast<uint64_t>(n_q_heads) * static_cast<uint64_t>(n_splits);
+    uint64_t part_o = cg_align_up_u64(rows * static_cast<uint64_t>(head_dim) * 4u);
+    uint64_t part_ml = cg_align_up_u64(rows * 8u);
+    return part_o + part_ml;
+}
+
+inline constexpr uint64_t cg_workspace_bytes_ring(int cmd_cap, int telem_cap, int moe_slots = 4) {
+    uint64_t hdr = 128u;
+    uint64_t cmd_resp = static_cast<uint64_t>(cmd_cap > 0 ? cmd_cap : 64) * 128u;
+    uint64_t telem = static_cast<uint64_t>(telem_cap > 0 ? telem_cap : 0) * 64u;
+    uint64_t mbox = cg_align_up_u64(static_cast<uint64_t>(moe_slots > 0 ? moe_slots : 0) * 8u, 64u);
+    return cg_align_up_u64(hdr + cmd_resp + telem + mbox);
+}
+
+#ifdef __CUDACC__
+#include <cuda_runtime_api.h>
+inline CgDeviceGeom cg_query_device_geom(int device_id = 0) {
+    int sm_cnt = 0, l2_b = 0, smem_sm = 0, max_t = 0;
+    cudaDeviceGetAttribute(&sm_cnt, cudaDevAttrMultiProcessorCount, device_id);
+    cudaDeviceGetAttribute(&l2_b, cudaDevAttrL2CacheSize, device_id);
+    cudaDeviceGetAttribute(&smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, device_id);
+    cudaDeviceGetAttribute(&max_t, cudaDevAttrMaxThreadsPerMultiProcessor, device_id);
+    return CgDeviceGeom{sm_cnt, l2_b, smem_sm, max_t / 32};
+}
+#endif  // __CUDACC__
+
+@@RUNG_DISPATCH_TAIL@@

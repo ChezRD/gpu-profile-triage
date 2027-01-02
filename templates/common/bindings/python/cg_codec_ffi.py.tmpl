@@ -1,0 +1,97 @@
+"""Auto-generated stdlib `ctypes` bindings for `cg_codec_abi.h` and `cg_requant_abi.h`."""
+from __future__ import annotations
+
+import ctypes
+from typing import Any
+
+CG_CODEC_ABI_VERSION = @@ABI_VERSION@@
+CG_CODEC_INVALID = 0
+
+@@PY_CONSTANTS@@
+
+
+class _DLDevice(ctypes.Structure):
+    _fields_ = [("device_type", ctypes.c_int32), ("device_id", ctypes.c_int32)]
+
+
+class _DLDataType(ctypes.Structure):
+    _fields_ = [("code", ctypes.c_uint8), ("bits", ctypes.c_uint8), ("lanes", ctypes.c_uint16)]
+
+
+class _DLTensor(ctypes.Structure):
+    _fields_ = [
+        ("data", ctypes.c_void_p),
+        ("device", _DLDevice),
+        ("ndim", ctypes.c_int32),
+        ("dtype", _DLDataType),
+        ("shape", ctypes.POINTER(ctypes.c_int64)),
+        ("strides", ctypes.POINTER(ctypes.c_int64)),
+        ("byte_offset", ctypes.c_uint64),
+    ]
+
+
+class _DLManagedTensor(ctypes.Structure):
+    _fields_ = [
+        ("dl_tensor", _DLTensor),
+        ("manager_ctx", ctypes.c_void_p),
+        ("deleter", ctypes.c_void_p),
+    ]
+
+
+@@PY_STRUCTS@@
+
+@@PY_ASSERTS@@
+
+
+def _cg_act_from_dlpack(
+    cls: type[Any],
+    obj: Any,
+    *,
+    dtype_id: int,
+    basis_id: int = CG_BASIS_NONE,
+    aux_dtype_id: int = 0,
+    flags: int = 0,
+) -> Any:
+    dlpack_fn = getattr(obj, "__dlpack__", None)
+    cap = dlpack_fn() if callable(dlpack_fn) else obj
+    get_ptr = ctypes.pythonapi.PyCapsule_GetPointer
+    get_ptr.argtypes = [ctypes.py_object, ctypes.c_char_p]
+    get_ptr.restype = ctypes.c_void_p
+    raw_ptr = get_ptr(cap, b"dltensor")
+    if not raw_ptr:
+        raise ValueError("Invalid DLPack capsule (null DLManagedTensor pointer).")
+    managed = ctypes.cast(raw_ptr, ctypes.POINTER(_DLManagedTensor)).contents
+    dt = managed.dl_tensor
+    ndim = int(dt.ndim)
+    if ndim not in (1, 2):
+        raise ValueError(f"CgActDesc.from_dlpack requires 1D or 2D tensor (got ndim={ndim}).")
+    shape = [int(dt.shape[i]) for i in range(ndim)]
+    if any(s <= 0 for s in shape):
+        raise ValueError(f"CgActDesc.from_dlpack requires positive shape (got {shape}).")
+    if dt.strides:
+        strides = [int(dt.strides[i]) for i in range(ndim)]
+        if ndim == 1 and strides[0] != 1:
+            raise ValueError(f"Non-contiguous 1D DLPack tensor strides={strides}.")
+        if ndim == 2 and (strides[1] != 1 or strides[0] != shape[1]):
+            raise ValueError(f"Non-contiguous 2D DLPack tensor shape={shape} strides={strides}.")
+    m_tokens = 1 if ndim == 1 else shape[0]
+    dim = shape[-1]
+    base = int(dt.data or 0) + int(dt.byte_offset)
+    if base == 0:
+        raise ValueError("Null DLPack data pointer.")
+    desc = cls(
+        struct_size=ctypes.sizeof(cls),
+        abi_version=CG_CODEC_ABI_VERSION,
+        dtype_id=int(dtype_id),
+        basis_id=int(basis_id),
+        aux_dtype_id=int(aux_dtype_id),
+        flags=int(flags),
+        m_tokens=m_tokens,
+        dim=dim,
+        data_ptr=base,
+    )
+    desc._dlpack_capsule = cap
+    return desc
+
+
+CgActDesc.from_dlpack = classmethod(_cg_act_from_dlpack)

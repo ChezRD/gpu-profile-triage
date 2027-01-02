@@ -1,0 +1,307 @@
+/* Auto-generated from config/codecs.toml by codegen_abi_gen.py. */
+#include "cg_codec_abi.h"
+
+#include <limits.h>
+#include <string.h>
+
+typedef struct CgCodecTableEntry {
+    const char* name;
+    CgCodecInfo info;
+    uint8_t tier;
+    uint8_t is_asymmetric;
+    uint8_t needs_two_pass;
+    uint8_t _pad_entry0;
+    uint32_t _pad_entry1;
+} CgCodecTableEntry;
+
+static const CgCodecTableEntry k_cg_codec_table[] = {
+@@CODEC_TABLE_ROWS@@
+};
+
+static const uint32_t k_cg_codec_count =
+    (uint32_t)(sizeof(k_cg_codec_table) / sizeof(k_cg_codec_table[0]));
+
+static int32_t cg_find_codec_idx(uint32_t codec_id) {
+    if (codec_id == 0u || codec_id > 255u) {
+        return -1;
+    }
+    for (uint32_t i = 0u; i < k_cg_codec_count; ++i) {
+        if (k_cg_codec_table[i].info.codec_id == codec_id) {
+            return (int32_t)i;
+        }
+    }
+    return -1;
+}
+
+static int32_t cg_checked_mul_u64(uint64_t a, uint64_t b, uint64_t* out) {
+    if (a != 0u && b > UINT64_MAX / a) {
+        return CG_ERR_OVERFLOW;
+    }
+    uint64_t prod = a * b;
+    if (prod > (uint64_t)INT64_MAX) {
+        return CG_ERR_OVERFLOW;
+    }
+    *out = prod;
+    return CG_ERR_OK;
+}
+
+static int32_t cg_checked_align_u64(uint64_t val, uint64_t align, uint64_t* out) {
+    if (align <= 1u) {
+        *out = val;
+        return CG_ERR_OK;
+    }
+    uint64_t rem = val % align;
+    if (rem == 0u) {
+        *out = val;
+        return CG_ERR_OK;
+    }
+    uint64_t add = align - rem;
+    if (val > (uint64_t)INT64_MAX - add) {
+        return CG_ERR_OVERFLOW;
+    }
+    *out = val + add;
+    return CG_ERR_OK;
+}
+
+static uint64_t cg_scale_elem_bytes(uint32_t scale_fmt) {
+    switch (scale_fmt) {
+        case CG_SCALE_FMT_NONE:
+            return 0u;
+        case CG_SCALE_FMT_E8M0:
+        case CG_SCALE_FMT_UE4M3:
+        case CG_SCALE_FMT_INT8_QDW:
+            return 1u;
+        case CG_SCALE_FMT_UE8M7:
+        case CG_SCALE_FMT_F16:
+            return 2u;
+        case CG_SCALE_FMT_F32:
+            return 4u;
+        default:
+            return 0u;
+    }
+}
+
+uint32_t cg_codec_from_name(const char* name) {
+    if (name == NULL || name[0] == '\0') {
+        return 0u;
+    }
+    for (uint32_t i = 0u; i < k_cg_codec_count; ++i) {
+        if (strcmp(k_cg_codec_table[i].name, name) == 0) {
+            return k_cg_codec_table[i].info.codec_id;
+        }
+    }
+    return 0u;
+}
+
+const char* cg_codec_to_name(uint32_t codec_id) {
+    int32_t idx = cg_find_codec_idx(codec_id);
+    if (idx < 0) {
+        return NULL;
+    }
+    return k_cg_codec_table[idx].name;
+}
+
+int32_t cg_codec_query(uint32_t codec_id, CgCodecInfo* out_info) {
+    if (out_info == NULL) {
+        return CG_ERR_INVALID_ARG;
+    }
+    if (out_info->struct_size != (uint32_t)sizeof(CgCodecInfo) ||
+        out_info->abi_version != CG_CODEC_ABI_VERSION) {
+        return CG_ERR_ABI_MISMATCH;
+    }
+    int32_t idx = cg_find_codec_idx(codec_id);
+    if (idx < 0) {
+        return CG_ERR_INVALID_CODEC;
+    }
+    *out_info = k_cg_codec_table[idx].info;
+    return CG_ERR_OK;
+}
+
+int32_t cg_weight_layout_bytes(const CgWeightDesc* desc, CgWeightLayoutBytes* out_bytes) {
+    if (desc == NULL || out_bytes == NULL) {
+        return CG_ERR_INVALID_ARG;
+    }
+    if (desc->struct_size != (uint32_t)sizeof(CgWeightDesc) ||
+        desc->abi_version != CG_CODEC_ABI_VERSION ||
+        out_bytes->struct_size != (uint32_t)sizeof(CgWeightLayoutBytes) ||
+        out_bytes->abi_version != CG_CODEC_ABI_VERSION) {
+        return CG_ERR_ABI_MISMATCH;
+    }
+    int32_t idx = cg_find_codec_idx(desc->codec_id);
+    if (idx < 0) {
+        return CG_ERR_INVALID_CODEC;
+    }
+    if (desc->n_rows <= 0 || desc->k_cols <= 0 ||
+        desc->svd_rank < 0 || desc->keeper_cols < 0 ||
+        desc->k_split < 0 || desc->bmf_rank < 0 ||
+        desc->group_size < 0 || desc->p_l_dim < 0 || desc->p_r_dim < 0 ||
+        desc->cb_entries < 0 || desc->cb_vec_dim < 0 ||
+        desc->layout_id > CG_LAYOUT_TCA_TBE ||
+        desc->basis_id > CG_BASIS_PERM_K_SORT ||
+        desc->scale_fmt > CG_SCALE_FMT_INT8_QDW) {
+        return CG_ERR_INVALID_ARG;
+    }
+    if (desc->basis_id == CG_BASIS_FLATQUANT_KRON &&
+        (desc->p_l_dim <= 0 || desc->p_r_dim <= 0)) {
+        return CG_ERR_INVALID_ARG;
+    }
+
+    const CgCodecInfo* info = &k_cg_codec_table[idx].info;
+    if (desc->layout_id != CG_LAYOUT_DEFAULT &&
+        (info->supported_layouts_mask & (1u << desc->layout_id)) == 0u) {
+        return CG_ERR_INVALID_ARG;
+    }
+    if ((info->k_align > 1 && (desc->k_cols % info->k_align) != 0) ||
+        (info->slab_row_align > 1 && (desc->n_rows % info->slab_row_align) != 0) ||
+        (desc->keeper_cols > desc->k_cols) ||
+        (desc->k_split > desc->k_cols)) {
+        return CG_ERR_INVALID_ARG;
+    }
+
+    uint64_t nr = (uint64_t)desc->n_rows;
+    uint64_t kc = (uint64_t)desc->k_cols;
+    uint64_t align = (info->align_bytes > 0) ? (uint64_t)info->align_bytes : 16u;
+    uint64_t total_elems = 0u;
+    int32_t rc = cg_checked_mul_u64(nr, kc, &total_elems);
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+    if (info->block_elems > 1) {
+        if (info->slab_row_align > 1) {
+            if ((total_elems % (uint64_t)info->block_elems) != 0u) {
+                return CG_ERR_INVALID_ARG;
+            }
+        } else if ((desc->k_cols % info->block_elems) != 0) {
+            return CG_ERR_INVALID_ARG;
+        }
+    }
+
+    uint64_t total_blocks = total_elems / (uint64_t)info->block_elems;
+    uint64_t raw_data = 0u;
+    uint64_t data_bytes = 0u;
+    rc = cg_checked_mul_u64(total_blocks, (uint64_t)info->block_bytes, &raw_data);
+    if (rc != CG_ERR_OK) return rc;
+    /* Uncompressed plane-split GPU staging ceiling for TCA-TBE codecs (23=2B/el, 24=1B/el). */
+    if (desc->codec_id == 23u) {
+        uint64_t tca_min = 0u;
+        rc = cg_checked_mul_u64(total_elems, 2u, &tca_min);
+        if (rc != CG_ERR_OK) return rc;
+        if (raw_data < tca_min) raw_data = tca_min;
+    } else if (desc->codec_id == 24u) {
+        if (raw_data < total_elems) raw_data = total_elems;
+    }
+    rc = cg_checked_align_u64(raw_data, align, &data_bytes);
+    if (rc != CG_ERR_OK) return rc;
+
+    uint64_t scales_bytes = 0u;
+    uint64_t sc_elem_b = cg_scale_elem_bytes(desc->scale_fmt);
+    if (sc_elem_b > 0u) {
+        uint64_t eff_group = (desc->group_size > 0) ? (uint64_t)desc->group_size : (uint64_t)info->block_elems;
+        uint64_t groups_per_row = (kc + eff_group - 1u) / eff_group;
+        uint64_t total_groups = 0u;
+        uint64_t raw_scales = 0u;
+        rc = cg_checked_mul_u64(nr, groups_per_row, &total_groups);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_checked_mul_u64(total_groups, sc_elem_b, &raw_scales);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_checked_align_u64(raw_scales, align, &scales_bytes);
+        if (rc != CG_ERR_OK) return rc;
+    }
+
+    uint64_t aux_bytes = 0u;
+    if ((info->aux_streams_mask & 1u) != 0u) {
+        uint64_t raw_aux = (raw_data + 1u) / 2u;
+        rc = cg_checked_align_u64(raw_aux, align, &aux_bytes);
+        if (rc != CG_ERR_OK) return rc;
+    }
+
+    uint64_t lut_bytes = 0u;
+    if ((info->flags & CG_CODEC_FLAG_HAS_LUT) != 0u) {
+        uint64_t entries = (desc->cb_entries > 0) ? (uint64_t)desc->cb_entries : 256u;
+        uint64_t raw_lut = 0u;
+        rc = cg_checked_mul_u64(entries, 4u, &raw_lut);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_checked_align_u64(raw_lut, align, &lut_bytes);
+        if (rc != CG_ERR_OK) return rc;
+    }
+
+    uint64_t basis_bytes = 0u;
+    if (desc->basis_id == CG_BASIS_FLATQUANT_KRON && desc->p_l_dim > 0 && desc->p_r_dim > 0) {
+        uint64_t pl2 = 0u, pr2 = 0u, raw_b = 0u;
+        rc = cg_checked_mul_u64((uint64_t)desc->p_l_dim, (uint64_t)desc->p_l_dim, &pl2);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_checked_mul_u64((uint64_t)desc->p_r_dim, (uint64_t)desc->p_r_dim, &pr2);
+        if (rc != CG_ERR_OK) return rc;
+        if (pl2 > UINT64_MAX - pr2) return CG_ERR_OVERFLOW;
+        rc = cg_checked_mul_u64(pl2 + pr2, 4u, &raw_b);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_checked_align_u64(raw_b, align, &basis_bytes);
+        if (rc != CG_ERR_OK) return rc;
+    } else if (desc->basis_id != CG_BASIS_NONE) {
+        rc = cg_checked_align_u64(kc, align, &basis_bytes);
+        if (rc != CG_ERR_OK) return rc;
+    }
+
+    uint64_t svd_u_bytes = 0u, svd_v_bytes = 0u, svd_u_scales_bytes = 0u, svd_v_scales_bytes = 0u;
+    if (desc->svd_rank > 0) {
+        uint64_t r = (uint64_t)desc->svd_rank;
+        uint64_t u_raw = 0u, v_raw = 0u, us_raw = 0u, vs_raw = 0u;
+        /* Canonical Pure-INT SVD residual ABI: int8_t U[N, r], int8_t V[r, K], float u_sc[N], float v_sc[r]. */
+        rc = cg_checked_mul_u64(nr, r, &u_raw);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_checked_align_u64(u_raw, align, &svd_u_bytes);
+        if (rc != CG_ERR_OK) return rc;
+
+        rc = cg_checked_mul_u64(kc, r, &v_raw);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_checked_align_u64(v_raw, align, &svd_v_bytes);
+        if (rc != CG_ERR_OK) return rc;
+
+        rc = cg_checked_mul_u64(nr, 4u, &us_raw);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_checked_align_u64(us_raw, align, &svd_u_scales_bytes);
+        if (rc != CG_ERR_OK) return rc;
+
+        rc = cg_checked_mul_u64(r, 4u, &vs_raw);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_checked_align_u64(vs_raw, align, &svd_v_scales_bytes);
+        if (rc != CG_ERR_OK) return rc;
+    }
+
+    uint64_t keeper_w_bytes = 0u, keeper_idx_bytes = 0u, keeper_scales_bytes = 0u;
+    if (desc->keeper_cols > 0) {
+        uint64_t kp = (uint64_t)desc->keeper_cols;
+        uint64_t kw_raw = 0u, ki_raw = 0u, ks_raw = 0u;
+        rc = cg_checked_mul_u64(nr, kp, &kw_raw);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_checked_align_u64(kw_raw, align, &keeper_w_bytes);
+        if (rc != CG_ERR_OK) return rc;
+
+        rc = cg_checked_mul_u64(kp, 4u, &ki_raw);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_checked_align_u64(ki_raw, align, &keeper_idx_bytes);
+        if (rc != CG_ERR_OK) return rc;
+
+        rc = cg_checked_mul_u64(nr, 4u, &ks_raw);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_checked_align_u64(ks_raw, align, &keeper_scales_bytes);
+        if (rc != CG_ERR_OK) return rc;
+    }
+
+    memset(out_bytes, 0, sizeof(*out_bytes));
+    out_bytes->struct_size = (uint32_t)sizeof(CgWeightLayoutBytes);
+    out_bytes->abi_version = CG_CODEC_ABI_VERSION;
+    out_bytes->data_bytes = data_bytes;
+    out_bytes->scales_bytes = scales_bytes;
+    out_bytes->aux_bytes = aux_bytes;
+    out_bytes->lut_bytes = lut_bytes;
+    out_bytes->basis_bytes = basis_bytes;
+    out_bytes->svd_u_bytes = svd_u_bytes;
+    out_bytes->svd_v_bytes = svd_v_bytes;
+    out_bytes->svd_u_scales_bytes = svd_u_scales_bytes;
+    out_bytes->svd_v_scales_bytes = svd_v_scales_bytes;
+    out_bytes->keeper_w_bytes = keeper_w_bytes;
+    out_bytes->keeper_idx_bytes = keeper_idx_bytes;
+    out_bytes->keeper_scales_bytes = keeper_scales_bytes;
+    return CG_ERR_OK;
+}

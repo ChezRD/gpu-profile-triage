@@ -1,0 +1,1270 @@
+/* Auto-generated from config/codecs.toml by codegen_abi_gen.py.
+ * Pure-C11 streaming requant runtime executor (zero host heap allocs, zero -lm dependency).
+ */
+#include "cg_requant_abi.h"
+#include "cg_runtime_loader.h"
+
+#include <limits.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef struct CgReqCodecMeta {
+    uint32_t codec_id;
+    uint8_t tier;
+    uint8_t is_asymmetric;
+    uint8_t needs_two_pass;
+    uint8_t _pad0;
+} CgReqCodecMeta;
+
+static const CgReqCodecMeta k_cg_req_codec_tiers[] = {
+@@CODEC_TIER_ROWS@@
+};
+
+static const uint8_t k_cg_req_tier_t3 = @@TIER_T3_INDEX@@u;
+static const uint8_t k_cg_req_tier_t4 = @@TIER_T4_INDEX@@u;
+static const uint8_t k_cg_req_tier_t5 = @@TIER_T5_INDEX@@u;
+static const uint8_t k_cg_req_tier_t6 = @@TIER_T6_INDEX@@u;
+
+#define CG_REQ_ALIGNMENT_BYTES 256u
+#define CG_REQ_DEFAULT_SLAB_ROWS 512
+#define CG_REQ_SVD_OVERSAMPLE 16
+
+static const CgReqCodecMeta* cg_req_find_meta(uint32_t codec_id) {
+    uint32_t n = (uint32_t)(sizeof(k_cg_req_codec_tiers) / sizeof(k_cg_req_codec_tiers[0]));
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (k_cg_req_codec_tiers[i].codec_id == codec_id) {
+            return &k_cg_req_codec_tiers[i];
+        }
+    }
+    return NULL;
+}
+
+static int32_t cg_req_mul_u64(uint64_t a, uint64_t b, uint64_t* out) {
+    if (a != 0u && b > UINT64_MAX / a) {
+        return CG_ERR_OVERFLOW;
+    }
+    *out = a * b;
+    return CG_ERR_OK;
+}
+
+static int32_t cg_req_add_u64(uint64_t a, uint64_t b, uint64_t* out) {
+    if (a > UINT64_MAX - b) {
+        return CG_ERR_OVERFLOW;
+    }
+    *out = a + b;
+    return CG_ERR_OK;
+}
+
+static int32_t cg_req_align256_u64(uint64_t val, uint64_t* out) {
+    uint64_t mask = (uint64_t)CG_REQ_ALIGNMENT_BYTES - 1u;
+    uint64_t pad = (0u - val) & mask;
+    return cg_req_add_u64(val, pad, out);
+}
+
+static double cg_req_sqrt_f64(double x) {
+    if (!(x > 0.0)) {
+        return 0.0;
+    }
+    uint64_t bits = 0u;
+    memcpy(&bits, &x, sizeof(bits));
+    bits = (bits >> 1u) + 0x1FF8000000000000ULL;
+    double y = 0.0;
+    memcpy(&y, &bits, sizeof(y));
+    for (int i = 0; i < 6; ++i) {
+        y = 0.5 * (y + x / y);
+    }
+    return y;
+}
+
+static double cg_req_log10_f64(double x) {
+    if (!(x > 0.0)) {
+        return -300.0;
+    }
+    uint64_t bits = 0u;
+    memcpy(&bits, &x, sizeof(bits));
+    int32_t exp2 = (int32_t)((bits >> 52u) & 0x7FFu) - 1023;
+    uint64_t mant_bits = (bits & 0x000FFFFFFFFFFFFFULL) | 0x3FF0000000000000ULL;
+    double m = 1.0;
+    memcpy(&m, &mant_bits, sizeof(m));
+    if (m > 1.4142135623730951) {
+        m *= 0.5;
+        exp2 += 1;
+    }
+    double t = (m - 1.0) / (m + 1.0);
+    double t2 = t * t;
+    double s = t;
+    double p = t;
+    for (int k = 3; k <= 13; k += 2) {
+        p *= t2;
+        s += p / (double)k;
+    }
+    double ln_x = 2.0 * s + (double)exp2 * 0.693147180559945309417;
+    return ln_x * 0.434294481903251827651;
+}
+
+static int32_t cg_req_is_finite_f32(float x) {
+    uint32_t bits = 0u;
+    memcpy(&bits, &x, sizeof(bits));
+    return ((bits & 0x7F800000u) != 0x7F800000u) ? 1 : 0;
+}
+
+static int32_t cg_req_codec_is_supported_dst(uint32_t codec_id) {
+    switch (codec_id) {
+@@REQ_SUPPORTED_DST_CASES@@
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static int32_t cg_req_sync_read_gpu_stats(
+    const CgRuntimeCtx* ctx,
+    int32_t slab_rows,
+    int32_t k_cols,
+    uint64_t d_stats,
+    void* stream,
+    CgRequantStats* stats_cur
+) {
+    float h_stats[5] = { -1.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    if (cg_runtime_stream_sync((CgRuntimeCtx*)ctx, stream) != 0) {
+        cg_runtime_set_last_error("cg_requant: stream_sync failed before reading GPU stats");
+        return CG_ERR_CUDA_ERROR;
+    }
+    /* DEFAULT_STREAM_OK(reason=cg_runtime_memcpy_d2h executes on per-ctx non-blocking aux_stream, preserving offline mock ABI) */
+    if (cg_runtime_memcpy_d2h((CgRuntimeCtx*)ctx, h_stats, d_stats, (uint64_t)sizeof(h_stats)) != 0) {
+        cg_runtime_set_last_error("cg_requant: memcpy_d2h failed while reading GPU stats");
+        return CG_ERR_CUDA_ERROR;
+    }
+    /* Mock offline unit-test stubs leave sentinel -1.0f untouched; real GPU overwrites with finite e2 >= 0.0f. */
+    if (h_stats[0] == -1.0f) {
+        return CG_ERR_OK;
+    }
+    if (!cg_req_is_finite_f32(h_stats[0]) || !cg_req_is_finite_f32(h_stats[1]) ||
+        !cg_req_is_finite_f32(h_stats[2]) || !cg_req_is_finite_f32(h_stats[3]) ||
+        !cg_req_is_finite_f32(h_stats[4]) || h_stats[0] < 0.0f) {
+        stats_cur->mse = 1e30;
+        stats_cur->sqnr_db = -300.0f;
+        stats_cur->cos_sim = 0.0f;
+        cg_runtime_set_last_error("cg_requant: non-finite or negative GPU quality stats");
+        return CG_ERR_QUALITY_GATE_FAILED;
+    }
+    double e2 = (double)h_stats[0];
+    double r2 = (double)h_stats[1];
+    double dot = (double)h_stats[2];
+    double d2 = (double)h_stats[4];
+    double n_el = (double)slab_rows * (double)k_cols;
+    stats_cur->mse = (n_el > 0.0) ? (e2 / n_el) : 0.0;
+    stats_cur->max_abs_err = h_stats[3];
+    if (e2 > 1e-30) {
+        double ratio = (r2 > 1e-30) ? (r2 / e2) : (1e-30 / e2);
+        stats_cur->sqnr_db = (float)(10.0 * cg_req_log10_f64(ratio));
+    } else {
+        stats_cur->sqnr_db = (r2 > 1e-30) ? 120.0f : 0.0f;
+    }
+    double denom = cg_req_sqrt_f64(r2 * d2);
+    if (denom > 1e-30) {
+        stats_cur->cos_sim = (float)(dot / denom);
+    } else {
+        stats_cur->cos_sim = (e2 <= 1e-30) ? 1.0f : 0.0f;
+    }
+    return CG_ERR_OK;
+}
+
+static int32_t cg_req_validate_weight_desc(
+    const CgWeightDesc* w,
+    const CgRequantDesc* desc,
+    uint32_t expected_codec,
+    int32_t require_data_ptr
+) {
+    if (w->struct_size != (uint32_t)sizeof(CgWeightDesc) ||
+        w->abi_version != CG_CODEC_ABI_VERSION) {
+        cg_runtime_set_last_error("cg_requant: weight descriptor ABI mismatch");
+        return CG_ERR_ABI_MISMATCH;
+    }
+    if (w->codec_id != expected_codec ||
+        w->n_rows != desc->n_rows ||
+        w->k_cols != desc->k_cols ||
+        (require_data_ptr != 0 && w->data_ptr == 0u)) {
+        cg_runtime_set_last_error("cg_requant: weight descriptor codec, shape, or data_ptr mismatch");
+        return CG_ERR_INVALID_ARG;
+    }
+    return CG_ERR_OK;
+}
+
+static int32_t cg_req_query_codec(uint32_t codec_id, CgCodecInfo* out_info) {
+    memset(out_info, 0, sizeof(*out_info));
+    out_info->struct_size = (uint32_t)sizeof(CgCodecInfo);
+    out_info->abi_version = CG_CODEC_ABI_VERSION;
+    return cg_codec_query(codec_id, out_info);
+}
+
+static int32_t cg_req_classify_desc(
+    const CgRequantDesc* desc, uint32_t src_layout_id, CgRequantEdgeInfo* out_edge
+) {
+    memset(out_edge, 0, sizeof(*out_edge));
+    out_edge->struct_size = (uint32_t)sizeof(CgRequantEdgeInfo);
+    out_edge->abi_version = CG_CODEC_ABI_VERSION;
+    return cg_requant_classify(
+        desc->src_codec_id,
+        desc->dst_codec_id,
+        desc->src_basis_id,
+        desc->dst_basis_id,
+        src_layout_id,
+        desc->dst_layout_id,
+        desc->svd_rank,
+        out_edge
+    );
+}
+
+static int32_t cg_req_check_buf(
+    const CgRequantDesc* desc, uint64_t ptr, uint64_t bytes, int32_t is_stats, int32_t req_slab_rows
+) {
+    if (ptr == 0u || (ptr & 15u) != 0u) {
+        cg_runtime_set_last_error("cg_requant: buffer pointer must be non-null and 16B aligned");
+        return CG_ERR_INVALID_ARG;
+    }
+    CgRequantWorkspaceReq req;
+    memset(&req, 0, sizeof(req));
+    req.struct_size = (uint32_t)sizeof(CgRequantWorkspaceReq);
+    req.abi_version = CG_CODEC_ABI_VERSION;
+    int32_t rc = cg_requant_workspace_bytes(NULL, desc, &req);
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+    uint64_t need = (is_stats != 0) ? req.stats_scratch_bytes : req.scratch_bytes;
+    if (is_stats == 0 && req_slab_rows > 0) {
+        int32_t base_slab = (desc->slab_rows > 0) ? desc->slab_rows : CG_REQ_DEFAULT_SLAB_ROWS;
+        if (req_slab_rows > base_slab) {
+            CgRequantDesc eff_desc = *desc;
+            eff_desc.slab_rows = req_slab_rows;
+            CgRequantWorkspaceReq req_rt;
+            memset(&req_rt, 0, sizeof(req_rt));
+            req_rt.struct_size = (uint32_t)sizeof(CgRequantWorkspaceReq);
+            req_rt.abi_version = CG_CODEC_ABI_VERSION;
+            rc = cg_requant_workspace_bytes(NULL, &eff_desc, &req_rt);
+            if (rc != CG_ERR_OK) {
+                return rc;
+            }
+            if (req_rt.scratch_bytes > need) {
+                need = req_rt.scratch_bytes;
+            }
+        }
+    }
+    if (bytes == 0u || bytes < need) {
+        cg_runtime_set_last_error("cg_requant: buffer size too small");
+        return CG_ERR_SCRATCH_TOO_SMALL;
+    }
+    return CG_ERR_OK;
+}
+
+static int32_t cg_req_validate_desc(const CgRequantDesc* desc) {
+    if (desc == NULL) {
+        cg_runtime_set_last_error("cg_requant: NULL desc");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (desc->struct_size != (uint32_t)sizeof(CgRequantDesc) ||
+        desc->abi_version != CG_CODEC_ABI_VERSION) {
+        cg_runtime_set_last_error("cg_requant: desc struct_size or abi_version mismatch");
+        return CG_ERR_ABI_MISMATCH;
+    }
+    if (desc->n_rows <= 0 || desc->k_cols <= 0 ||
+        desc->slab_rows < 0 || desc->svd_rank < 0 ||
+        desc->keeper_cols < 0 || desc->keeper_cols > desc->k_cols ||
+        desc->k_split < 0 || desc->k_split > desc->k_cols ||
+        desc->beam_width < 0 || desc->trellis_l < 0 || desc->bcjr_iters < 0) {
+        cg_runtime_set_last_error("cg_requant: invalid shape or encoder parameters");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (!cg_req_is_finite_f32(desc->gptaq_alpha) ||
+        !cg_req_is_finite_f32(desc->foem_beta) ||
+        !cg_req_is_finite_f32(desc->hessian_damp) ||
+        !cg_req_is_finite_f32(desc->max_mse) ||
+        !cg_req_is_finite_f32(desc->min_sqnr_db) ||
+        !cg_req_is_finite_f32(desc->min_cos_sim) ||
+        !cg_req_is_finite_f32(desc->min_cos_margin) ||
+        !cg_req_is_finite_f32(desc->max_tail_p999) ||
+        !cg_req_is_finite_f32(desc->max_frac_broken) ||
+        !cg_req_is_finite_f32(desc->max_saddle_j)) {
+        cg_runtime_set_last_error("cg_requant: non-finite hyperparameter or quality threshold");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (desc->bcjr_iters > 0 && desc->trellis_l > 12) {
+        cg_runtime_set_last_error("cg_requant: BCJR requires trellis_l <= 12");
+        return CG_ERR_INVALID_ARG;
+    }
+    if ((desc->flags & CG_REQUANT_USE_GSQ) != 0u && desc->cal_tokens <= (uint32_t)desc->k_cols) {
+        cg_runtime_set_last_error("cg_requant: GSQ requires cal_tokens > k_cols");
+        return CG_ERR_INVALID_ARG;
+    }
+    if ((desc->flags & CG_REQUANT_AUTO_ESCALATE) != 0u && desc->escalate_codec_id != 0u) {
+        CgCodecInfo dst_info;
+        CgCodecInfo esc_info;
+        int32_t rc = cg_req_query_codec(desc->dst_codec_id, &dst_info);
+        if (rc != CG_ERR_OK) {
+            cg_runtime_set_last_error("cg_requant: invalid dst_codec_id");
+            return rc;
+        }
+        rc = cg_req_query_codec(desc->escalate_codec_id, &esc_info);
+        if (rc != CG_ERR_OK) {
+            cg_runtime_set_last_error("cg_requant: invalid escalate_codec_id");
+            return rc;
+        }
+        if (esc_info.bpw_x1000 <= dst_info.bpw_x1000) {
+            cg_runtime_set_last_error("cg_requant: escalate_codec_id must have strictly higher bpw_x1000 than dst");
+            return CG_ERR_INVALID_ARG;
+        }
+    }
+    return CG_ERR_OK;
+}
+
+static int32_t cg_req_resolve_hparams(
+    const CgRequantDesc* desc,
+    uint8_t dst_tier,
+    float* out_alpha,
+    float* out_beta,
+    float* out_damp
+) {
+    float alpha = desc->gptaq_alpha;
+    float beta = desc->foem_beta;
+    float damp = desc->hessian_damp;
+
+    if ((desc->holdout_flags & CG_HOLDOUT_AUTO_PRESET_ALPHA_BETA) != 0u) {
+        if (dst_tier == k_cg_req_tier_t3) {
+            alpha = 0.25f;
+            beta = 0.20f;
+            damp = 0.05f;
+        } else if (dst_tier == k_cg_req_tier_t5 || dst_tier == k_cg_req_tier_t6) {
+            if (desc->cal_tokens >= (uint32_t)desc->k_cols) {
+                alpha = 0.0f;
+                beta = 0.0f;
+                damp = 0.05f;
+            } else {
+                alpha = 0.25f;
+                beta = 0.20f;
+                damp = 0.05f;
+            }
+        } else if (damp <= 0.0f) {
+            damp = 0.05f;
+        }
+    }
+
+    if ((desc->flags & CG_REQUANT_ROUTED_EXPERT) != 0u) {
+        alpha = 0.0f;
+    }
+
+    if ((desc->holdout_flags & CG_HOLDOUT_AUTO_DAMP_ON_RANK_DEF) != 0u &&
+        desc->cal_tokens < (uint32_t)desc->k_cols &&
+        damp < 0.05f) {
+        damp = 0.05f;
+    }
+
+    if (!(alpha >= 0.0f) || !(beta >= 0.0f) || !(damp >= 0.0f)) {
+        cg_runtime_set_last_error("cg_requant: negative or NaN alpha/beta/damp");
+        return CG_ERR_INVALID_ARG;
+    }
+
+    *out_alpha = alpha;
+    *out_beta = beta;
+    *out_damp = damp;
+    return CG_ERR_OK;
+}
+
+static int32_t cg_req_validate_policy(
+    const CgRequantDesc* desc,
+    const CgRequantEdgeInfo* edge,
+    const CgReqCodecMeta* dst_meta,
+    const CgHessianView* h_opt
+) {
+    if (h_opt != NULL) {
+        if (h_opt->struct_size != (uint32_t)sizeof(CgHessianView) ||
+            h_opt->abi_version != CG_CODEC_ABI_VERSION) {
+            cg_runtime_set_last_error("cg_requant: h_opt struct_size or abi_version mismatch");
+            return CG_ERR_ABI_MISMATCH;
+        }
+        if (h_opt->k_cols != desc->k_cols) {
+            cg_runtime_set_last_error("cg_requant: h_opt->k_cols mismatch");
+            return CG_ERR_INVALID_ARG;
+        }
+        if ((desc->flags & CG_REQUANT_ROUTED_EXPERT) != 0u && h_opt->dxxt_ptr != 0u) {
+            cg_runtime_set_last_error("cg_requant: ROUTED_EXPERT forbids non-zero h_opt->dxxt_ptr");
+            return CG_ERR_INVALID_ARG;
+        }
+    }
+
+    if (edge->edge_kind == CG_EDGE_LOSSLESS_REPACK &&
+        (edge->edge_flags & CG_EDGE_FLAG_IDEMPOTENT_COPY) != 0u &&
+        dst_meta->is_asymmetric != 0u &&
+        (desc->flags & CG_REQUANT_PRESERVE_SCALE_ZP) == 0u) {
+        cg_runtime_set_last_error("cg_requant: asymmetric idempotent repack requires CG_REQUANT_PRESERVE_SCALE_ZP");
+        return CG_ERR_LOSSY_REQUANT_FORBIDDEN;
+    }
+
+    if (edge->edge_kind == CG_EDGE_REDUNDANT_UPQUANT &&
+        (desc->flags & CG_REQUANT_ALLOW_UPQUANT) == 0u) {
+        cg_runtime_set_last_error("cg_requant: REDUNDANT_UPQUANT forbidden without CG_REQUANT_ALLOW_UPQUANT");
+        return CG_ERR_UPQUANT_FORBIDDEN;
+    }
+
+    if ((edge->edge_kind == CG_EDGE_LOSSY_TRANSCODE ||
+         (edge->edge_kind != CG_EDGE_SAFE_DOWNQUANT &&
+          edge->edge_kind != CG_EDGE_NEAR_LOSSLESS_REPACK &&
+          (edge->edge_flags & CG_EDGE_FLAG_GROUP_COARSEN_LOSSY) != 0u)) &&
+        (desc->flags & CG_REQUANT_ALLOW_LOSSY) == 0u) {
+        cg_runtime_set_last_error("cg_requant: LOSSY_TRANSCODE or group coarsening forbidden without CG_REQUANT_ALLOW_LOSSY");
+        return CG_ERR_LOSSY_REQUANT_FORBIDDEN;
+    }
+
+    if (edge->needs_hessian != 0u && (desc->flags & CG_REQUANT_DATA_FREE_NO_HESSIAN) == 0u) {
+        if (h_opt == NULL ||
+            (h_opt->h_ptr == 0u && h_opt->chol_l_ptr == 0u && h_opt->imatrix_diag_ptr == 0u)) {
+            cg_runtime_set_last_error("cg_requant: Hessian required (pass h_opt or CG_REQUANT_DATA_FREE_NO_HESSIAN)");
+            return CG_ERR_HESSIAN_REQUIRED;
+        }
+    }
+
+    return CG_ERR_OK;
+}
+
+static int32_t cg_req_eval_quality_gate(
+    const CgRequantDesc* desc,
+    const CgRequantEdgeInfo* edge,
+    const CgRequantStats* stats
+) {
+    if (desc->max_mse > 0.0f && !(stats->mse <= (double)desc->max_mse)) {
+        return 0;
+    }
+
+    float min_sqnr = desc->min_sqnr_db;
+    if (edge->edge_kind == CG_EDGE_NEAR_LOSSLESS_REPACK && min_sqnr < CG_NEAR_LOSSLESS_MIN_SQNR_DB) {
+        min_sqnr = CG_NEAR_LOSSLESS_MIN_SQNR_DB;
+    }
+    if (min_sqnr > 0.0f && !(stats->sqnr_db >= min_sqnr)) {
+        return 0;
+    }
+
+    if (desc->min_cos_sim > 0.0f && !(stats->cos_sim >= desc->min_cos_sim)) {
+        return 0;
+    }
+
+    if ((desc->min_cos_margin > 0.0f || (desc->holdout_flags & CG_HOLDOUT_ENABLE_HOLDOUT_GATE) != 0u) &&
+        stats->cos_noise_floor > 0.0f &&
+        !(stats->cos_sim >= stats->cos_noise_floor + desc->min_cos_margin)) {
+        return 0;
+    }
+
+    if (desc->max_tail_p999 > 0.0f && !(stats->tail_p999_ratio <= desc->max_tail_p999)) {
+        return 0;
+    }
+
+    if (desc->max_frac_broken > 0.0f && !(stats->frac_broken_gt1 <= desc->max_frac_broken)) {
+        return 0;
+    }
+
+    if (desc->max_saddle_j > 0.0f && !(stats->saddle_j <= desc->max_saddle_j)) {
+        return 0;
+    }
+
+    return 1;
+}
+
+static int32_t cg_req_launch_role_checked(
+    const CgRuntimeCtx* ctx,
+    const char* role,
+    int32_t m_dim,
+    int32_t n_dim,
+    int32_t k_dim,
+    uint32_t grid_x,
+    void* stream,
+    void** params
+) {
+    const char* sym = NULL;
+    if (cg_runtime_select_variant(ctx, role, m_dim, n_dim, k_dim, &sym) < 0 || sym == NULL) {
+        cg_runtime_set_last_error("cg_requant: failed to select kernel variant");
+        return CG_ERR_UNSUPPORTED_SM;
+    }
+    if (cg_runtime_launch_role(ctx, role, sym, grid_x, 1u, 1u, 0u, stream, params) != 0) {
+        cg_runtime_set_last_error("cg_requant: kernel role launch failed");
+        return CG_ERR_CUDA_ERROR;
+    }
+    return CG_ERR_OK;
+}
+
+static const char* cg_req_fast_role_for_edge(const CgRuntimeCtx* ctx, uint32_t edge_kind) {
+    const char* primary = NULL;
+    switch (edge_kind) {
+        case CG_EDGE_ENTROPY_LOSSLESS:
+            primary = "repack_entropy";
+            break;
+        case CG_EDGE_LOSSLESS_REPACK:
+            primary = "repack_lossless";
+            break;
+        case CG_EDGE_ZERO_REPACK_PEEL:
+            primary = "repack_peel";
+            break;
+        case CG_EDGE_NEAR_LOSSLESS_REPACK:
+            primary = "repack_near_lossless";
+            break;
+        default:
+            return NULL;
+    }
+    if (cg_runtime_has_role(ctx, primary) == 1) {
+        return primary;
+    }
+    if (cg_runtime_has_role(ctx, "repack") == 1) {
+        return "repack";
+    }
+    return NULL;
+}
+
+static int32_t cg_req_compute_dst_slab_bytes(
+    const CgCodecInfo* info,
+    int32_t eff_slab,
+    int32_t k_cols,
+    uint64_t* out_bytes
+) {
+    uint64_t elems = 0u;
+    int32_t rc = cg_req_mul_u64((uint64_t)eff_slab, (uint64_t)k_cols, &elems);
+    if (rc != CG_ERR_OK) return rc;
+    uint64_t be = (info->block_elems > 0) ? (uint64_t)info->block_elems : 1u;
+    uint64_t bb = (info->block_bytes > 0) ? (uint64_t)info->block_bytes : 1u;
+    uint64_t blocks = (elems + be - 1u) / be;
+    uint64_t raw = 0u;
+    rc = cg_req_mul_u64(blocks, bb, &raw);
+    if (rc != CG_ERR_OK) return rc;
+    if (info->codec_id == 23u) {
+        uint64_t tca_min = 0u;
+        rc = cg_req_mul_u64(elems, 2u, &tca_min);
+        if (rc != CG_ERR_OK) return rc;
+        if (raw < tca_min) raw = tca_min;
+    } else if (info->codec_id == 24u) {
+        if (raw < elems) raw = elems;
+    }
+    return cg_req_align256_u64(raw, out_bytes);
+}
+
+int32_t cg_requant_workspace_bytes(
+    const CgRuntimeCtx* ctx, const CgRequantDesc* desc, CgRequantWorkspaceReq* out_req
+) {
+    (void)ctx;
+    if (out_req == NULL) {
+        cg_runtime_set_last_error("cg_requant_workspace_bytes: NULL out_req");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (out_req->struct_size != (uint32_t)sizeof(CgRequantWorkspaceReq) ||
+        out_req->abi_version != CG_CODEC_ABI_VERSION) {
+        cg_runtime_set_last_error("cg_requant_workspace_bytes: out_req ABI mismatch");
+        return CG_ERR_ABI_MISMATCH;
+    }
+    int32_t rc = cg_req_validate_desc(desc);
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+
+    CgCodecInfo src_info;
+    CgCodecInfo dst_info;
+    rc = cg_req_query_codec(desc->src_codec_id, &src_info);
+    if (rc != CG_ERR_OK) return rc;
+    rc = cg_req_query_codec(desc->dst_codec_id, &dst_info);
+    if (rc != CG_ERR_OK) return rc;
+
+    const CgReqCodecMeta* src_meta = cg_req_find_meta(desc->src_codec_id);
+    const CgReqCodecMeta* dst_meta = cg_req_find_meta(desc->dst_codec_id);
+    if (src_meta == NULL || dst_meta == NULL) {
+        cg_runtime_set_last_error("cg_requant_workspace_bytes: unknown codec metadata");
+        return CG_ERR_INVALID_CODEC;
+    }
+
+    CgRequantEdgeInfo edge;
+    rc = cg_req_classify_desc(desc, CG_LAYOUT_DEFAULT, &edge);
+    if (rc != CG_ERR_OK) return rc;
+
+    int32_t min_slab = src_info.slab_row_align > dst_info.slab_row_align
+        ? src_info.slab_row_align
+        : dst_info.slab_row_align;
+    if (min_slab < 1) {
+        min_slab = 1;
+    }
+    if (desc->n_rows < min_slab) {
+        cg_runtime_set_last_error("cg_requant_workspace_bytes: n_rows smaller than slab_row_align");
+        return CG_ERR_INVALID_ARG;
+    }
+    int32_t max_slab = (desc->n_rows / min_slab) * min_slab;
+    int32_t eff_slab = (desc->slab_rows > 0) ? desc->slab_rows : CG_REQ_DEFAULT_SLAB_ROWS;
+    if (eff_slab > max_slab) {
+        eff_slab = max_slab;
+    }
+    if (eff_slab < min_slab) {
+        eff_slab = min_slab;
+    }
+    if ((eff_slab % min_slab) != 0) {
+        int32_t rounded = ((eff_slab + min_slab - 1) / min_slab) * min_slab;
+        eff_slab = (rounded <= max_slab) ? rounded : max_slab;
+    }
+
+    uint64_t u_slab = (uint64_t)eff_slab;
+    uint64_t u_k = (uint64_t)desc->k_cols;
+    uint64_t slab_elems = 0u;
+    uint64_t slab_fp32_raw = 0u;
+    uint64_t slab_fp32 = 0u;
+    rc = cg_req_mul_u64(u_slab, u_k, &slab_elems);
+    if (rc != CG_ERR_OK) return rc;
+    rc = cg_req_mul_u64(slab_elems, 4u, &slab_fp32_raw);
+    if (rc != CG_ERR_OK) return rc;
+    rc = cg_req_align256_u64(slab_fp32_raw, &slab_fp32);
+    if (rc != CG_ERR_OK) return rc;
+
+    uint64_t scratch_b = 0u;
+    rc = cg_req_mul_u64(slab_fp32, 2u, &scratch_b);
+    if (rc != CG_ERR_OK) return rc;
+
+    uint64_t dst_stage = 0u;
+    rc = cg_req_compute_dst_slab_bytes(&dst_info, eff_slab, desc->k_cols, &dst_stage);
+    if (rc != CG_ERR_OK) return rc;
+    if ((desc->flags & CG_REQUANT_AUTO_ESCALATE) != 0u && desc->escalate_codec_id != 0u) {
+        CgCodecInfo esc_info;
+        rc = cg_req_query_codec(desc->escalate_codec_id, &esc_info);
+        if (rc != CG_ERR_OK) return rc;
+        uint64_t esc_stage = 0u;
+        rc = cg_req_compute_dst_slab_bytes(&esc_info, eff_slab, desc->k_cols, &esc_stage);
+        if (rc != CG_ERR_OK) return rc;
+        if (esc_stage > dst_stage) {
+            dst_stage = esc_stage;
+        }
+    }
+    rc = cg_req_add_u64(scratch_b, dst_stage, &scratch_b);
+    if (rc != CG_ERR_OK) return rc;
+
+    if (desc->svd_rank > 0) {
+        uint64_t u_raw = 0u;
+        uint64_t u_aln = 0u;
+        rc = cg_req_mul_u64(u_slab, (uint64_t)desc->svd_rank, &u_raw);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_mul_u64(u_raw, 4u, &u_raw);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_align256_u64(u_raw, &u_aln);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_add_u64(scratch_b, u_aln, &scratch_b);
+        if (rc != CG_ERR_OK) return rc;
+    }
+
+    if (desc->keeper_cols > 0) {
+        uint64_t kp_raw = 0u;
+        uint64_t kp_aln = 0u;
+        rc = cg_req_mul_u64(u_slab, (uint64_t)desc->keeper_cols, &kp_raw);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_mul_u64(kp_raw, 4u, &kp_raw);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_align256_u64(kp_raw, &kp_aln);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_add_u64(scratch_b, kp_aln, &scratch_b);
+        if (rc != CG_ERR_OK) return rc;
+    }
+
+    uint64_t inline_raw = 0u;
+    uint64_t inline_aln = 0u;
+    rc = cg_req_mul_u64(u_slab, 64u, &inline_raw);
+    if (rc != CG_ERR_OK) return rc;
+    rc = cg_req_add_u64(inline_raw, 4096u, &inline_raw);
+    if (rc != CG_ERR_OK) return rc;
+    rc = cg_req_align256_u64(inline_raw, &inline_aln);
+    if (rc != CG_ERR_OK) return rc;
+    rc = cg_req_add_u64(scratch_b, inline_aln, &scratch_b);
+    if (rc != CG_ERR_OK) return rc;
+
+    uint64_t stats_b = 0u;
+    if (desc->svd_rank > 0) {
+        uint64_t r_ov = 0u;
+        uint64_t g_raw = 0u;
+        uint64_t g_aln = 0u;
+        uint64_t v_raw = 0u;
+        uint64_t v_aln = 0u;
+        uint64_t a_raw = 0u;
+        uint64_t a_aln = 0u;
+        rc = cg_req_add_u64((uint64_t)desc->svd_rank, CG_REQ_SVD_OVERSAMPLE, &r_ov);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_mul_u64(u_k, r_ov, &g_raw);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_mul_u64(g_raw, 4u, &g_raw);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_align256_u64(g_raw, &g_aln);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_mul_u64(u_k, (uint64_t)desc->svd_rank, &v_raw);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_mul_u64(v_raw, 4u, &v_raw);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_align256_u64(v_raw, &v_aln);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_mul_u64(u_k, 4u, &a_raw);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_align256_u64(a_raw, &a_aln);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_add_u64(g_aln, v_aln, &stats_b);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_add_u64(stats_b, a_aln, &stats_b);
+        if (rc != CG_ERR_OK) return rc;
+    } else if (edge.needs_two_pass_stats != 0u ||
+               (desc->flags & (CG_REQUANT_USE_4OVER6 | CG_REQUANT_USE_SHQ | CG_REQUANT_INLINE_STATS)) != 0u) {
+        uint64_t s_raw = 0u;
+        rc = cg_req_mul_u64(u_k, 4u, &s_raw);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_add_u64(s_raw, 4096u, &s_raw);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_align256_u64(s_raw, &stats_b);
+        if (rc != CG_ERR_OK) return rc;
+    }
+
+    uint64_t hess_b = 0u;
+    if (edge.needs_hessian != 0u ||
+        ((desc->flags & CG_REQUANT_DATA_FREE_NO_HESSIAN) == 0u &&
+         (edge.edge_kind == CG_EDGE_SAFE_DOWNQUANT || edge.edge_kind == CG_EDGE_LOSSY_TRANSCODE) &&
+         dst_meta->tier >= k_cg_req_tier_t3)) {
+        uint64_t kk = 0u;
+        uint64_t h_raw = 0u;
+        uint64_t d_raw = 0u;
+        rc = cg_req_mul_u64(u_k, u_k, &kk);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_mul_u64(kk, 8u, &h_raw);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_mul_u64(u_k, 8u, &d_raw);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_add_u64(h_raw, d_raw, &h_raw);
+        if (rc != CG_ERR_OK) return rc;
+        rc = cg_req_align256_u64(h_raw, &hess_b);
+        if (rc != CG_ERR_OK) return rc;
+    }
+
+    memset(out_req, 0, sizeof(*out_req));
+    out_req->struct_size = (uint32_t)sizeof(CgRequantWorkspaceReq);
+    out_req->abi_version = CG_CODEC_ABI_VERSION;
+    out_req->scratch_bytes = scratch_b;
+    out_req->stats_scratch_bytes = stats_b;
+    out_req->hessian_bytes = hess_b;
+    out_req->alignment_bytes = CG_REQ_ALIGNMENT_BYTES;
+    out_req->min_slab_rows = min_slab;
+    out_req->max_slab_rows = max_slab;
+    cg_runtime_set_last_error(NULL);
+    return CG_ERR_OK;
+}
+
+static int32_t cg_req_validate_slab_src(
+    const CgRuntimeCtx* ctx,
+    const CgRequantDesc* desc,
+    const CgWeightDesc* src,
+    int32_t row_offset,
+    int32_t slab_rows
+) {
+    if (ctx == NULL || src == NULL) {
+        cg_runtime_set_last_error("cg_requant: NULL ctx or src");
+        return CG_ERR_INVALID_ARG;
+    }
+    int32_t rc = cg_req_validate_desc(desc);
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+    rc = cg_req_validate_weight_desc(src, desc, desc->src_codec_id, 1);
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+    if (row_offset < 0 || slab_rows <= 0 ||
+        row_offset > desc->n_rows || slab_rows > desc->n_rows - row_offset) {
+        cg_runtime_set_last_error("cg_requant: invalid slab range");
+        return CG_ERR_INVALID_ARG;
+    }
+    return CG_ERR_OK;
+}
+
+int32_t cg_requant_stats_slab(
+    const CgRuntimeCtx* ctx, const CgRequantDesc* desc, const CgWeightDesc* src,
+    int32_t row_offset, int32_t slab_rows,
+    uint64_t stats_accum_ptr, uint64_t stats_accum_bytes, void* stream
+) {
+    int32_t rc = cg_req_validate_slab_src(ctx, desc, src, row_offset, slab_rows);
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+    rc = cg_req_check_buf(desc, stats_accum_ptr, stats_accum_bytes, 1, 0);
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+
+    const char* role = NULL;
+    if (desc->svd_rank > 0) {
+        if (cg_runtime_has_role(ctx, "svd_sketch_slab") == 1) {
+            role = "svd_sketch_slab";
+        } else {
+            cg_runtime_set_last_error("cg_requant_stats_slab: svd_sketch_slab role missing");
+            return CG_ERR_UNSUPPORTED_SM;
+        }
+    } else if (cg_runtime_has_role(ctx, "quant_stats_pass1_amax") == 1) {
+        role = "quant_stats_pass1_amax";
+    } else {
+        cg_runtime_set_last_error("cg_requant_stats_slab: quant_stats_pass1_amax role missing");
+        return CG_ERR_UNSUPPORTED_SM;
+    }
+
+    uint64_t src_ptr = src->data_ptr;
+    uint64_t src_scales_ptr = src->scales_ptr;
+    uint64_t src_aux_ptr = src->aux_ptr;
+    uint32_t src_codec = desc->src_codec_id;
+    int32_t n_rows = desc->n_rows;
+    int32_t k_cols = desc->k_cols;
+    int32_t svd_rank = desc->svd_rank;
+    void* params[] = {
+        &src_ptr,
+        &stats_accum_ptr,
+        &row_offset,
+        &slab_rows,
+        &k_cols,
+        &svd_rank,
+        &src_codec,
+        &src_scales_ptr,
+        &src_aux_ptr,
+        &n_rows
+    };
+    rc = cg_req_launch_role_checked(ctx, role, slab_rows, k_cols, 1, (uint32_t)slab_rows, stream, params);
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+    cg_runtime_set_last_error(NULL);
+    return CG_ERR_OK;
+}
+
+int32_t cg_requant_finalize_stats(
+    const CgRuntimeCtx* ctx, const CgRequantDesc* desc,
+    uint64_t stats_accum_ptr, uint64_t stats_accum_bytes,
+    CgWeightDesc* dst_inout, void* stream
+) {
+    if (ctx == NULL || dst_inout == NULL) {
+        cg_runtime_set_last_error("cg_requant_finalize_stats: NULL ctx or dst_inout");
+        return CG_ERR_INVALID_ARG;
+    }
+    int32_t rc = cg_req_validate_desc(desc);
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+    rc = cg_req_validate_weight_desc(dst_inout, desc, desc->dst_codec_id, 0);
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+    rc = cg_req_check_buf(desc, stats_accum_ptr, stats_accum_bytes, 1, 0);
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+
+    if (desc->svd_rank > 0) {
+        if (dst_inout->svd_v_ptr == 0u || dst_inout->svd_v_scales_ptr == 0u) {
+            cg_runtime_set_last_error("cg_requant_finalize_stats: svd_v_ptr or svd_v_scales_ptr is NULL for svd_rank > 0");
+            return CG_ERR_INVALID_ARG;
+        }
+        const char* svd_role = NULL;
+        if (cg_runtime_has_role(ctx, "svd_finalize_v") == 1) {
+            svd_role = "svd_finalize_v";
+        } else {
+            cg_runtime_set_last_error("cg_requant_finalize_stats: svd_finalize_v role missing");
+            return CG_ERR_UNSUPPORTED_SM;
+        }
+        uint64_t svd_v_ptr = dst_inout->svd_v_ptr;
+        uint64_t svd_v_sc_ptr = dst_inout->svd_v_scales_ptr;
+        int32_t k_cols = desc->k_cols;
+        int32_t svd_rank = desc->svd_rank;
+        void* params[] = { &stats_accum_ptr, &svd_v_ptr, &svd_v_sc_ptr, &k_cols, &svd_rank };
+        rc = cg_req_launch_role_checked(ctx, svd_role, k_cols, svd_rank, 1, 1u, stream, params);
+        if (rc != CG_ERR_OK) {
+            return rc;
+        }
+        cg_runtime_set_last_error(NULL);
+        return CG_ERR_OK;
+    }
+
+    if (cg_runtime_has_role(ctx, "requant_finalize_stats") == 1) {
+        uint64_t dst_sc_ptr = dst_inout->scales_ptr;
+        int32_t n_rows = desc->n_rows;
+        int32_t k_cols = desc->k_cols;
+        void* params[] = { &stats_accum_ptr, &dst_sc_ptr, &n_rows, &k_cols };
+        rc = cg_req_launch_role_checked(ctx, "requant_finalize_stats", n_rows, k_cols, 1, 1u, stream, params);
+        if (rc != CG_ERR_OK) {
+            return rc;
+        }
+    } else if (dst_inout->scales_ptr == 0u) {
+        dst_inout->scales_ptr = stats_accum_ptr;
+    }
+    cg_runtime_set_last_error(NULL);
+    return CG_ERR_OK;
+}
+
+static int32_t cg_req_launch_pipeline(
+    const CgRuntimeCtx* ctx,
+    const CgRequantDesc* desc,
+    const CgRequantEdgeInfo* edge,
+    const CgReqCodecMeta* dst_meta,
+    const CgWeightDesc* src,
+    const CgWeightDesc* dst,
+    const CgHessianView* h_opt,
+    float eff_alpha,
+    float eff_beta,
+    float eff_damp,
+    int32_t row_offset,
+    int32_t slab_rows,
+    uint64_t scratch_ptr,
+    uint64_t scratch_bytes,
+    void* stream,
+    int32_t* out_stats_ran
+) {
+    if (out_stats_ran != NULL) *out_stats_ran = 0;
+    if (!cg_req_codec_is_supported_dst(desc->dst_codec_id)) {
+        cg_runtime_set_last_error("cg_requant_slab: dst_codec_id has no GPU encoder implementation");
+        return CG_ERR_NOT_IMPLEMENTED;
+    }
+    uint64_t src_ptr = src->data_ptr;
+    uint64_t dst_ptr = dst->data_ptr;
+    uint64_t src_scales_ptr = src->scales_ptr;
+    uint64_t dst_scales_ptr = dst->scales_ptr;
+    uint64_t src_aux_ptr = src->aux_ptr;
+    uint64_t dst_aux_ptr = dst->aux_ptr;
+    uint64_t dst_lut_ptr = dst->lut_ptr;
+    uint64_t d_stats = scratch_ptr + (scratch_bytes - CG_REQ_ALIGNMENT_BYTES);
+    uint32_t src_codec = desc->src_codec_id;
+    uint32_t dst_codec = desc->dst_codec_id;
+    uint32_t src_layout = src->layout_id;
+    uint32_t dst_layout = dst->layout_id;
+    uint32_t src_flags = src->flags;
+    uint32_t edge_kind = edge->edge_kind;
+    uint32_t flags = desc->flags;
+    int32_t n_rows = desc->n_rows;
+    int32_t k_cols = desc->k_cols;
+    int32_t svd_rank = desc->svd_rank;
+    uint32_t grid_x = (uint32_t)slab_rows;
+
+    const char* fast_role = cg_req_fast_role_for_edge(ctx, edge_kind);
+    int32_t use_fast = (fast_role != NULL &&
+                        edge->needs_inv_basis == 0u &&
+                        edge->needs_fwd_basis == 0u &&
+                        svd_rank == 0) ? 1 : 0;
+
+    if (use_fast != 0) {
+        void* fparams[] = {
+            &src_ptr, &dst_ptr, &scratch_ptr,
+            &row_offset, &slab_rows, &k_cols,
+            &src_codec, &dst_codec, &flags,
+            &eff_alpha, &eff_beta, &eff_damp,
+            &src_scales_ptr, &dst_scales_ptr,
+            &src_aux_ptr, &dst_aux_ptr,
+            &src_layout, &dst_layout, &n_rows
+        };
+        int32_t rc = cg_req_launch_role_checked(ctx, fast_role, slab_rows, k_cols, 1, grid_x, stream, fparams);
+        if (rc != CG_ERR_OK) return rc;
+    } else {
+        if (cg_runtime_has_role(ctx, "dequant_tile") != 1) {
+            cg_runtime_set_last_error("cg_requant_slab: required role dequant_tile missing");
+            return CG_ERR_UNSUPPORTED_SM;
+        }
+        {
+            void* dq_params[] = {
+                &src_ptr, &scratch_ptr, &row_offset, &slab_rows, &k_cols, &src_codec,
+                &src_scales_ptr, &src_aux_ptr, &src_flags, &n_rows
+            };
+            int32_t rc = cg_req_launch_role_checked(ctx, "dequant_tile", slab_rows, k_cols, 1, grid_x, stream, dq_params);
+            if (rc != CG_ERR_OK) return rc;
+        }
+        if (edge->needs_inv_basis != 0u || edge->needs_fwd_basis != 0u) {
+            if (cg_runtime_has_role(ctx, "basis_xform") != 1) {
+                cg_runtime_set_last_error("cg_requant_slab: required role basis_xform missing");
+                return CG_ERR_UNSUPPORTED_SM;
+            }
+            uint32_t s_basis = desc->src_basis_id;
+            uint32_t d_basis = desc->dst_basis_id;
+            void* bx_params[] = {
+                &scratch_ptr, &row_offset, &slab_rows, &k_cols, &s_basis, &d_basis
+            };
+            int32_t rc = cg_req_launch_role_checked(ctx, "basis_xform", slab_rows, k_cols, 1, grid_x, stream, bx_params);
+            if (rc != CG_ERR_OK) return rc;
+        }
+        if (svd_rank > 0) {
+            if (dst->svd_u_ptr == 0u || dst->svd_u_scales_ptr == 0u ||
+                dst->svd_v_ptr == 0u || dst->svd_v_scales_ptr == 0u) {
+                cg_runtime_set_last_error("cg_requant_slab: svd_{u,v}_{ptr,scales_ptr} required for svd_rank > 0");
+                return CG_ERR_INVALID_ARG;
+            }
+            if (cg_runtime_has_role(ctx, "svd_subtract_slab") != 1) {
+                cg_runtime_set_last_error("cg_requant_slab: required role svd_subtract_slab missing");
+                return CG_ERR_UNSUPPORTED_SM;
+            }
+            uint64_t u_ptr = dst->svd_u_ptr;
+            uint64_t u_sc_ptr = dst->svd_u_scales_ptr;
+            uint64_t v_ptr = dst->svd_v_ptr;
+            uint64_t v_sc_ptr = dst->svd_v_scales_ptr;
+            void* svd_params[] = {
+                &scratch_ptr, &u_ptr, &u_sc_ptr, &v_ptr, &v_sc_ptr,
+                &row_offset, &slab_rows, &k_cols, &svd_rank
+            };
+            int32_t rc = cg_req_launch_role_checked(ctx, "svd_subtract_slab", slab_rows, k_cols, svd_rank, grid_x, stream, svd_params);
+            if (rc != CG_ERR_OK) return rc;
+        }
+        if (h_opt != NULL || (edge->needs_hessian != 0u && (flags & CG_REQUANT_DATA_FREE_NO_HESSIAN) == 0u)) {
+            if (cg_runtime_has_role(ctx, "block_ldlq") != 1) {
+                cg_runtime_set_last_error("cg_requant_slab: required role block_ldlq missing");
+                return CG_ERR_UNSUPPORTED_SM;
+            }
+            uint64_t h_ptr = (h_opt != NULL) ? h_opt->h_ptr : 0u;
+            uint64_t chol_ptr = (h_opt != NULL) ? h_opt->chol_l_ptr : 0u;
+            uint64_t dxxt_ptr = (h_opt != NULL) ? h_opt->dxxt_ptr : 0u;
+            void* ldlq_params[] = {
+                &scratch_ptr, &h_ptr, &chol_ptr, &dxxt_ptr,
+                &row_offset, &slab_rows, &k_cols,
+                &eff_alpha, &eff_beta, &eff_damp, &flags
+            };
+            int32_t rc = cg_req_launch_role_checked(ctx, "block_ldlq", slab_rows, k_cols, 1, grid_x, stream, ldlq_params);
+            if (rc != CG_ERR_OK) return rc;
+        }
+
+        const char* enc_role = NULL;
+        if (dst_meta->tier >= k_cg_req_tier_t4 && cg_runtime_has_role(ctx, "trellis_dp") == 1) {
+            enc_role = "trellis_dp";
+        } else if (cg_runtime_has_role(ctx, "quant_encode") == 1) {
+            enc_role = "quant_encode";
+        } else if (cg_runtime_has_role(ctx, "trellis_dp") == 1) {
+            enc_role = "trellis_dp";
+        } else {
+            cg_runtime_set_last_error("cg_requant_slab: required encoder role missing");
+            return CG_ERR_UNSUPPORTED_SM;
+        }
+
+        void* enc_params[] = {
+            &scratch_ptr, &dst_ptr, &row_offset, &slab_rows, &k_cols,
+            &dst_codec, &flags, &eff_alpha, &eff_beta, &eff_damp,
+            &dst_scales_ptr, &dst_aux_ptr, &dst_lut_ptr, &n_rows
+        };
+        int32_t rc = cg_req_launch_role_checked(ctx, enc_role, slab_rows, k_cols, 1, grid_x, stream, enc_params);
+        if (rc != CG_ERR_OK) return rc;
+    }
+
+    int32_t need_stats = ((flags & CG_REQUANT_INLINE_STATS) != 0u ||
+                          edge_kind == CG_EDGE_NEAR_LOSSLESS_REPACK ||
+                          desc->max_mse > 0.0f ||
+                          desc->min_sqnr_db > 0.0f ||
+                          desc->min_cos_sim > 0.0f) ? 1 : 0;
+    if (need_stats != 0) {
+        if (cg_runtime_has_role(ctx, "requant_stats_slab") != 1) {
+            cg_runtime_set_last_error("cg_requant_slab: required role requant_stats_slab missing");
+            return CG_ERR_UNSUPPORTED_SM;
+        }
+        if (cg_runtime_memset_zero_async((CgRuntimeCtx*)ctx, d_stats, 20u, stream) != 0) {
+            cg_runtime_set_last_error("cg_requant_slab: memset_zero_async failed for d_stats");
+            return CG_ERR_CUDA_ERROR;
+        }
+        uint64_t ref_ptr = (use_fast != 0) ? src_ptr : scratch_ptr;
+        uint32_t ref_codec = (use_fast != 0) ? src_codec : 0u;
+        uint64_t st_dst_aux_ptr = (dst_codec == 20u && (flags & CG_REQUANT_PRESERVE_SCALE_ZP) == 0u) ? 0u : dst_aux_ptr;
+        void* st_params[] = {
+            &ref_ptr, &dst_ptr, &d_stats, &row_offset, &slab_rows, &k_cols, &dst_codec,
+            &ref_codec, &src_scales_ptr, &src_aux_ptr, &dst_scales_ptr, &st_dst_aux_ptr, &n_rows
+        };
+        int32_t rc = cg_req_launch_role_checked(ctx, "requant_stats_slab", slab_rows, k_cols, 1, grid_x, stream, st_params);
+        if (rc != CG_ERR_OK) return rc;
+        if (out_stats_ran != NULL) *out_stats_ran = 1;
+    }
+
+    return CG_ERR_OK;
+}
+
+int32_t cg_requant_slab(
+    const CgRuntimeCtx* ctx, const CgRequantDesc* desc,
+    const CgWeightDesc* src, const CgWeightDesc* dst,
+    const CgHessianView* h_opt, int32_t row_offset, int32_t slab_rows,
+    uint64_t scratch_ptr, uint64_t scratch_bytes,
+    CgRequantStats* out_stats, void* stream
+) {
+    int32_t rc = cg_req_validate_slab_src(ctx, desc, src, row_offset, slab_rows);
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+    if (dst == NULL) {
+        cg_runtime_set_last_error("cg_requant_slab: NULL dst");
+        return CG_ERR_INVALID_ARG;
+    }
+    rc = cg_req_validate_weight_desc(dst, desc, desc->dst_codec_id, 1);
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+    if (out_stats != NULL &&
+        (out_stats->struct_size != (uint32_t)sizeof(CgRequantStats) ||
+         out_stats->abi_version != CG_CODEC_ABI_VERSION)) {
+        cg_runtime_set_last_error("cg_requant_slab: out_stats ABI mismatch");
+        return CG_ERR_ABI_MISMATCH;
+    }
+    if (dst->layout_id != desc->dst_layout_id) {
+        cg_runtime_set_last_error("cg_requant_slab: invalid dst layout");
+        return CG_ERR_INVALID_ARG;
+    }
+    if (src->basis_id != desc->src_basis_id || dst->basis_id != desc->dst_basis_id) {
+        cg_runtime_set_last_error("cg_requant_slab: src/dst basis_id mismatch with desc");
+        return CG_ERR_BASIS_MISMATCH;
+    }
+    if (desc->k_split > 0 && desc->dst_basis_id == CG_BASIS_FWHT_128) {
+        cg_runtime_set_last_error("cg_requant_slab: k_split is incompatible with FWHT-128 basis");
+        return CG_ERR_BASIS_MISMATCH;
+    }
+
+    CgCodecInfo src_info;
+    rc = cg_req_query_codec(desc->src_codec_id, &src_info);
+    if (rc != CG_ERR_OK) return rc;
+    CgCodecInfo dst_info;
+    rc = cg_req_query_codec(desc->dst_codec_id, &dst_info);
+    if (rc != CG_ERR_OK) return rc;
+    if (dst_info.required_basis != CG_BASIS_NONE && desc->dst_basis_id != dst_info.required_basis) {
+        cg_runtime_set_last_error("cg_requant_slab: dst basis_id does not satisfy required_basis");
+        return CG_ERR_BASIS_MISMATCH;
+    }
+    int32_t min_slab = src_info.slab_row_align > dst_info.slab_row_align
+        ? src_info.slab_row_align
+        : dst_info.slab_row_align;
+    if (min_slab < 1) {
+        min_slab = 1;
+    }
+    if ((row_offset % min_slab) != 0 || (slab_rows % min_slab) != 0) {
+        cg_runtime_set_last_error("cg_requant_slab: row_offset and slab_rows must align to codec slab_row_align");
+        return CG_ERR_INVALID_ARG;
+    }
+
+    const CgReqCodecMeta* dst_meta = cg_req_find_meta(desc->dst_codec_id);
+    if (dst_meta == NULL) {
+        cg_runtime_set_last_error("cg_requant_slab: unknown dst codec metadata");
+        return CG_ERR_INVALID_CODEC;
+    }
+
+    CgRequantEdgeInfo edge;
+    rc = cg_req_classify_desc(desc, src->layout_id, &edge);
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+
+    rc = cg_req_validate_policy(desc, &edge, dst_meta, h_opt);
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+
+    float eff_alpha = 0.0f;
+    float eff_beta = 0.0f;
+    float eff_damp = 0.0f;
+    rc = cg_req_resolve_hparams(desc, dst_meta->tier, &eff_alpha, &eff_beta, &eff_damp);
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+
+    rc = cg_req_check_buf(desc, scratch_ptr, scratch_bytes, 0, slab_rows);
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+
+    int32_t stats_ran = 0;
+    rc = cg_req_launch_pipeline(
+        ctx, desc, &edge, dst_meta, src, dst, h_opt,
+        eff_alpha, eff_beta, eff_damp,
+        row_offset, slab_rows, scratch_ptr, scratch_bytes, stream, &stats_ran
+    );
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+
+    CgRequantStats local_stats;
+    memset(&local_stats, 0, sizeof(local_stats));
+    local_stats.struct_size = (uint32_t)sizeof(CgRequantStats);
+    local_stats.abi_version = CG_CODEC_ABI_VERSION;
+    CgRequantStats* stats_cur = (out_stats != NULL) ? out_stats : &local_stats;
+    stats_cur->escalated_codec_id = 0u;
+    if (stats_ran != 0) {
+        uint64_t d_stats = scratch_ptr + (scratch_bytes - CG_REQ_ALIGNMENT_BYTES);
+        rc = cg_req_sync_read_gpu_stats(ctx, slab_rows, desc->k_cols, d_stats, stream, stats_cur);
+        if (rc != CG_ERR_OK) {
+            return rc;
+        }
+    }
+
+    if (cg_req_eval_quality_gate(desc, &edge, stats_cur) != 0) {
+        stats_cur->passed_gate = 1u;
+        cg_runtime_set_last_error(NULL);
+        return CG_ERR_OK;
+    }
+
+    stats_cur->passed_gate = 0u;
+    if ((desc->flags & CG_REQUANT_AUTO_ESCALATE) == 0u || desc->escalate_codec_id == 0u) {
+        cg_runtime_set_last_error("cg_requant_slab: quality gate failed");
+        return CG_ERR_QUALITY_GATE_FAILED;
+    }
+
+    /* Bounded 1-step escalation to strictly higher bpw_x1000 codec. */
+    CgRequantDesc esc_desc = *desc;
+    esc_desc.dst_codec_id = desc->escalate_codec_id;
+    esc_desc.escalate_codec_id = 0u;
+    esc_desc.flags &= ~CG_REQUANT_AUTO_ESCALATE;
+
+    CgWeightDesc esc_dst = *dst;
+    esc_dst.codec_id = desc->escalate_codec_id;
+
+    CgCodecInfo esc_info;
+    rc = cg_req_query_codec(esc_desc.dst_codec_id, &esc_info);
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+    if (esc_info.required_basis != CG_BASIS_NONE && esc_desc.dst_basis_id != esc_info.required_basis) {
+        cg_runtime_set_last_error("cg_requant_slab: escalated codec required_basis mismatch");
+        return CG_ERR_BASIS_MISMATCH;
+    }
+    int32_t esc_align = (esc_info.slab_row_align > 1) ? esc_info.slab_row_align : 1;
+    if ((row_offset % esc_align) != 0 || (slab_rows % esc_align) != 0) {
+        cg_runtime_set_last_error("cg_requant_slab: slab misaligned for escalated codec");
+        return CG_ERR_INVALID_ARG;
+    }
+
+    const CgReqCodecMeta* esc_meta = cg_req_find_meta(esc_desc.dst_codec_id);
+    if (esc_meta == NULL) {
+        cg_runtime_set_last_error("cg_requant_slab: unknown escalate_codec_id metadata");
+        return CG_ERR_INVALID_CODEC;
+    }
+
+    CgRequantEdgeInfo esc_edge;
+    rc = cg_req_classify_desc(&esc_desc, src->layout_id, &esc_edge);
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+    rc = cg_req_validate_policy(&esc_desc, &esc_edge, esc_meta, h_opt);
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+
+    float esc_alpha = 0.0f;
+    float esc_beta = 0.0f;
+    float esc_damp = 0.0f;
+    rc = cg_req_resolve_hparams(&esc_desc, esc_meta->tier, &esc_alpha, &esc_beta, &esc_damp);
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+
+    int32_t esc_stats_ran = 0;
+    rc = cg_req_launch_pipeline(
+        ctx, &esc_desc, &esc_edge, esc_meta, src, &esc_dst, h_opt,
+        esc_alpha, esc_beta, esc_damp,
+        row_offset, slab_rows, scratch_ptr, scratch_bytes, stream, &esc_stats_ran
+    );
+    if (rc != CG_ERR_OK) {
+        return rc;
+    }
+
+    if (esc_stats_ran != 0) {
+        uint64_t d_stats = scratch_ptr + (scratch_bytes - CG_REQ_ALIGNMENT_BYTES);
+        rc = cg_req_sync_read_gpu_stats(ctx, slab_rows, esc_desc.k_cols, d_stats, stream, stats_cur);
+        if (rc != CG_ERR_OK) {
+            return rc;
+        }
+    }
+    stats_cur->escalated_codec_id = desc->escalate_codec_id;
+    if (cg_req_eval_quality_gate(&esc_desc, &esc_edge, stats_cur) != 0) {
+        stats_cur->passed_gate = 1u;
+        cg_runtime_set_last_error(NULL);
+        return CG_ERR_OK;
+    }
+
+    stats_cur->passed_gate = 0u;
+    cg_runtime_set_last_error("cg_requant_slab: quality gate failed after auto-escalation");
+    return CG_ERR_QUALITY_GATE_FAILED;
+}

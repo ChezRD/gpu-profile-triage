@@ -1,0 +1,1636 @@
+/* Auto-generated pure-C11 multi-rung, multi-device CUDA Driver API runtime loader.
+ * Zero `#ifdef CG_TARGET_RUNG_*`, zero non-thread-local mutable global state, zero CUDA header dependencies.
+ */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include "cg_runtime_loader.h"
+
+#include <dlfcn.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Minimal CUDA Driver API ABI declarations (loaded dynamically from libcuda.so.1). */
+typedef int CUresult;
+typedef int CUdevice;
+typedef void* CUcontext;
+typedef void* CUmodule;
+typedef void* CUfunction;
+typedef void* CUstream;
+typedef void* CUgraph;
+typedef void* CUgraphNode;
+typedef void* CUgraphExec;
+typedef unsigned long long CUgraphConditionalHandle;
+typedef uint64_t CUdeviceptr;
+
+typedef struct CgCuKernelNodeParams {
+    CUfunction func;
+    unsigned int gridDimX;
+    unsigned int gridDimY;
+    unsigned int gridDimZ;
+    unsigned int blockDimX;
+    unsigned int blockDimY;
+    unsigned int blockDimZ;
+    unsigned int sharedMemBytes;
+    unsigned int _pad0;
+    void** kernelParams;
+    void** extra;
+    void* reserved_kern;
+    void* reserved_ctx;
+} CgCuKernelNodeParams;
+
+typedef struct CgCuGraphCondParams {
+    CUgraphConditionalHandle handle;
+    int type;
+    unsigned int size;
+    CUgraph* phGraph_out;
+    CUcontext ctx;
+} CgCuGraphCondParams;
+
+typedef struct CgCuGraphNodeParams {
+    int type;
+    int reserved0[3];
+    CgCuGraphCondParams conditional;
+    unsigned char pad[208];
+} CgCuGraphNodeParams;
+
+typedef struct CgCuGraphExecUpdateResultInfo {
+    int result;
+    int pad0;
+    CUgraphNode errorNode;
+    CUgraphNode errorFromNode;
+} CgCuGraphExecUpdateResultInfo;
+
+_Static_assert(sizeof(CgCuKernelNodeParams) == 72u, "CUDA_KERNEL_NODE_PARAMS ABI mismatch");
+_Static_assert(sizeof(CgCuGraphNodeParams) == 256u, "CUgraphNodeParams ABI mismatch");
+_Static_assert(offsetof(CgCuGraphNodeParams, conditional) == 16u, "CUgraphNodeParams.conditional offset mismatch");
+_Static_assert(offsetof(CgCuGraphNodeParams, conditional.phGraph_out) == 32u, "conditional.phGraph_out offset mismatch");
+_Static_assert(sizeof(CgCuGraphExecUpdateResultInfo) == 24u, "CUgraphExecUpdateResultInfo ABI mismatch");
+_Static_assert(offsetof(CgCuGraphExecUpdateResultInfo, result) == 0u, "CUgraphExecUpdateResultInfo.result offset mismatch");
+_Static_assert(offsetof(CgCuGraphExecUpdateResultInfo, errorNode) == 8u, "CUgraphExecUpdateResultInfo.errorNode offset mismatch");
+_Static_assert(offsetof(CgCuGraphExecUpdateResultInfo, errorFromNode) == 16u, "CUgraphExecUpdateResultInfo.errorFromNode offset mismatch");
+
+enum {
+    CG_CU_SUCCESS = 0,
+    CG_CU_ATTR_MAX_THREADS_PER_MP = 39,
+    CG_CU_ATTR_ASYNC_ENGINE_COUNT = 40,
+    CG_CU_ATTR_MULTI_PROCESSOR_COUNT = 16,
+    CG_CU_ATTR_L2_CACHE_SIZE = 38,
+    CG_CU_ATTR_COMPUTE_MAJOR = 75,
+    CG_CU_ATTR_COMPUTE_MINOR = 76,
+    CG_CU_ATTR_MAX_SMEM_PER_MP = 81,
+    CG_CU_ATTR_MAX_SMEM_PER_BLOCK_OPTIN = 97,
+    CG_CU_ATTR_MAX_BLOCKS_PER_MP = 106,
+    CG_CU_ATTR_RESERVED_SMEM_PER_BLOCK = 111,
+    CG_CU_FUNC_ATTR_MAX_DYNAMIC_SHARED = 8,
+    CG_CU_FUNC_ATTR_PREFERRED_SMEM_CARVEOUT = 9,
+    CG_CU_STREAM_NON_BLOCKING = 1,
+    CG_CU_STREAM_CAPTURE_MODE_THREAD_LOCAL = 1,
+    CG_CU_DEFAULT_MAX_SMEM_PER_CTA = 49152,
+    CG_CU_GRAPH_NODE_TYPE_CONDITIONAL = 13,
+    CG_CU_GRAPH_COND_TYPE_WHILE = 1,
+    CG_CU_GRAPH_COND_ASSIGN_DEFAULT = 1,
+    CG_CU_GRAPH_EXEC_UPDATE_SUCCESS = 0,
+    CG_CU_ERROR_GRAPH_EXEC_UPDATE_FAILURE = 910
+};
+
+typedef struct CgCudaFnTable {
+    CUresult (*cuInit)(unsigned int);
+    CUresult (*cuDeviceGet)(CUdevice*, int);
+    CUresult (*cuDeviceGetAttribute)(int*, int, CUdevice);
+    CUresult (*cuDevicePrimaryCtxRetain)(CUcontext*, CUdevice);
+    CUresult (*cuDevicePrimaryCtxRelease)(CUdevice);
+    CUresult (*cuCtxPushCurrent)(CUcontext);
+    CUresult (*cuCtxPopCurrent)(CUcontext*);
+    CUresult (*cuModuleLoad)(CUmodule*, const char*);
+    CUresult (*cuModuleUnload)(CUmodule);
+    CUresult (*cuModuleGetFunction)(CUfunction*, CUmodule, const char*);
+    CUresult (*cuFuncSetAttribute)(CUfunction, int, int);
+    CUresult (*cuLaunchKernel)(CUfunction, unsigned int, unsigned int, unsigned int,
+                               unsigned int, unsigned int, unsigned int,
+                               unsigned int, CUstream, void**, void**);
+    CUresult (*cuMemAlloc)(CUdeviceptr*, size_t);
+    CUresult (*cuMemFree)(CUdeviceptr);
+    CUresult (*cuMemcpyHtoD)(CUdeviceptr, const void*, size_t);
+    CUresult (*cuMemcpyDtoH)(void*, CUdeviceptr, size_t);
+    CUresult (*cuMemsetD8)(CUdeviceptr, unsigned char, size_t);
+    CUresult (*cuCtxSynchronize)(void);
+    CUresult (*cuStreamSynchronize)(CUstream);
+    CUresult (*cuStreamCreate)(CUstream*, unsigned int);
+    CUresult (*cuStreamDestroy)(CUstream);
+    CUresult (*cuMemcpyHtoDAsync)(CUdeviceptr, const void*, size_t, CUstream);
+    CUresult (*cuMemcpyDtoHAsync)(void*, CUdeviceptr, size_t, CUstream);
+    CUresult (*cuMemsetD8Async)(CUdeviceptr, unsigned char, size_t, CUstream);
+    CUresult (*cuStreamBeginCapture)(CUstream, unsigned int);
+    CUresult (*cuStreamEndCapture)(CUstream, CUgraph*);
+    CUresult (*cuGraphInstantiateWithFlags)(CUgraphExec*, CUgraph, unsigned long long);
+    CUresult (*cuGraphLaunch)(CUgraphExec, CUstream);
+    CUresult (*cuGraphExecDestroy)(CUgraphExec);
+    CUresult (*cuGraphDestroy)(CUgraph);
+    /* Optional (CUDA 12.4+): may remain NULL on older drivers. */
+    CUresult (*cuGraphCreate)(CUgraph*, unsigned int);
+    CUresult (*cuGraphConditionalHandleCreate)(CUgraphConditionalHandle*, CUgraph, CUcontext, unsigned int, unsigned int);
+    CUresult (*cuGraphAddNodeV1)(CUgraphNode*, CUgraph, const CUgraphNode*, size_t, CgCuGraphNodeParams*);
+    CUresult (*cuGraphAddNodeV2)(CUgraphNode*, CUgraph, const CUgraphNode*, const void*, size_t, CgCuGraphNodeParams*);
+    CUresult (*cuGraphAddKernelNode)(CUgraphNode*, CUgraph, const CUgraphNode*, size_t, const CgCuKernelNodeParams*);
+    CUresult (*cuGraphAddChildGraphNode)(CUgraphNode*, CUgraph, const CUgraphNode*, size_t, CUgraph);
+    CUresult (*cuGraphExecUpdateV2)(CUgraphExec, CUgraph, CgCuGraphExecUpdateResultInfo*);
+    CUresult (*cuGraphExecUpdateV1)(CUgraphExec, CUgraph, CUgraphNode*, int*);
+} CgCudaFnTable;
+
+struct CgGraph {
+    CUgraph handle;
+};
+
+struct CgGraphExec {
+    CUgraphExec handle;
+};
+
+typedef struct CgRtVariantDesc {
+    const char* symbol;
+    int32_t bm;
+    int32_t bn;
+    int32_t bk;
+    int32_t split_k;
+    int32_t threads_per_cta;
+    int32_t min_blocks_per_sm;
+    int32_t max_regs;
+    int32_t static_smem_bytes;
+    int32_t dyn_smem_bytes;
+    int32_t min_m;
+    int32_t max_m;
+    uint32_t required_isa_mask;
+} CgRtVariantDesc;
+
+typedef struct CgRtRoleTable {
+    const char* role;
+    const char* table_sha256;
+    const CgRtVariantDesc* vars;
+    int64_t var_count;
+} CgRtRoleTable;
+
+typedef struct CgRtSymEntry {
+    const char* symbol;
+    int32_t mod_idx;
+    int32_t threads;
+    int32_t min_ctas;
+    int32_t max_regs;
+    int64_t static_smem_bytes;
+} CgRtSymEntry;
+
+typedef struct CgRtRoleSymEntry {
+    const char* role;
+    const char* symbol;
+} CgRtRoleSymEntry;
+
+typedef struct CgRtRungMeta {
+    const char* rung;
+    const char* anchor_sm;
+    int32_t sm_num;
+    int32_t max_smem_per_sm;
+    int32_t max_warps_per_sm;
+    uint32_t supported_isa_mask;
+    const char* const* module_stems;
+    int64_t module_count;
+    const CgRtRoleTable* roles;
+    int64_t role_count;
+    const CgRtSymEntry* syms;
+    int64_t sym_count;
+    const CgRtRoleSymEntry* role_syms;
+    int64_t role_sym_count;
+    const char* probe_symbol;
+} CgRtRungMeta;
+
+typedef struct CgRtCacheEntry {
+    char* role;
+    char* table_sha;
+    char* shape_key;
+    char* symbol;
+} CgRtCacheEntry;
+
+struct CgRuntimeCtx {
+    CgLiveGpuProfile prof;
+    void* cuda_dl;
+    CgCudaFnTable cu;
+    CUcontext pctx;
+    CUstream aux_stream;
+    const CgRtRungMeta* rung;
+    CUmodule* mods;
+    CUfunction* funcs;
+    int32_t* func_max_dyn_smem;
+    CgRtCacheEntry* cache;
+    size_t cache_len;
+    size_t cache_cap;
+    pthread_mutex_t cache_mu;
+    pthread_mutex_t attr_mu;
+    CUdevice dev;
+    int32_t device_id;
+    int32_t mod_count;
+    int32_t func_count;
+    int32_t mu_inited;
+    int32_t _pad_mu;
+    uint64_t _pad_tail[3];
+};
+
+@@RUNG_TABLES@@
+static const CgRtRungMeta k_rt_rungs[@@RUNG_ARR_CAP@@] = {
+@@RUNG_REFS@@
+};
+static const int32_t k_rt_rung_count = @@RUNG_COUNT@@;
+
+static _Thread_local char g_cg_last_err[512] = "";
+
+static void cg_rt_clear_last_error(void) {
+    g_cg_last_err[0] = '\0';
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 1, 2)))
+#endif
+static void cg_rt_set_last_error(const char* fmt, ...) {
+    if (fmt == NULL) {
+        g_cg_last_err[0] = '\0';
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(g_cg_last_err, sizeof(g_cg_last_err), fmt, ap);
+    va_end(ap);
+    g_cg_last_err[sizeof(g_cg_last_err) - 1u] = '\0';
+}
+
+const char* cg_last_error_str(const CgRuntimeCtx* ctx) {
+    (void)ctx;
+    return g_cg_last_err;
+}
+
+void cg_runtime_set_last_error(const char* msg) {
+    if (msg == NULL) {
+        cg_rt_clear_last_error();
+        return;
+    }
+    cg_rt_set_last_error("%s", msg);
+}
+
+static char* cg_rt_strdup(const char* s) {
+    if (s == NULL) return NULL;
+    size_t n = strlen(s) + 1u;
+    char* out = (char*)malloc(n);
+    if (out != NULL) memcpy(out, s, n);
+    return out;
+}
+
+static int cg_rt_load_cuda(CgRuntimeCtx* ctx) {
+    ctx->cuda_dl = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (ctx->cuda_dl == NULL) return -1;
+    void* sym = NULL;
+#define CG_LOAD_CU(field, name) do { \
+    sym = dlsym(ctx->cuda_dl, name); \
+    if (sym == NULL) return -1; \
+    memcpy(&ctx->cu.field, &sym, sizeof(sym)); \
+} while (0)
+    CG_LOAD_CU(cuInit, "cuInit");
+    CG_LOAD_CU(cuDeviceGet, "cuDeviceGet");
+    CG_LOAD_CU(cuDeviceGetAttribute, "cuDeviceGetAttribute");
+    CG_LOAD_CU(cuDevicePrimaryCtxRetain, "cuDevicePrimaryCtxRetain");
+    CG_LOAD_CU(cuDevicePrimaryCtxRelease, "cuDevicePrimaryCtxRelease");
+    CG_LOAD_CU(cuCtxPushCurrent, "cuCtxPushCurrent_v2");
+    CG_LOAD_CU(cuCtxPopCurrent, "cuCtxPopCurrent_v2");
+    CG_LOAD_CU(cuModuleLoad, "cuModuleLoad");
+    CG_LOAD_CU(cuModuleUnload, "cuModuleUnload");
+    CG_LOAD_CU(cuModuleGetFunction, "cuModuleGetFunction");
+    CG_LOAD_CU(cuFuncSetAttribute, "cuFuncSetAttribute");
+    CG_LOAD_CU(cuLaunchKernel, "cuLaunchKernel");
+    CG_LOAD_CU(cuMemAlloc, "cuMemAlloc_v2");
+    CG_LOAD_CU(cuMemFree, "cuMemFree_v2");
+    CG_LOAD_CU(cuMemcpyHtoD, "cuMemcpyHtoD_v2");
+    CG_LOAD_CU(cuMemcpyDtoH, "cuMemcpyDtoH_v2");
+    CG_LOAD_CU(cuMemsetD8, "cuMemsetD8_v2");
+    CG_LOAD_CU(cuCtxSynchronize, "cuCtxSynchronize");
+    CG_LOAD_CU(cuStreamSynchronize, "cuStreamSynchronize");
+    CG_LOAD_CU(cuStreamCreate, "cuStreamCreate");
+    CG_LOAD_CU(cuStreamDestroy, "cuStreamDestroy_v2");
+    CG_LOAD_CU(cuMemcpyHtoDAsync, "cuMemcpyHtoDAsync_v2");
+    CG_LOAD_CU(cuMemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2");
+    CG_LOAD_CU(cuMemsetD8Async, "cuMemsetD8Async");
+    CG_LOAD_CU(cuStreamBeginCapture, "cuStreamBeginCapture_v2");
+    CG_LOAD_CU(cuStreamEndCapture, "cuStreamEndCapture");
+    CG_LOAD_CU(cuGraphInstantiateWithFlags, "cuGraphInstantiateWithFlags");
+    CG_LOAD_CU(cuGraphLaunch, "cuGraphLaunch");
+    CG_LOAD_CU(cuGraphExecDestroy, "cuGraphExecDestroy");
+    CG_LOAD_CU(cuGraphDestroy, "cuGraphDestroy");
+#undef CG_LOAD_CU
+#define CG_LOAD_CU_OPT(field, name) do { \
+    sym = dlsym(ctx->cuda_dl, name); \
+    if (sym != NULL) memcpy(&ctx->cu.field, &sym, sizeof(sym)); \
+} while (0)
+    CG_LOAD_CU_OPT(cuGraphCreate, "cuGraphCreate");
+    CG_LOAD_CU_OPT(cuGraphConditionalHandleCreate, "cuGraphConditionalHandleCreate");
+    CG_LOAD_CU_OPT(cuGraphAddNodeV2, "cuGraphAddNode_v2");
+    CG_LOAD_CU_OPT(cuGraphAddNodeV1, "cuGraphAddNode");
+    CG_LOAD_CU_OPT(cuGraphAddKernelNode, "cuGraphAddKernelNode");
+    CG_LOAD_CU_OPT(cuGraphAddChildGraphNode, "cuGraphAddChildGraphNode");
+    CG_LOAD_CU_OPT(cuGraphExecUpdateV2, "cuGraphExecUpdate_v2");
+    CG_LOAD_CU_OPT(cuGraphExecUpdateV1, "cuGraphExecUpdate");
+#undef CG_LOAD_CU_OPT
+    return 0;
+}
+
+static uint32_t cg_rt_derive_isa_mask(int32_t sm_num, int32_t has_live_tc, int32_t* out_ratio_x10) {
+    return cg_derive_isa_op_mask_common(sm_num, 0, has_live_tc, out_ratio_x10, NULL);
+}
+
+static const CgRtRoleTable* cg_rt_find_role(const CgRtRungMeta* rm, const char* role) {
+    if (rm == NULL || role == NULL) return NULL;
+    for (int32_t i = 0; i < rm->role_count; ++i) {
+        if (rm->roles[i].role != NULL && strcmp(rm->roles[i].role, role) == 0) return &rm->roles[i];
+    }
+    return NULL;
+}
+
+static int32_t cg_rt_find_sym_idx(const CgRtRungMeta* rm, const char* sym) {
+    if (rm == NULL || sym == NULL) return -1;
+    for (int32_t i = 0; i < rm->sym_count; ++i) {
+        if (rm->syms[i].symbol != NULL && strcmp(rm->syms[i].symbol, sym) == 0) return i;
+    }
+    return -1;
+}
+
+static int32_t cg_rt_find_var_idx(const CgRtRoleTable* rt, const char* sym) {
+    if (rt == NULL || sym == NULL) return -1;
+    for (int32_t i = 0; i < rt->var_count; ++i) {
+        if (rt->vars[i].symbol != NULL && strcmp(rt->vars[i].symbol, sym) == 0) return i;
+    }
+    return -1;
+}
+
+static int32_t cg_rt_is_var_feasible(const CgLiveGpuProfile* prof, const CgRtVariantDesc* v) {
+    CgVariantFeasibility vf;
+    vf.threads_per_cta = v->threads_per_cta;
+    vf.min_blocks_per_sm = v->min_blocks_per_sm;
+    vf.static_smem_bytes = v->static_smem_bytes;
+    vf.dyn_smem_bytes = v->dyn_smem_bytes;
+    vf.required_isa_mask = v->required_isa_mask;
+    vf.bm = v->bm;
+    vf.bk = v->bk;
+    vf.limbs = 1;
+    return cg_is_variant_feasible(prof, &vf);
+}
+
+static int32_t cg_rt_open_module_for_stem(const CgRuntimeCtx* ctx, const char* bdir, const char* rung, const char* stem, CUmodule* out_mod) {
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/rungs/%s/%s.fatbin", bdir, rung, stem);
+    if (n > 0 && (size_t)n < sizeof(path)) {
+        FILE* fp = fopen(path, "rb");
+        if (fp != NULL) {
+            fclose(fp);
+            if (ctx->cu.cuModuleLoad(out_mod, path) == CG_CU_SUCCESS) return 0;
+        }
+    }
+    n = snprintf(path, sizeof(path), "%s/rungs/%s/%s.cubin", bdir, rung, stem);
+    if (n > 0 && (size_t)n < sizeof(path)) {
+        if (ctx->cu.cuModuleLoad(out_mod, path) == CG_CU_SUCCESS) return 0;
+    }
+    return -1;
+}
+
+static const CgRtRungMeta* cg_rt_pick_rung(const CgLiveGpuProfile* prof) {
+    if (prof == NULL) return NULL;
+    int32_t sm_num = prof->sm_major * 10 + prof->sm_minor;
+    const CgRtRungMeta* best = NULL;
+    for (int32_t i = 0; i < k_rt_rung_count; ++i) {
+        const CgRtRungMeta* rm = &k_rt_rungs[i];
+        if (rm->sm_num > sm_num) continue;
+        /* Arch-accelerated cubins (sm_90a, sm_100a, sm_120a) are bound to their SM major generation. */
+        if (rm->sm_num >= 90 && (rm->sm_num / 10) != (sm_num / 10)) continue;
+        if (rm->sm_num == 80 && sm_num == 86) continue;
+        if (sm_num == 75 && prof->has_live_tensor_cores == 0 && rm->sm_num >= 70) continue;
+        if (best == NULL || rm->sm_num > best->sm_num) best = rm;
+    }
+    return best;
+}
+
+const char* cg_runtime_pick_rung_for_profile(const CgLiveGpuProfile* prof) {
+    const CgRtRungMeta* rm = cg_rt_pick_rung(prof);
+    return (rm != NULL) ? rm->rung : NULL;
+}
+
+static int32_t cg_rt_probe_sm75_imma(CgRuntimeCtx* ctx, const char* bdir) {
+    const CgRtRungMeta* r1 = NULL;
+    for (int32_t i = 0; i < k_rt_rung_count; ++i) {
+        if (k_rt_rungs[i].rung != NULL && strcmp(k_rt_rungs[i].rung, "r1_turing") == 0) {
+            r1 = &k_rt_rungs[i];
+            break;
+        }
+    }
+    if (r1 == NULL || r1->probe_symbol == NULL) return 0;
+    int32_t sidx = cg_rt_find_sym_idx(r1, r1->probe_symbol);
+    if (sidx < 0) return 0;
+    CUmodule mod = NULL;
+    if (cg_rt_open_module_for_stem(ctx, bdir, r1->rung, r1->module_stems[r1->syms[sidx].mod_idx], &mod) != 0) return 0;
+    CUfunction fn = NULL;
+    int32_t ok = 0;
+    if (ctx->cu.cuModuleGetFunction(&fn, mod, r1->probe_symbol) == CG_CU_SUCCESS) {
+        CUdeviceptr dx = 0, dw = 0, dsa = 0, dsb = 0, dc = 0;
+        int32_t m = 32, n = 64, k = 32;
+        if (ctx->cu.cuMemAlloc(&dx, 1024) == CG_CU_SUCCESS &&
+            ctx->cu.cuMemAlloc(&dw, 2048) == CG_CU_SUCCESS &&
+            ctx->cu.cuMemAlloc(&dsa, 256) == CG_CU_SUCCESS &&
+            ctx->cu.cuMemAlloc(&dsb, 256) == CG_CU_SUCCESS &&
+            ctx->cu.cuMemAlloc(&dc, 8192) == CG_CU_SUCCESS) {
+            CUstream pst = ctx->aux_stream;
+            ctx->cu.cuMemsetD8Async(dx, 1, 1024, pst);
+            ctx->cu.cuMemsetD8Async(dw, 1, 2048, pst);
+            ctx->cu.cuMemsetD8Async(dsa, 0, 256, pst);
+            ctx->cu.cuMemsetD8Async(dsb, 0, 256, pst);
+            ctx->cu.cuMemsetD8Async(dc, 0, 8192, pst);
+            void* params[] = { &dx, &dw, &dsa, &dsb, &dc, &m, &n, &k };
+            if (ctx->cu.cuLaunchKernel(fn, 1u, 1u, 1u, (unsigned int)r1->syms[sidx].threads, 1u, 1u, 0u, pst, params, NULL) == CG_CU_SUCCESS &&
+                ctx->cu.cuStreamSynchronize(pst) == CG_CU_SUCCESS) {
+                ok = 1;
+            }
+        }
+        if (dc) ctx->cu.cuMemFree(dc);
+        if (dsb) ctx->cu.cuMemFree(dsb);
+        if (dsa) ctx->cu.cuMemFree(dsa);
+        if (dw) ctx->cu.cuMemFree(dw);
+        if (dx) ctx->cu.cuMemFree(dx);
+    }
+    ctx->cu.cuModuleUnload(mod);
+    return ok;
+}
+
+static int cg_rt_json_extract_str(const char* obj, size_t obj_len, const char* key, char* out, size_t out_cap) {
+    char pat[128];
+    int plen = snprintf(pat, sizeof(pat), "\"%s\"", key);
+    if (plen <= 0 || (size_t)plen >= sizeof(pat)) return 0;
+    const char* p = obj;
+    const char* end = obj + obj_len;
+    while (p + (size_t)plen < end) {
+        if (memcmp(p, pat, (size_t)plen) == 0) {
+            const char* q = p + plen;
+            while (q < end && (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r')) ++q;
+            if (q >= end || *q != ':') {
+                ++p;
+                continue;
+            }
+            ++q;
+            while (q < end && (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r')) ++q;
+            if (q >= end || *q != '"') return 0;
+            ++q;
+            size_t oi = 0;
+            while (q < end && *q != '"') {
+                if (*q == '\\' && q + 1 < end) ++q;
+                if (oi + 1 >= out_cap) return 0;
+                out[oi++] = *q++;
+            }
+            if (q >= end || *q != '"') return 0;
+            out[oi] = '\0';
+            return 1;
+        }
+        ++p;
+    }
+    return 0;
+}
+
+int32_t cg_runtime_rung_count(void) { return k_rt_rung_count; }
+
+int32_t cg_runtime_open(int32_t device_id, const char* bundle_dir, const char* autotune_cache_opt, CgRuntimeCtx** out_ctx) {
+    if (out_ctx == NULL) {
+        cg_rt_set_last_error("cg_runtime_open: out_ctx is NULL");
+        return -1;
+    }
+    *out_ctx = NULL;
+    if (bundle_dir == NULL) {
+        cg_rt_set_last_error("cg_runtime_open: bundle_dir is NULL");
+        return -1;
+    }
+    if (device_id < 0) {
+        cg_rt_set_last_error("cg_runtime_open: invalid device_id=%d (must be >= 0)", (int)device_id);
+        return -1;
+    }
+    CgRuntimeCtx* ctx = (CgRuntimeCtx*)calloc(1u, sizeof(*ctx));
+    if (ctx == NULL) {
+        cg_rt_set_last_error("cg_runtime_open: out of memory allocating CgRuntimeCtx");
+        return -1;
+    }
+    ctx->device_id = device_id;
+    if (pthread_mutex_init(&ctx->cache_mu, NULL) != 0) {
+        cg_rt_set_last_error("cg_runtime_open: failed to initialize cache mutex");
+        free(ctx);
+        return -1;
+    }
+    if (pthread_mutex_init(&ctx->attr_mu, NULL) != 0) {
+        pthread_mutex_destroy(&ctx->cache_mu);
+        cg_rt_set_last_error("cg_runtime_open: failed to initialize attr mutex");
+        free(ctx);
+        return -1;
+    }
+    ctx->mu_inited = 1;
+    if (cg_rt_load_cuda(ctx) != 0) {
+        cg_rt_set_last_error("cg_runtime_open: failed to load libcuda.so.1 driver symbols");
+        cg_runtime_close(ctx);
+        return -1;
+    }
+    CUresult init_rc = ctx->cu.cuInit(0u);
+    if (init_rc != CG_CU_SUCCESS) {
+        cg_rt_set_last_error("cg_runtime_open: cuInit failed (rc=%d)", (int)init_rc);
+        cg_runtime_close(ctx);
+        return -1;
+    }
+    CUresult dev_rc = ctx->cu.cuDeviceGet(&ctx->dev, device_id);
+    if (dev_rc != CG_CU_SUCCESS) {
+        cg_rt_set_last_error("cg_runtime_open: cuDeviceGet(device_id=%d) failed (rc=%d)", (int)device_id, (int)dev_rc);
+        cg_runtime_close(ctx);
+        return -1;
+    }
+    CUresult ctx_rc = ctx->cu.cuDevicePrimaryCtxRetain(&ctx->pctx, ctx->dev);
+    if (ctx_rc != CG_CU_SUCCESS) {
+        cg_rt_set_last_error("cg_runtime_open: cuDevicePrimaryCtxRetain(device_id=%d) failed (rc=%d)", (int)device_id, (int)ctx_rc);
+        cg_runtime_close(ctx);
+        return -1;
+    }
+    CUresult push_rc = ctx->cu.cuCtxPushCurrent(ctx->pctx);
+    if (push_rc != CG_CU_SUCCESS) {
+        cg_rt_set_last_error("cg_runtime_open: cuCtxPushCurrent(device_id=%d) failed (rc=%d)", (int)device_id, (int)push_rc);
+        cg_runtime_close(ctx);
+        return -1;
+    }
+    if (ctx->cu.cuStreamCreate(&ctx->aux_stream, CG_CU_STREAM_NON_BLOCKING) != CG_CU_SUCCESS || ctx->aux_stream == NULL) {
+        cg_rt_set_last_error("cg_runtime_open: cuStreamCreate(aux_stream) failed for device_id=%d", (int)device_id);
+        CUcontext popped = NULL; ctx->cu.cuCtxPopCurrent(&popped);
+        cg_runtime_close(ctx);
+        return -1;
+    }
+    int maj = 0, mn = 0, sm_cnt = 0, l2_b = 0, smem_sm = 0, smem_opt = 0;
+    int res_smem = 0, max_t = 0, max_blk = 0, async_eng = 0;
+    if (ctx->cu.cuDeviceGetAttribute(&maj, CG_CU_ATTR_COMPUTE_MAJOR, ctx->dev) != CG_CU_SUCCESS ||
+        ctx->cu.cuDeviceGetAttribute(&mn, CG_CU_ATTR_COMPUTE_MINOR, ctx->dev) != CG_CU_SUCCESS ||
+        ctx->cu.cuDeviceGetAttribute(&sm_cnt, CG_CU_ATTR_MULTI_PROCESSOR_COUNT, ctx->dev) != CG_CU_SUCCESS ||
+        ctx->cu.cuDeviceGetAttribute(&l2_b, CG_CU_ATTR_L2_CACHE_SIZE, ctx->dev) != CG_CU_SUCCESS ||
+        ctx->cu.cuDeviceGetAttribute(&smem_sm, CG_CU_ATTR_MAX_SMEM_PER_MP, ctx->dev) != CG_CU_SUCCESS ||
+        ctx->cu.cuDeviceGetAttribute(&max_t, CG_CU_ATTR_MAX_THREADS_PER_MP, ctx->dev) != CG_CU_SUCCESS) {
+        cg_rt_set_last_error("cg_runtime_open: cuDeviceGetAttribute failed for device_id=%d", (int)device_id);
+        CUcontext popped = NULL; ctx->cu.cuCtxPopCurrent(&popped);
+        cg_runtime_close(ctx);
+        return -1;
+    }
+    (void)ctx->cu.cuDeviceGetAttribute(&smem_opt, CG_CU_ATTR_MAX_SMEM_PER_BLOCK_OPTIN, ctx->dev);
+    (void)ctx->cu.cuDeviceGetAttribute(&res_smem, CG_CU_ATTR_RESERVED_SMEM_PER_BLOCK, ctx->dev);
+    (void)ctx->cu.cuDeviceGetAttribute(&max_blk, CG_CU_ATTR_MAX_BLOCKS_PER_MP, ctx->dev);
+    (void)ctx->cu.cuDeviceGetAttribute(&async_eng, CG_CU_ATTR_ASYNC_ENGINE_COUNT, ctx->dev);
+    int32_t sm_num = maj * 10 + mn;
+    if (res_smem <= 0 && sm_num >= 80) res_smem = 1024;
+    int32_t has_tc = (sm_num == 70 || sm_num >= 80) ? 1 : ((sm_num == 75) ? cg_rt_probe_sm75_imma(ctx, bundle_dir) : 0);
+    ctx->prof.sm_major = maj;
+    ctx->prof.sm_minor = mn;
+    ctx->prof.sm_count = sm_cnt;
+    ctx->prof.l2_bytes = l2_b;
+    ctx->prof.max_smem_per_sm = smem_sm;
+    ctx->prof.max_smem_optin = (smem_opt > 0) ? smem_opt : smem_sm;
+    ctx->prof.reserved_smem_per_cta = res_smem;
+    ctx->prof.max_warps_per_sm = max_t / 32;
+    ctx->prof.max_ctas_per_sm = (max_blk > 0) ? max_blk : 16;
+    ctx->prof.isa_op_mask = cg_rt_derive_isa_mask(sm_num, has_tc, &ctx->prof.fp32_to_int8_ratio_x10);
+    ctx->prof.async_engine_count = async_eng;
+    ctx->prof.has_live_tensor_cores = has_tc;
+    ctx->rung = cg_rt_pick_rung(&ctx->prof);
+    if (ctx->rung == NULL) {
+        cg_rt_set_last_error("cg_runtime_open: no compatible rung in bundle for sm_%d%d", maj, mn);
+        CUcontext popped = NULL; ctx->cu.cuCtxPopCurrent(&popped);
+        cg_runtime_close(ctx);
+        return -1;
+    }
+    ctx->mod_count = (int32_t)ctx->rung->module_count;
+    ctx->mods = (CUmodule*)calloc((size_t)(ctx->mod_count > 0 ? ctx->mod_count : 1), sizeof(CUmodule));
+    ctx->func_count = (int32_t)ctx->rung->sym_count;
+    ctx->funcs = (CUfunction*)calloc((size_t)(ctx->func_count > 0 ? ctx->func_count : 1), sizeof(CUfunction));
+    ctx->func_max_dyn_smem = (int32_t*)calloc((size_t)(ctx->func_count > 0 ? ctx->func_count : 1), sizeof(int32_t));
+    if (ctx->mods == NULL || ctx->funcs == NULL || ctx->func_max_dyn_smem == NULL) {
+        cg_rt_set_last_error("cg_runtime_open: out of memory allocating module/function tables");
+        CUcontext popped = NULL; ctx->cu.cuCtxPopCurrent(&popped);
+        cg_runtime_close(ctx);
+        return -1;
+    }
+    for (int32_t r = 0; r < ctx->rung->role_count; ++r) {
+        const CgRtRoleTable* rt = &ctx->rung->roles[r];
+        for (int32_t v = 0; v < rt->var_count; ++v) {
+            const CgRtVariantDesc* vd = &rt->vars[v];
+            if (vd->dyn_smem_bytes > 0) {
+                int32_t sidx = cg_rt_find_sym_idx(ctx->rung, vd->symbol);
+                if (sidx >= 0 && vd->dyn_smem_bytes > ctx->func_max_dyn_smem[sidx]) {
+                    ctx->func_max_dyn_smem[sidx] = vd->dyn_smem_bytes;
+                }
+            }
+        }
+    }
+    for (int32_t m = 0; m < ctx->mod_count; ++m) {
+        if (cg_rt_open_module_for_stem(ctx, bundle_dir, ctx->rung->rung, ctx->rung->module_stems[m], &ctx->mods[m]) != 0) {
+            cg_rt_set_last_error(
+                "cg_runtime_open: failed to load module '%s' for rung '%s' from '%s'",
+                ctx->rung->module_stems[m] ? ctx->rung->module_stems[m] : "(null)",
+                ctx->rung->rung ? ctx->rung->rung : "(null)",
+                bundle_dir
+            );
+            CUcontext popped = NULL; ctx->cu.cuCtxPopCurrent(&popped);
+            cg_runtime_close(ctx);
+            return -1;
+        }
+    }
+    for (int32_t s = 0; s < ctx->func_count; ++s) {
+        const CgRtSymEntry* se = &ctx->rung->syms[s];
+        if (se->mod_idx < 0 || se->mod_idx >= ctx->mod_count ||
+            ctx->cu.cuModuleGetFunction(&ctx->funcs[s], ctx->mods[se->mod_idx], se->symbol) != CG_CU_SUCCESS) {
+            cg_rt_set_last_error(
+                "cg_runtime_open: failed to resolve symbol '%s' (mod_idx=%d) in rung '%s'",
+                se->symbol ? se->symbol : "(null)",
+                (int)se->mod_idx,
+                ctx->rung->rung ? ctx->rung->rung : "(null)"
+            );
+            CUcontext popped = NULL; ctx->cu.cuCtxPopCurrent(&popped);
+            cg_runtime_close(ctx);
+            return -1;
+        }
+        if (se->static_smem_bytes > 0) {
+            (void)ctx->cu.cuFuncSetAttribute(ctx->funcs[s], CG_CU_FUNC_ATTR_PREFERRED_SMEM_CARVEOUT, 100);
+        }
+        int32_t default_dyn = CG_CU_DEFAULT_MAX_SMEM_PER_CTA - (int32_t)se->static_smem_bytes - ctx->prof.reserved_smem_per_cta;
+        if (default_dyn < 0) default_dyn = 0;
+        if (ctx->func_max_dyn_smem[s] > default_dyn) {
+            if (ctx->cu.cuFuncSetAttribute(ctx->funcs[s], CG_CU_FUNC_ATTR_MAX_DYNAMIC_SHARED, ctx->func_max_dyn_smem[s]) != CG_CU_SUCCESS) {
+                ctx->func_max_dyn_smem[s] = default_dyn;
+            }
+        } else {
+            ctx->func_max_dyn_smem[s] = default_dyn;
+        }
+    }
+    CUcontext popped = NULL;
+    ctx->cu.cuCtxPopCurrent(&popped);
+    if (autotune_cache_opt != NULL && autotune_cache_opt[0] != '\0') {
+        if (cg_runtime_load_autotune_cache(ctx, autotune_cache_opt) < 0) {
+            cg_runtime_close(ctx);
+            return -1;
+        }
+    }
+    *out_ctx = ctx;
+    cg_rt_clear_last_error();
+    return 0;
+}
+
+int32_t cg_runtime_get_profile(const CgRuntimeCtx* ctx, CgLiveGpuProfile* out_prof) {
+    if (ctx == NULL || out_prof == NULL) return -1;
+    *out_prof = ctx->prof;
+    return 0;
+}
+
+const char* cg_runtime_active_rung(const CgRuntimeCtx* ctx) {
+    return (ctx != NULL && ctx->rung != NULL) ? ctx->rung->rung : NULL;
+}
+
+int32_t cg_runtime_device_id(const CgRuntimeCtx* ctx) {
+    return (ctx != NULL) ? ctx->device_id : -1;
+}
+
+int32_t cg_runtime_module_count(const CgRuntimeCtx* ctx) {
+    return (ctx != NULL) ? ctx->mod_count : -1;
+}
+
+int32_t cg_runtime_has_role(const CgRuntimeCtx* ctx, const char* role) {
+    if (ctx == NULL || ctx->rung == NULL || role == NULL) return 0;
+    const CgRtRoleTable* rt = cg_rt_find_role(ctx->rung, role);
+    return (rt != NULL && rt->var_count > 0) ? 1 : 0;
+}
+
+int32_t cg_runtime_role_owns_symbol(const CgRuntimeCtx* ctx, const char* role, const char* symbol) {
+    if (ctx == NULL || ctx->rung == NULL || role == NULL || symbol == NULL) return 0;
+    const CgRtRungMeta* rm = ctx->rung;
+    for (int32_t i = 0; i < rm->role_sym_count; ++i) {
+        if (strcmp(rm->role_syms[i].role, role) == 0 && strcmp(rm->role_syms[i].symbol, symbol) == 0) return 1;
+    }
+    return 0;
+}
+
+int32_t cg_runtime_symbol_launch_info(
+    const CgRuntimeCtx* ctx, const char* symbol,
+    int32_t* out_threads, int32_t* out_min_ctas, int32_t* out_max_regs, int32_t* out_static_smem
+) {
+    if (ctx == NULL || ctx->rung == NULL || symbol == NULL) return -1;
+    int32_t idx = cg_rt_find_sym_idx(ctx->rung, symbol);
+    if (idx < 0) return -1;
+    const CgRtSymEntry* se = &ctx->rung->syms[idx];
+    if (out_threads != NULL) *out_threads = se->threads;
+    if (out_min_ctas != NULL) *out_min_ctas = se->min_ctas;
+    if (out_max_regs != NULL) *out_max_regs = se->max_regs;
+    if (out_static_smem != NULL) *out_static_smem = (int32_t)se->static_smem_bytes;
+    return 0;
+}
+
+int32_t cg_runtime_variant_tile(
+    const CgRuntimeCtx* ctx, const char* role, const char* symbol,
+    int32_t* out_bm, int32_t* out_bn, int32_t* out_bk, int32_t* out_split_k
+) {
+    if (ctx == NULL || ctx->rung == NULL || role == NULL || symbol == NULL) return -1;
+    const CgRtRoleTable* rt = cg_rt_find_role(ctx->rung, role);
+    if (rt == NULL) return -1;
+    int32_t vi = cg_rt_find_var_idx(rt, symbol);
+    if (vi < 0) return -1;
+    const CgRtVariantDesc* v = &rt->vars[vi];
+    if (out_bm != NULL) *out_bm = v->bm;
+    if (out_bn != NULL) *out_bn = v->bn;
+    if (out_bk != NULL) *out_bk = v->bk;
+    if (out_split_k != NULL) *out_split_k = v->split_k;
+    return 0;
+}
+
+const char* cg_runtime_role_table_sha256(const CgRuntimeCtx* ctx, const char* role) {
+    if (ctx == NULL || ctx->rung == NULL) return NULL;
+    const CgRtRoleTable* rt = cg_rt_find_role(ctx->rung, role);
+    return (rt != NULL) ? rt->table_sha256 : NULL;
+}
+
+int32_t cg_runtime_clear_autotune_cache(CgRuntimeCtx* ctx) {
+    if (ctx == NULL) return -1;
+    if (ctx->mu_inited) pthread_mutex_lock(&ctx->cache_mu);
+    for (size_t i = 0; i < ctx->cache_len; ++i) {
+        free(ctx->cache[i].role);
+        free(ctx->cache[i].table_sha);
+        free(ctx->cache[i].shape_key);
+        free(ctx->cache[i].symbol);
+    }
+    free(ctx->cache);
+    ctx->cache = NULL;
+    ctx->cache_len = 0u;
+    ctx->cache_cap = 0u;
+    if (ctx->mu_inited) pthread_mutex_unlock(&ctx->cache_mu);
+    return 0;
+}
+
+int32_t cg_runtime_set_cached_winner_for_shape(
+    CgRuntimeCtx* ctx, const char* role, const char* table_sha256, const char* shape_key, const char* symbol
+) {
+    if (ctx == NULL || ctx->rung == NULL || role == NULL || table_sha256 == NULL || symbol == NULL) {
+        cg_rt_set_last_error(
+            "cg_runtime_set_cached_winner_for_shape: invalid NULL argument (role='%s', symbol='%s')",
+            role ? role : "(null)",
+            symbol ? symbol : "(null)"
+        );
+        return -1;
+    }
+    const CgRtRoleTable* rt = cg_rt_find_role(ctx->rung, role);
+    if (rt == NULL) {
+        cg_rt_set_last_error("cg_runtime_set_cached_winner_for_shape: unknown role '%s'", role);
+        return -1;
+    }
+    if (strcmp(rt->table_sha256, table_sha256) != 0) {
+        cg_rt_set_last_error("cg_runtime_set_cached_winner_for_shape: table_sha256 mismatch for role '%s'", role);
+        return -1;
+    }
+    if (cg_rt_find_var_idx(rt, symbol) < 0) {
+        cg_rt_set_last_error(
+            "cg_runtime_set_cached_winner_for_shape: unknown symbol '%s' for role '%s'", symbol, role
+        );
+        return -1;
+    }
+    const char* sk = (shape_key != NULL) ? shape_key : "";
+    if (ctx->mu_inited) pthread_mutex_lock(&ctx->cache_mu);
+    for (size_t i = 0; i < ctx->cache_len; ++i) {
+        if (strcmp(ctx->cache[i].role, role) == 0 && strcmp(ctx->cache[i].shape_key, sk) == 0) {
+            char* ns = cg_rt_strdup(symbol);
+            if (ns == NULL) {
+                if (ctx->mu_inited) pthread_mutex_unlock(&ctx->cache_mu);
+                cg_rt_set_last_error("cg_runtime_set_cached_winner_for_shape: out of memory updating role '%s'", role);
+                return -1;
+            }
+            free(ctx->cache[i].symbol);
+            ctx->cache[i].symbol = ns;
+            if (ctx->mu_inited) pthread_mutex_unlock(&ctx->cache_mu);
+            cg_rt_clear_last_error();
+            return 0;
+        }
+    }
+    if (ctx->cache_len == ctx->cache_cap) {
+        size_t ncap = (ctx->cache_cap == 0u) ? 16u : (ctx->cache_cap * 2u);
+        CgRtCacheEntry* nc = (CgRtCacheEntry*)realloc(ctx->cache, ncap * sizeof(*nc));
+        if (nc == NULL) {
+            if (ctx->mu_inited) pthread_mutex_unlock(&ctx->cache_mu);
+            cg_rt_set_last_error("cg_runtime_set_cached_winner_for_shape: out of memory growing cache");
+            return -1;
+        }
+        ctx->cache = nc;
+        ctx->cache_cap = ncap;
+    }
+    CgRtCacheEntry* e = &ctx->cache[ctx->cache_len];
+    e->role = cg_rt_strdup(role);
+    e->table_sha = cg_rt_strdup(table_sha256);
+    e->shape_key = cg_rt_strdup(sk);
+    e->symbol = cg_rt_strdup(symbol);
+    if (e->role == NULL || e->table_sha == NULL || e->shape_key == NULL || e->symbol == NULL) {
+        free(e->role); free(e->table_sha); free(e->shape_key); free(e->symbol);
+        if (ctx->mu_inited) pthread_mutex_unlock(&ctx->cache_mu);
+        cg_rt_set_last_error("cg_runtime_set_cached_winner_for_shape: out of memory allocating entry");
+        return -1;
+    }
+    ++ctx->cache_len;
+    if (ctx->mu_inited) pthread_mutex_unlock(&ctx->cache_mu);
+    cg_rt_clear_last_error();
+    return 0;
+}
+
+int32_t cg_runtime_load_autotune_cache(CgRuntimeCtx* ctx, const char* cache_json_path) {
+    if (ctx == NULL || ctx->rung == NULL || cache_json_path == NULL) {
+        cg_rt_set_last_error(
+            "cg_runtime_load_autotune_cache: invalid NULL argument (path='%s')",
+            cache_json_path ? cache_json_path : "(null)"
+        );
+        return -1;
+    }
+    FILE* fp = fopen(cache_json_path, "rb");
+    if (fp == NULL) {
+        cg_rt_set_last_error("cg_runtime_load_autotune_cache: failed to open '%s'", cache_json_path);
+        return -1;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        cg_rt_set_last_error("cg_runtime_load_autotune_cache: fseek failed for '%s'", cache_json_path);
+        return -1;
+    }
+    long sz = ftell(fp);
+    if (sz <= 0 || sz > 64L * 1024L * 1024L || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        cg_rt_set_last_error("cg_runtime_load_autotune_cache: invalid file size %ld for '%s'", sz, cache_json_path);
+        return -1;
+    }
+    char* buf = (char*)malloc((size_t)sz + 1u);
+    if (buf == NULL) {
+        fclose(fp);
+        cg_rt_set_last_error("cg_runtime_load_autotune_cache: out of memory reading '%s'", cache_json_path);
+        return -1;
+    }
+    size_t nr = fread(buf, 1u, (size_t)sz, fp);
+    fclose(fp);
+    buf[nr] = '\0';
+    const char* ep = strstr(buf, "\"entries\"");
+    if (strstr(buf, "cg_autotune_cache_v1") == NULL || ep == NULL) {
+        free(buf);
+        cg_rt_set_last_error("cg_runtime_load_autotune_cache: invalid cache schema in '%s'", cache_json_path);
+        return -1;
+    }
+    const char* cur = strchr(ep, '{');
+    if (cur == NULL) {
+        free(buf);
+        cg_rt_set_last_error("cg_runtime_load_autotune_cache: malformed entries object in '%s'", cache_json_path);
+        return -1;
+    }
+    /* Verify balanced braces on the entries object before parsing so truncated JSON fails closed. */
+    int entries_depth = 0, entries_in_str = 0;
+    const char* entries_end = NULL;
+    for (const char* scan = cur; *scan != '\0'; ++scan) {
+        if (*scan == '"' && (scan == cur || scan[-1] != '\\')) entries_in_str = !entries_in_str;
+        else if (!entries_in_str && *scan == '{') ++entries_depth;
+        else if (!entries_in_str && *scan == '}') {
+            --entries_depth;
+            if (entries_depth == 0) {
+                entries_end = scan;
+                break;
+            }
+        }
+    }
+    if (entries_end == NULL || entries_in_str != 0) {
+        free(buf);
+        cg_rt_set_last_error("cg_runtime_load_autotune_cache: truncated or unbalanced JSON in '%s'", cache_json_path);
+        return -1;
+    }
+    int32_t loaded = 0;
+    for (++cur; cur < entries_end; ) {
+        const char* ob = strchr(cur, '{');
+        if (ob == NULL || ob >= entries_end) break;
+        int depth = 0, in_str = 0;
+        const char* oe = ob;
+        for (; oe < entries_end; ++oe) {
+            if (*oe == '"' && (oe == ob || oe[-1] != '\\')) in_str = !in_str;
+            else if (!in_str && *oe == '{') ++depth;
+            else if (!in_str && *oe == '}') { --depth; if (depth == 0) break; }
+        }
+        if (depth != 0 || oe >= entries_end) {
+            free(buf);
+            cg_rt_set_last_error("cg_runtime_load_autotune_cache: truncated entry object in '%s'", cache_json_path);
+            return -1;
+        }
+        size_t olen = (size_t)(oe - ob + 1);
+        char vr[64], vrole[128], vsha[128], vsk[128], vsym[256];
+        if (cg_rt_json_extract_str(ob, olen, "rung", vr, sizeof(vr)) && strcmp(vr, ctx->rung->rung) == 0 &&
+            cg_rt_json_extract_str(ob, olen, "role", vrole, sizeof(vrole)) &&
+            cg_rt_json_extract_str(ob, olen, "table_sha256", vsha, sizeof(vsha)) &&
+            cg_rt_json_extract_str(ob, olen, "shape_key", vsk, sizeof(vsk)) &&
+            cg_rt_json_extract_str(ob, olen, "winner_symbol", vsym, sizeof(vsym)) &&
+            cg_runtime_set_cached_winner_for_shape(ctx, vrole, vsha, vsk, vsym) == 0) {
+            ++loaded;
+        }
+        cur = oe + 1;
+    }
+    free(buf);
+    cg_rt_clear_last_error();
+    return loaded;
+}
+
+static const char* cg_rt_m_regime_bucket(int32_t m_dim) {
+    if (m_dim <= 1) return "M1";
+    if (m_dim <= 16) return "M2_16";
+    if (m_dim <= 64) return "M17_64";
+    if (m_dim <= 256) return "M65_256";
+    return "M257P";
+}
+
+static int32_t cg_rt_cache_lookup(
+    const CgRuntimeCtx* ctx, const CgRtRoleTable* rt,
+    const char* role, const char* req_key, int is_wildcard
+) {
+    CgRuntimeCtx* mctx = (CgRuntimeCtx*)ctx;
+    int32_t found = -1;
+    if (mctx->mu_inited) pthread_mutex_lock(&mctx->cache_mu);
+    for (size_t i = 0; i < ctx->cache_len; ++i) {
+        const CgRtCacheEntry* e = &ctx->cache[i];
+        int sk_ok = is_wildcard
+            ? (e->shape_key[0] == '\0' || strcmp(e->shape_key, "*") == 0)
+            : (strcmp(e->shape_key, req_key) == 0);
+        if (sk_ok && strcmp(e->role, role) == 0 && strcmp(e->table_sha, rt->table_sha256) == 0) {
+            int32_t cvi = cg_rt_find_var_idx(rt, e->symbol);
+            if (cvi >= 0 && cg_rt_is_var_feasible(&ctx->prof, &rt->vars[cvi]) != 0) {
+                found = cvi;
+                break;
+            }
+        }
+    }
+    if (mctx->mu_inited) pthread_mutex_unlock(&mctx->cache_mu);
+    return found;
+}
+
+static int cg_rt_role_is_multi_regime(const CgRuntimeCtx* ctx, const CgRtRoleTable* rt) {
+    int have_ref = 0;
+    CgRtVariantDesc ref_v;
+    memset(&ref_v, 0, sizeof(ref_v));
+    for (int32_t idx = 0; idx < rt->var_count; ++idx) {
+        const CgRtVariantDesc* v = &rt->vars[idx];
+        if (cg_rt_is_var_feasible(&ctx->prof, v) == 0) continue;
+        if (!have_ref) {
+            ref_v = *v;
+            have_ref = 1;
+        } else if (v->min_m != ref_v.min_m || v->max_m != ref_v.max_m ||
+                   v->bm != ref_v.bm || v->bn != ref_v.bn || v->split_k != ref_v.split_k) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int32_t cg_runtime_select_variant(
+    const CgRuntimeCtx* ctx, const char* role,
+    int32_t m_dim, int32_t n_dim, int32_t k_dim, const char** out_symbol
+) {
+    if (ctx == NULL || ctx->rung == NULL || role == NULL || out_symbol == NULL) {
+        cg_rt_set_last_error(
+            "cg_runtime_select_variant: invalid NULL argument (role='%s')",
+            role ? role : "(null)"
+        );
+        return -1;
+    }
+    *out_symbol = NULL;
+    const CgRtRoleTable* rt = cg_rt_find_role(ctx->rung, role);
+    if (rt == NULL || rt->var_count <= 0) {
+        cg_rt_set_last_error(
+            "cg_runtime_select_variant: role '%s' not found or empty in rung '%s'",
+            role,
+            ctx->rung->rung ? ctx->rung->rung : "(null)"
+        );
+        return -1;
+    }
+    char req_sk[96];
+    char req_bk[64];
+    snprintf(req_sk, sizeof(req_sk), "M%d_N%d_K%d_SM%d", m_dim, n_dim, k_dim, ctx->prof.sm_count);
+    snprintf(req_bk, sizeof(req_bk), "B_%s_SM%d", cg_rt_m_regime_bucket(m_dim), ctx->prof.sm_count);
+    int32_t hit = cg_rt_cache_lookup(ctx, rt, role, req_sk, 0);
+    if (hit < 0) hit = cg_rt_cache_lookup(ctx, rt, role, req_bk, 0);
+    if (hit >= 0) {
+        *out_symbol = rt->vars[hit].symbol;
+        cg_rt_clear_last_error();
+        return hit;
+    }
+    int multi_regime = cg_rt_role_is_multi_regime(ctx, rt);
+    if (!multi_regime) {
+        hit = cg_rt_cache_lookup(ctx, rt, role, NULL, 1);
+        if (hit >= 0) {
+            *out_symbol = rt->vars[hit].symbol;
+            cg_rt_clear_last_error();
+            return hit;
+        }
+    }
+    int32_t best_idx = -1, best_in_range = -1, best_split_match = -1, best_spec = INT_MIN, best_min_blk = -1;
+    for (int32_t idx = 0; idx < rt->var_count; ++idx) {
+        const CgRtVariantDesc* v = &rt->vars[idx];
+        if (cg_rt_is_var_feasible(&ctx->prof, v) == 0) continue;
+        int32_t bm = (v->bm >= 1) ? v->bm : 64;
+        int32_t bn = (v->bn >= 1) ? v->bn : 64;
+        int32_t eff_m = (m_dim >= 1) ? m_dim : 1;
+        int32_t eff_n = (n_dim >= 1) ? n_dim : 1;
+        int64_t g0 = (int64_t)((eff_m + bm - 1) / bm) * (int64_t)((eff_n + bn - 1) / bn);
+        int32_t min_blk = (v->min_blocks_per_sm >= 1) ? v->min_blocks_per_sm : 1;
+        int64_t sm_slots = (int64_t)((ctx->prof.sm_count >= 1) ? ctx->prof.sm_count : 1) * (int64_t)min_blk;
+        int sm_starved = (g0 < sm_slots) && (k_dim >= 256);
+        int32_t split_match = ((v->split_k > 1) == sm_starved) ? 1 : 0;
+        int32_t min_m = (v->min_m >= 1) ? v->min_m : 1;
+        int32_t in_range = (m_dim >= min_m && (v->max_m == 0 || m_dim <= v->max_m)) ? 1 : 0;
+        int32_t diff = (m_dim >= min_m) ? (m_dim - min_m) : (min_m - m_dim);
+        int32_t spec = in_range ? min_m : -diff;
+        cg_variant_rank_update(
+            idx, in_range, split_match, spec, min_blk,
+            &best_idx, &best_in_range, &best_split_match, &best_spec, &best_min_blk
+        );
+    }
+    if (best_idx < 0) {
+        best_idx = cg_rt_cache_lookup(ctx, rt, role, NULL, 1);
+    }
+    if (best_idx < 0) {
+        cg_rt_set_last_error(
+            "cg_runtime_select_variant: no feasible variant for role '%s' (M=%d, N=%d, K=%d) on rung '%s'",
+            role, (int)m_dim, (int)n_dim, (int)k_dim,
+            ctx->rung->rung ? ctx->rung->rung : "(null)"
+        );
+        return -1;
+    }
+    *out_symbol = rt->vars[best_idx].symbol;
+    cg_rt_clear_last_error();
+    return best_idx;
+}
+
+int32_t cg_runtime_launch_role(
+    const CgRuntimeCtx* ctx, const char* role, const char* symbol,
+    uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+    uint32_t dyn_smem_bytes, void* stream, void** kernel_params
+) {
+    if (ctx == NULL || ctx->rung == NULL || role == NULL || symbol == NULL) {
+        cg_rt_set_last_error(
+            "cg_runtime_launch_role: invalid NULL argument (role='%s', symbol='%s')",
+            role ? role : "(null)",
+            symbol ? symbol : "(null)"
+        );
+        return -1;
+    }
+    if (grid_x == 0u || grid_y == 0u || grid_z == 0u) {
+        cg_rt_set_last_error(
+            "cg_runtime_launch_role: zero grid dimension (%u,%u,%u) for role '%s' symbol '%s'",
+            grid_x, grid_y, grid_z, role, symbol
+        );
+        return -1;
+    }
+    if (cg_runtime_role_owns_symbol(ctx, role, symbol) != 1) {
+        cg_rt_set_last_error("cg_runtime_launch_role: role '%s' does not own symbol '%s'", role, symbol);
+        return -1;
+    }
+    int32_t sidx = cg_rt_find_sym_idx(ctx->rung, symbol);
+    if (sidx < 0) {
+        cg_rt_set_last_error(
+            "cg_runtime_launch_role: symbol '%s' not found in rung '%s'",
+            symbol,
+            ctx->rung->rung ? ctx->rung->rung : "(null)"
+        );
+        return -1;
+    }
+    const CgRtSymEntry* se = &ctx->rung->syms[sidx];
+    if (se->threads <= 0) {
+        cg_rt_set_last_error(
+            "cg_runtime_launch_role: invalid threads=%d for symbol '%s'", (int)se->threads, symbol
+        );
+        return -1;
+    }
+    if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) {
+        cg_rt_set_last_error("cg_runtime_launch_role: cuCtxPushCurrent failed for symbol '%s'", symbol);
+        return -1;
+    }
+    CUresult rc = CG_CU_SUCCESS;
+    if (dyn_smem_bytes > 0u) {
+        if (dyn_smem_bytes > (uint32_t)INT_MAX) {
+            rc = -1;
+            cg_rt_set_last_error(
+                "cg_runtime_launch_role: dyn_smem_bytes=%u exceeds INT_MAX for symbol '%s'",
+                dyn_smem_bytes, symbol
+            );
+        } else if (ctx->func_max_dyn_smem == NULL ||
+                   (int32_t)dyn_smem_bytes > __atomic_load_n(&ctx->func_max_dyn_smem[sidx], __ATOMIC_ACQUIRE)) {
+            CgRuntimeCtx* mctx = (CgRuntimeCtx*)ctx;
+            if (mctx->mu_inited) pthread_mutex_lock(&mctx->attr_mu);
+            if (ctx->func_max_dyn_smem == NULL || (int32_t)dyn_smem_bytes > ctx->func_max_dyn_smem[sidx]) {
+                rc = ctx->cu.cuFuncSetAttribute(ctx->funcs[sidx], CG_CU_FUNC_ATTR_MAX_DYNAMIC_SHARED, (int)dyn_smem_bytes);
+                if (rc == CG_CU_SUCCESS && ctx->func_max_dyn_smem != NULL) {
+                    __atomic_store_n(&ctx->func_max_dyn_smem[sidx], (int32_t)dyn_smem_bytes, __ATOMIC_RELEASE);
+                }
+            }
+            if (mctx->mu_inited) pthread_mutex_unlock(&mctx->attr_mu);
+        }
+    }
+    if (rc == CG_CU_SUCCESS) {
+        rc = ctx->cu.cuLaunchKernel(
+            ctx->funcs[sidx], grid_x, grid_y, grid_z,
+            (unsigned int)se->threads, 1u, 1u,
+            dyn_smem_bytes, (CUstream)stream, kernel_params, NULL
+        );
+    }
+    CUcontext popped = NULL;
+    ctx->cu.cuCtxPopCurrent(&popped);
+    if (rc == CG_CU_SUCCESS) {
+        cg_rt_clear_last_error();
+    } else if (dyn_smem_bytes <= (uint32_t)INT_MAX) {
+        cg_rt_set_last_error(
+            "cg_runtime_launch_role: CUDA launch failed (rc=%d) for role '%s' symbol '%s'",
+            (int)rc, role, symbol
+        );
+    }
+    return (int32_t)rc;
+}
+
+int32_t cg_runtime_alloc(CgRuntimeCtx* ctx, uint64_t bytes, uint64_t* out_dev_ptr) {
+    if (ctx == NULL || out_dev_ptr == NULL) return -1;
+    *out_dev_ptr = 0u;
+    if (bytes == 0u) return -1;
+    if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) return -1;
+    CUdeviceptr dp = 0u;
+    CUresult rc = ctx->cu.cuMemAlloc(&dp, (size_t)bytes);
+    CUcontext popped = NULL;
+    ctx->cu.cuCtxPopCurrent(&popped);
+    if (rc != CG_CU_SUCCESS) return (int32_t)rc;
+    *out_dev_ptr = (uint64_t)dp;
+    return 0;
+}
+
+int32_t cg_runtime_free(CgRuntimeCtx* ctx, uint64_t dev_ptr) {
+    if (ctx == NULL) return -1;
+    if (dev_ptr == 0u) return 0;
+    if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) return -1;
+    CUresult rc = ctx->cu.cuMemFree((CUdeviceptr)dev_ptr);
+    CUcontext popped = NULL;
+    ctx->cu.cuCtxPopCurrent(&popped);
+    return (int32_t)rc;
+}
+
+static int32_t cg_rt_finish_aux_stream_op(CgRuntimeCtx* ctx, CUresult rc) {
+    if (rc == CG_CU_SUCCESS) rc = ctx->cu.cuStreamSynchronize(ctx->aux_stream);
+    CUcontext popped = NULL;
+    ctx->cu.cuCtxPopCurrent(&popped);
+    return (int32_t)rc;
+}
+
+int32_t cg_runtime_memcpy_h2d(CgRuntimeCtx* ctx, uint64_t dst_dev, const void* src_host, uint64_t bytes) {
+    if (ctx == NULL || (bytes > 0u && (dst_dev == 0u || src_host == NULL))) return -1;
+    if (bytes == 0u) return 0;
+    if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) return -1;
+    return cg_rt_finish_aux_stream_op(ctx, ctx->cu.cuMemcpyHtoDAsync((CUdeviceptr)dst_dev, src_host, (size_t)bytes, ctx->aux_stream));
+}
+
+int32_t cg_runtime_memcpy_d2h(CgRuntimeCtx* ctx, void* dst_host, uint64_t src_dev, uint64_t bytes) {
+    if (ctx == NULL || (bytes > 0u && (dst_host == NULL || src_dev == 0u))) return -1;
+    if (bytes == 0u) return 0;
+    if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) return -1;
+    return cg_rt_finish_aux_stream_op(ctx, ctx->cu.cuMemcpyDtoHAsync(dst_host, (CUdeviceptr)src_dev, (size_t)bytes, ctx->aux_stream));
+}
+
+int32_t cg_runtime_memset_zero(CgRuntimeCtx* ctx, uint64_t dst_dev, uint64_t bytes) {
+    if (ctx == NULL || (bytes > 0u && dst_dev == 0u)) return -1;
+    if (bytes == 0u) return 0;
+    if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) return -1;
+    return cg_rt_finish_aux_stream_op(ctx, ctx->cu.cuMemsetD8Async((CUdeviceptr)dst_dev, 0u, (size_t)bytes, ctx->aux_stream));
+}
+
+int32_t cg_runtime_stream_create(CgRuntimeCtx* ctx, void** out_stream) {
+    if (ctx == NULL || out_stream == NULL) return -1;
+    *out_stream = NULL;
+    if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) return -1;
+    CUstream st = NULL;
+    CUresult rc = ctx->cu.cuStreamCreate(&st, CG_CU_STREAM_NON_BLOCKING);
+    CUcontext popped = NULL;
+    ctx->cu.cuCtxPopCurrent(&popped);
+    if (rc != CG_CU_SUCCESS || st == NULL) return (rc != CG_CU_SUCCESS) ? (int32_t)rc : -1;
+    *out_stream = (void*)st;
+    return 0;
+}
+
+int32_t cg_runtime_stream_destroy(CgRuntimeCtx* ctx, void* stream) {
+    if (ctx == NULL) return -1;
+    if (stream == NULL) return 0;
+    if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) return -1;
+    CUresult rc = ctx->cu.cuStreamDestroy((CUstream)stream);
+    CUcontext popped = NULL;
+    ctx->cu.cuCtxPopCurrent(&popped);
+    return (int32_t)rc;
+}
+
+int32_t cg_runtime_memcpy_h2d_async(
+    CgRuntimeCtx* ctx, uint64_t dst_dev, const void* src_host, uint64_t bytes, void* stream
+) {
+    if (ctx == NULL || (bytes > 0u && (dst_dev == 0u || src_host == NULL))) return -1;
+    if (bytes == 0u) return 0;
+    if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) return -1;
+    CUresult rc = ctx->cu.cuMemcpyHtoDAsync((CUdeviceptr)dst_dev, src_host, (size_t)bytes, (CUstream)stream);
+    CUcontext popped = NULL;
+    ctx->cu.cuCtxPopCurrent(&popped);
+    return (int32_t)rc;
+}
+
+int32_t cg_runtime_memcpy_d2h_async(
+    CgRuntimeCtx* ctx, void* dst_host, uint64_t src_dev, uint64_t bytes, void* stream
+) {
+    if (ctx == NULL || (bytes > 0u && (dst_host == NULL || src_dev == 0u))) return -1;
+    if (bytes == 0u) return 0;
+    if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) return -1;
+    CUresult rc = ctx->cu.cuMemcpyDtoHAsync(dst_host, (CUdeviceptr)src_dev, (size_t)bytes, (CUstream)stream);
+    CUcontext popped = NULL;
+    ctx->cu.cuCtxPopCurrent(&popped);
+    return (int32_t)rc;
+}
+
+int32_t cg_runtime_memset_zero_async(CgRuntimeCtx* ctx, uint64_t dst_dev, uint64_t bytes, void* stream) {
+    if (ctx == NULL || (bytes > 0u && dst_dev == 0u)) return -1;
+    if (bytes == 0u) return 0;
+    if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) return -1;
+    CUresult rc = ctx->cu.cuMemsetD8Async((CUdeviceptr)dst_dev, 0u, (size_t)bytes, (CUstream)stream);
+    CUcontext popped = NULL;
+    ctx->cu.cuCtxPopCurrent(&popped);
+    return (int32_t)rc;
+}
+
+int32_t cg_runtime_stream_sync(CgRuntimeCtx* ctx, void* stream) {
+    if (ctx == NULL) return -1;
+    if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) return -1;
+    CUresult rc = (stream != NULL) ? ctx->cu.cuStreamSynchronize((CUstream)stream) : ctx->cu.cuCtxSynchronize();
+    CUcontext popped = NULL;
+    ctx->cu.cuCtxPopCurrent(&popped);
+    return (int32_t)rc;
+}
+
+int32_t cg_runtime_graph_begin_capture(CgRuntimeCtx* ctx, void* stream) {
+    if (ctx == NULL || stream == NULL) return -1;
+    if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) return -1;
+    CUresult rc = ctx->cu.cuStreamBeginCapture((CUstream)stream, (unsigned int)CG_CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+    CUcontext popped = NULL;
+    ctx->cu.cuCtxPopCurrent(&popped);
+    return (int32_t)rc;
+}
+
+static int32_t cg_rt_finalize_graph_exec(
+    CgRuntimeCtx* ctx, CUgraph graph, CUresult rc, CUgraphExec gexec, CgGraphExec** out_exec
+) {
+    if (graph != NULL) {
+        (void)ctx->cu.cuGraphDestroy(graph);
+    }
+    CUcontext popped = NULL;
+    ctx->cu.cuCtxPopCurrent(&popped);
+    if (rc != CG_CU_SUCCESS || gexec == NULL) return (rc != CG_CU_SUCCESS) ? (int32_t)rc : -1;
+    CgGraphExec* out = (CgGraphExec*)malloc(sizeof(*out));
+    if (out == NULL) {
+        if (ctx->cu.cuCtxPushCurrent(ctx->pctx) == CG_CU_SUCCESS) {
+            (void)ctx->cu.cuGraphExecDestroy(gexec);
+            CUcontext pop2 = NULL;
+            ctx->cu.cuCtxPopCurrent(&pop2);
+        }
+        return -1;
+    }
+    out->handle = gexec;
+    *out_exec = out;
+    return 0;
+}
+
+int32_t cg_runtime_graph_end_capture(CgRuntimeCtx* ctx, void* stream, CgGraphExec** out_exec) {
+    if (ctx == NULL || stream == NULL || out_exec == NULL) return -1;
+    *out_exec = NULL;
+    if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) return -1;
+    CUgraph graph = NULL;
+    CUresult rc = ctx->cu.cuStreamEndCapture((CUstream)stream, &graph);
+    if (rc != CG_CU_SUCCESS || graph == NULL) {
+        return cg_rt_finalize_graph_exec(ctx, NULL, rc, NULL, out_exec);
+    }
+    CUgraphExec gexec = NULL;
+    rc = ctx->cu.cuGraphInstantiateWithFlags(&gexec, graph, 0ULL);
+    return cg_rt_finalize_graph_exec(ctx, graph, rc, gexec, out_exec);
+}
+
+int32_t cg_runtime_graph_end_capture_raw(CgRuntimeCtx* ctx, void* stream, CgGraph** out_graph) {
+    if (out_graph != NULL) *out_graph = NULL;
+    if (ctx == NULL || stream == NULL || out_graph == NULL) return -1;
+    if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) return -1;
+    CUgraph graph = NULL;
+    CUresult rc = ctx->cu.cuStreamEndCapture((CUstream)stream, &graph);
+    CUcontext popped = NULL;
+    ctx->cu.cuCtxPopCurrent(&popped);
+    if (rc != CG_CU_SUCCESS || graph == NULL) return (rc != CG_CU_SUCCESS) ? (int32_t)rc : -1;
+    CgGraph* out = (CgGraph*)malloc(sizeof(*out));
+    if (out == NULL) {
+        if (ctx->cu.cuCtxPushCurrent(ctx->pctx) == CG_CU_SUCCESS) {
+            (void)ctx->cu.cuGraphDestroy(graph);
+            CUcontext pop2 = NULL;
+            ctx->cu.cuCtxPopCurrent(&pop2);
+        }
+        return -1;
+    }
+    out->handle = graph;
+    *out_graph = out;
+    return 0;
+}
+
+int32_t cg_runtime_graph_raw_destroy(CgRuntimeCtx* ctx, CgGraph* graph) {
+    if (ctx == NULL) return -1;
+    if (graph == NULL) return 0;
+    CUresult rc = CG_CU_SUCCESS;
+    if (graph->handle != NULL) {
+        if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) return -1;
+        rc = ctx->cu.cuGraphDestroy(graph->handle);
+        CUcontext popped = NULL;
+        ctx->cu.cuCtxPopCurrent(&popped);
+        graph->handle = NULL;
+    }
+    free(graph);
+    return (int32_t)rc;
+}
+
+int32_t cg_runtime_graph_instantiate(CgRuntimeCtx* ctx, const CgGraph* graph, CgGraphExec** out_exec) {
+    if (out_exec != NULL) *out_exec = NULL;
+    if (ctx == NULL || graph == NULL || graph->handle == NULL || out_exec == NULL) return -1;
+    if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) return -1;
+    CUgraphExec gexec = NULL;
+    CUresult rc = ctx->cu.cuGraphInstantiateWithFlags(&gexec, graph->handle, 0ULL);
+    return cg_rt_finalize_graph_exec(ctx, NULL, rc, gexec, out_exec);
+}
+
+int32_t cg_runtime_graph_update_from_capture(
+    CgRuntimeCtx* ctx, CgGraphExec* exec, void* stream, int32_t* out_reinstantiated
+) {
+    if (out_reinstantiated != NULL) *out_reinstantiated = 0;
+    if (ctx == NULL || exec == NULL || exec->handle == NULL ||
+        stream == NULL || out_reinstantiated == NULL) {
+        return -1;
+    }
+    if (ctx->cu.cuGraphExecUpdateV2 == NULL && ctx->cu.cuGraphExecUpdateV1 == NULL) return -1;
+    if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) return -1;
+    CUgraph graph = NULL;
+    CUresult rc = ctx->cu.cuStreamEndCapture((CUstream)stream, &graph);
+    if (rc != CG_CU_SUCCESS || graph == NULL) {
+        CUcontext popped = NULL;
+        ctx->cu.cuCtxPopCurrent(&popped);
+        return (rc != CG_CU_SUCCESS) ? (int32_t)rc : -1;
+    }
+    int update_res = (int)CG_CU_GRAPH_EXEC_UPDATE_SUCCESS;
+    if (ctx->cu.cuGraphExecUpdateV2 != NULL) {
+        CgCuGraphExecUpdateResultInfo info;
+        memset(&info, 0, sizeof(info));
+        rc = ctx->cu.cuGraphExecUpdateV2(exec->handle, graph, &info);
+        update_res = info.result;
+    } else {
+        CUgraphNode err_node = NULL;
+        rc = ctx->cu.cuGraphExecUpdateV1(exec->handle, graph, &err_node, &update_res);
+    }
+    (void)ctx->cu.cuGraphDestroy(graph);
+    CUcontext popped = NULL;
+    ctx->cu.cuCtxPopCurrent(&popped);
+    if (rc == CG_CU_SUCCESS && update_res == (int)CG_CU_GRAPH_EXEC_UPDATE_SUCCESS) {
+        *out_reinstantiated = 0;
+        return 0;
+    }
+    if (rc == (CUresult)CG_CU_ERROR_GRAPH_EXEC_UPDATE_FAILURE ||
+        (rc == CG_CU_SUCCESS && update_res != (int)CG_CU_GRAPH_EXEC_UPDATE_SUCCESS)) {
+        return -2;
+    }
+    return (int32_t)rc;
+}
+
+int32_t cg_runtime_graph_launch(const CgRuntimeCtx* ctx, const CgGraphExec* exec, void* stream) {
+    if (ctx == NULL || exec == NULL || exec->handle == NULL) return -1;
+    if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) return -1;
+    CUresult rc = ctx->cu.cuGraphLaunch(exec->handle, (CUstream)stream);
+    CUcontext popped = NULL;
+    ctx->cu.cuCtxPopCurrent(&popped);
+    return (int32_t)rc;
+}
+
+int32_t cg_runtime_graph_destroy(CgRuntimeCtx* ctx, CgGraphExec* exec) {
+    if (ctx == NULL) return -1;
+    if (exec == NULL) return 0;
+    CUresult rc = CG_CU_SUCCESS;
+    if (exec->handle != NULL) {
+        if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) return -1;
+        rc = ctx->cu.cuGraphExecDestroy(exec->handle);
+        CUcontext popped = NULL;
+        ctx->cu.cuCtxPopCurrent(&popped);
+        exec->handle = NULL;
+    }
+    free(exec);
+    return (int32_t)rc;
+}
+
+int32_t cg_runtime_supports_graph_conditionals(const CgRuntimeCtx* ctx) {
+    if (ctx == NULL || ctx->rung == NULL) return 0;
+    int32_t sm_num = ctx->prof.sm_major * 10 + ctx->prof.sm_minor;
+    int has_add = (ctx->cu.cuGraphAddNodeV2 != NULL || ctx->cu.cuGraphAddNodeV1 != NULL);
+    return (ctx->cu.cuGraphCreate != NULL &&
+            ctx->cu.cuGraphConditionalHandleCreate != NULL &&
+            has_add &&
+            ctx->cu.cuGraphAddKernelNode != NULL &&
+            sm_num >= 70) ? 1 : 0;
+}
+
+static CUresult cg_rt_create_while_body(
+    CgRuntimeCtx* ctx, uint32_t default_launch_value,
+    CUgraph* out_root, CUgraph* out_body, CUgraphConditionalHandle* out_handle
+) {
+    CUgraph root_graph = NULL;
+    CUgraph body_graph = NULL;
+    CUgraphNode cond_node = NULL;
+    CUgraphConditionalHandle cond_handle = 0ULL;
+    CUresult rc = ctx->cu.cuGraphCreate(&root_graph, 0u);
+    if (rc == CG_CU_SUCCESS && root_graph != NULL) {
+        rc = ctx->cu.cuGraphConditionalHandleCreate(
+            &cond_handle, root_graph, ctx->pctx,
+            default_launch_value, (unsigned int)CG_CU_GRAPH_COND_ASSIGN_DEFAULT
+        );
+    }
+    if (rc == CG_CU_SUCCESS) {
+        CgCuGraphNodeParams np;
+        memset(&np, 0, sizeof(np));
+        np.type = (int)CG_CU_GRAPH_NODE_TYPE_CONDITIONAL;
+        np.conditional.handle = cond_handle;
+        np.conditional.type = (int)CG_CU_GRAPH_COND_TYPE_WHILE;
+        np.conditional.size = 1u;
+        np.conditional.ctx = ctx->pctx;
+        if (ctx->cu.cuGraphAddNodeV2 != NULL) {
+            rc = ctx->cu.cuGraphAddNodeV2(&cond_node, root_graph, NULL, NULL, 0u, &np);
+        } else {
+            rc = ctx->cu.cuGraphAddNodeV1(&cond_node, root_graph, NULL, 0u, &np);
+        }
+        if (rc == CG_CU_SUCCESS) {
+            body_graph = (np.conditional.phGraph_out != NULL) ? np.conditional.phGraph_out[0] : NULL;
+            if (body_graph == NULL) rc = -1;
+        }
+    }
+    *out_root = root_graph;
+    *out_body = body_graph;
+    *out_handle = cond_handle;
+    return rc;
+}
+
+static CUresult cg_rt_append_while_ctrl_and_instantiate(
+    CgRuntimeCtx* ctx, CUgraph root_graph, CUgraph body_graph,
+    const CUgraphNode* dep_node, CUgraphConditionalHandle cond_handle,
+    int32_t ctrl_idx, const CgRtSymEntry* ctrl_se,
+    void** ctrl_params, int32_t ctrl_handle_idx,
+    CUgraphExec* out_gexec
+) {
+    void* saved_ctrl_arg = ctrl_params[ctrl_handle_idx];
+    ctrl_params[ctrl_handle_idx] = &cond_handle;
+    CgCuKernelNodeParams ctrl_kp;
+    memset(&ctrl_kp, 0, sizeof(ctrl_kp));
+    ctrl_kp.func = ctx->funcs[ctrl_idx];
+    ctrl_kp.gridDimX = 1u; ctrl_kp.gridDimY = 1u; ctrl_kp.gridDimZ = 1u;
+    ctrl_kp.blockDimX = (unsigned int)ctrl_se->threads;
+    ctrl_kp.blockDimY = 1u; ctrl_kp.blockDimZ = 1u;
+    ctrl_kp.sharedMemBytes = 0u;
+    ctrl_kp.kernelParams = ctrl_params;
+    CUgraphNode ctrl_node = NULL;
+    CUresult rc = ctx->cu.cuGraphAddKernelNode(&ctrl_node, body_graph, dep_node, 1u, &ctrl_kp);
+    ctrl_params[ctrl_handle_idx] = saved_ctrl_arg;
+    if (rc == CG_CU_SUCCESS && root_graph != NULL) {
+        rc = ctx->cu.cuGraphInstantiateWithFlags(out_gexec, root_graph, 0ULL);
+    }
+    return rc;
+}
+
+int32_t cg_runtime_graph_while_build(
+    CgRuntimeCtx* ctx,
+    const char* step_role,
+    const char* step_sym,
+    void** step_params,
+    const char* ctrl_role,
+    const char* ctrl_sym,
+    void** ctrl_params,
+    int32_t ctrl_handle_idx,
+    uint32_t default_launch_value,
+    CgGraphExec** out_exec
+) {
+    if (out_exec != NULL) *out_exec = NULL;
+    if (ctx == NULL || ctx->rung == NULL || step_role == NULL || step_sym == NULL ||
+        ctrl_role == NULL || ctrl_sym == NULL || ctrl_params == NULL ||
+        ctrl_handle_idx < 0 || out_exec == NULL) {
+        return -1;
+    }
+    if (cg_runtime_supports_graph_conditionals(ctx) != 1) return -1;
+    if (cg_runtime_role_owns_symbol(ctx, step_role, step_sym) != 1) return -1;
+    if (cg_runtime_role_owns_symbol(ctx, ctrl_role, ctrl_sym) != 1) return -1;
+    int32_t step_idx = cg_rt_find_sym_idx(ctx->rung, step_sym);
+    int32_t ctrl_idx = cg_rt_find_sym_idx(ctx->rung, ctrl_sym);
+    if (step_idx < 0 || ctrl_idx < 0) return -1;
+    const CgRtSymEntry* step_se = &ctx->rung->syms[step_idx];
+    const CgRtSymEntry* ctrl_se = &ctx->rung->syms[ctrl_idx];
+    if (step_se->threads <= 0 || ctrl_se->threads <= 0) return -1;
+
+    if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) return -1;
+    CUgraph root_graph = NULL;
+    CUgraph body_graph = NULL;
+    CUgraphNode step_node = NULL;
+    CUgraphConditionalHandle cond_handle = 0ULL;
+    CUgraphExec gexec = NULL;
+    CUresult rc = cg_rt_create_while_body(ctx, default_launch_value, &root_graph, &body_graph, &cond_handle);
+    if (rc == CG_CU_SUCCESS && body_graph != NULL) {
+        CgCuKernelNodeParams step_kp;
+        memset(&step_kp, 0, sizeof(step_kp));
+        step_kp.func = ctx->funcs[step_idx];
+        step_kp.gridDimX = 1u; step_kp.gridDimY = 1u; step_kp.gridDimZ = 1u;
+        step_kp.blockDimX = (unsigned int)step_se->threads;
+        step_kp.blockDimY = 1u; step_kp.blockDimZ = 1u;
+        step_kp.sharedMemBytes = 0u;
+        step_kp.kernelParams = step_params;
+        rc = ctx->cu.cuGraphAddKernelNode(&step_node, body_graph, NULL, 0u, &step_kp);
+    }
+    if (rc == CG_CU_SUCCESS && body_graph != NULL) {
+        rc = cg_rt_append_while_ctrl_and_instantiate(
+            ctx, root_graph, body_graph, &step_node, cond_handle,
+            ctrl_idx, ctrl_se, ctrl_params, ctrl_handle_idx, &gexec
+        );
+    }
+    return cg_rt_finalize_graph_exec(ctx, root_graph, rc, gexec, out_exec);
+}
+
+int32_t cg_runtime_graph_while_build_subgraph(
+    CgRuntimeCtx* ctx,
+    const CgGraph* body_subgraph,
+    const char* ctrl_role,
+    const char* ctrl_sym,
+    void** ctrl_params,
+    int32_t ctrl_handle_idx,
+    uint32_t default_launch_value,
+    CgGraphExec** out_exec
+) {
+    if (out_exec != NULL) *out_exec = NULL;
+    if (ctx == NULL || ctx->rung == NULL || body_subgraph == NULL || body_subgraph->handle == NULL ||
+        ctrl_role == NULL || ctrl_sym == NULL || ctrl_params == NULL ||
+        ctrl_handle_idx < 0 || out_exec == NULL) {
+        return -1;
+    }
+    if (cg_runtime_supports_graph_conditionals(ctx) != 1) return -1;
+    if (ctx->cu.cuGraphAddChildGraphNode == NULL) return -1;
+    if (cg_runtime_role_owns_symbol(ctx, ctrl_role, ctrl_sym) != 1) return -1;
+    int32_t ctrl_idx = cg_rt_find_sym_idx(ctx->rung, ctrl_sym);
+    if (ctrl_idx < 0) return -1;
+    const CgRtSymEntry* ctrl_se = &ctx->rung->syms[ctrl_idx];
+    if (ctrl_se->threads <= 0) return -1;
+
+    if (ctx->cu.cuCtxPushCurrent(ctx->pctx) != CG_CU_SUCCESS) return -1;
+    CUgraph root_graph = NULL;
+    CUgraph body_graph = NULL;
+    CUgraphNode child_node = NULL;
+    CUgraphConditionalHandle cond_handle = 0ULL;
+    CUgraphExec gexec = NULL;
+    CUresult rc = cg_rt_create_while_body(ctx, default_launch_value, &root_graph, &body_graph, &cond_handle);
+    if (rc == CG_CU_SUCCESS && body_graph != NULL) {
+        rc = ctx->cu.cuGraphAddChildGraphNode(&child_node, body_graph, NULL, 0u, body_subgraph->handle);
+    }
+    if (rc == CG_CU_SUCCESS && body_graph != NULL) {
+        rc = cg_rt_append_while_ctrl_and_instantiate(
+            ctx, root_graph, body_graph, &child_node, cond_handle,
+            ctrl_idx, ctrl_se, ctrl_params, ctrl_handle_idx, &gexec
+        );
+    }
+    return cg_rt_finalize_graph_exec(ctx, root_graph, rc, gexec, out_exec);
+}
+
+void cg_runtime_close(CgRuntimeCtx* ctx) {
+    if (ctx == NULL) return;
+    cg_runtime_clear_autotune_cache(ctx);
+    if (ctx->pctx != NULL && ctx->cu.cuCtxPushCurrent != NULL && ctx->cu.cuCtxPopCurrent != NULL) {
+        if (ctx->cu.cuCtxPushCurrent(ctx->pctx) == CG_CU_SUCCESS) {
+            if (ctx->aux_stream != NULL && ctx->cu.cuStreamDestroy != NULL) {
+                (void)ctx->cu.cuStreamDestroy(ctx->aux_stream);
+                ctx->aux_stream = NULL;
+            }
+            if (ctx->mods != NULL && ctx->cu.cuModuleUnload != NULL) {
+                for (int32_t m = 0; m < ctx->mod_count; ++m) {
+                    if (ctx->mods[m] != NULL) ctx->cu.cuModuleUnload(ctx->mods[m]);
+                }
+            }
+            CUcontext popped = NULL;
+            ctx->cu.cuCtxPopCurrent(&popped);
+        }
+    }
+    if (ctx->pctx != NULL && ctx->cu.cuDevicePrimaryCtxRelease != NULL) {
+        ctx->cu.cuDevicePrimaryCtxRelease(ctx->dev);
+    }
+    free(ctx->mods);
+    free(ctx->funcs);
+    free(ctx->func_max_dyn_smem);
+    if (ctx->mu_inited) {
+        pthread_mutex_destroy(&ctx->cache_mu);
+        pthread_mutex_destroy(&ctx->attr_mu);
+        ctx->mu_inited = 0;
+    }
+    if (ctx->cuda_dl != NULL) dlclose(ctx->cuda_dl);
+    free(ctx);
+}

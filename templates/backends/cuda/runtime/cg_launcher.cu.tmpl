@@ -1,0 +1,332 @@
+// Auto-generated pure `extern "C"` CUDA bundle launcher & LiveGpuProfile probe.
+// Zero SKU hardcodes; resolves active rung symbols generated in `common/dispatch.hpp`.
+#include "cg_bundle_api.h"
+#include "dispatch.hpp"
+
+#include <cuda_runtime_api.h>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace {
+
+#ifdef CG_TARGET_RUNG_R1_TURING
+__global__ void k_r1_probe_imma8816(int32_t* out_ok) {
+    int32_t d0 = 0, d1 = 0;
+    uint32_t a = 0x01010101u, b = 0x01010101u;
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};" : "+r"(d0), "+r"(d1) : "r"(a), "r"(b));
+    if (threadIdx.x == 0) *out_ok = (d0 == 16 && d1 == 16) ? 1 : 0;
+}
+#endif
+
+inline int32_t cg_probe_live_tensor_cores(int32_t device_id, int32_t sm_num) {
+    if (sm_num == 70 || sm_num >= 80) return 1;
+    if (sm_num != 75) return 0;
+#ifdef CG_TARGET_RUNG_R1_TURING
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+    if (cudaSetDevice(device_id) != cudaSuccess) return 0;
+    int32_t* d_ok = nullptr;
+    cudaStream_t probe_st = nullptr;
+    if (cudaStreamCreateWithFlags(&probe_st, cudaStreamNonBlocking) != cudaSuccess) { cudaSetDevice(prev_dev); return 0; }
+    if (cudaMalloc(&d_ok, sizeof(int32_t)) != cudaSuccess) {
+        cudaStreamDestroy(probe_st);
+        cudaSetDevice(prev_dev);
+        return 0;
+    }
+    cudaMemsetAsync(d_ok, 0, sizeof(int32_t), probe_st);
+    k_r1_probe_imma8816<<<1, 32, 0, probe_st>>>(d_ok);
+    int32_t h_ok = 0;
+    cudaError_t lerr = cudaGetLastError();
+    if (lerr == cudaSuccess &&
+        cudaMemcpyAsync(&h_ok, d_ok, sizeof(int32_t), cudaMemcpyDeviceToHost, probe_st) == cudaSuccess &&
+        cudaStreamSynchronize(probe_st) == cudaSuccess) {
+        /* h_ok populated on dedicated non-blocking stream without touching default stream 0 */
+    }
+    cudaFree(d_ok);
+    cudaStreamDestroy(probe_st);
+    cudaSetDevice(prev_dev);
+    return (h_ok == 1) ? 1 : 0;
+#else
+    (void)device_id;
+    return 0;
+#endif
+}
+
+inline uint32_t cg_derive_isa_op_mask(int32_t sm_num, int32_t ratio_override_x10, int32_t has_live_tc, int32_t* out_ratio_x10, int32_t* out_has_tc) {
+    return cg_derive_isa_op_mask_common(sm_num, ratio_override_x10, has_live_tc, out_ratio_x10, out_has_tc);
+}
+
+inline int32_t cg_fill_launch_info(
+    CgKernelLaunchSpec sp, int32_t* out_threads, int32_t* out_min_ctas, int32_t* out_max_regs, int32_t* out_static_smem
+) {
+    if (out_threads != nullptr) *out_threads = sp.threads;
+    if (out_min_ctas != nullptr) *out_min_ctas = sp.min_ctas;
+    if (out_max_regs != nullptr) *out_max_regs = sp.max_regs;
+    if (out_static_smem != nullptr) *out_static_smem = sp.static_smem_bytes;
+    return 0;
+}
+
+struct CgRoleDispatchRow { const char* role; const char* sha; CgKernelLaunchSpec spec; const CgVariantDesc* vars; int32_t var_count; };
+struct CgSymRow { const char* sym; const char* role; const void* fn; int32_t threads; int32_t min_ctas; int32_t max_regs; int32_t static_smem_bytes; };
+struct CgCachedWinner { std::string role; std::string table_sha; std::string shape_key; std::string symbol; };
+static std::mutex g_cached_winners_mu;
+static std::vector<CgCachedWinner> g_cached_winners;
+
+inline const CgRoleDispatchRow* cg_find_role(const char* role) {
+    if (role == nullptr) return nullptr;
+    static const CgRoleDispatchRow k_roles[] = {
+@@ROLE_TABLE_ROWS@@
+#endif
+        {nullptr, nullptr, {}, nullptr, 0},
+    };
+    for (const CgRoleDispatchRow* p = k_roles; p->role != nullptr; ++p) {
+        if (std::strcmp(role, p->role) == 0) return p;
+    }
+    return nullptr;
+}
+
+inline bool cg_json_extract_str(const std::string& obj, const char* key, std::string& out_val) {
+    std::string pat = std::string("\"") + key + "\":";
+    size_t pos = obj.find(pat);
+    if (pos == std::string::npos) return false;
+    pos += pat.size();
+    while (pos < obj.size() && (obj[pos] == ' ' || obj[pos] == '\t' || obj[pos] == '\n' || obj[pos] == '\r')) ++pos;
+    if (pos >= obj.size() || obj[pos] != '"') return false;
+    ++pos;
+    size_t end = obj.find('"', pos);
+    if (end == std::string::npos) return false;
+    out_val = obj.substr(pos, end - pos);
+    return true;
+}
+
+inline int32_t cg_variant_index_in_table(const CgVariantDesc* vars, int32_t count, const char* sym) {
+    if (vars == nullptr || sym == nullptr) return -1;
+    for (int32_t i = 0; i < count; ++i) {
+        if (vars[i].symbol != nullptr && std::strcmp(vars[i].symbol, sym) == 0) return i;
+    }
+    return -1;
+}
+
+inline std::string cg_format_shape_key(int32_t m_dim, int32_t n_dim, int32_t k_dim, int32_t sm_count) {
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "M%d_N%d_K%d_SM%d", m_dim, n_dim, k_dim, sm_count);
+    return std::string(buf);
+}
+
+inline int32_t cg_is_variant_desc_feasible(const CgLiveGpuProfile* prof, const CgVariantDesc& v) {
+    CgVariantFeasibility vf{
+        v.threads_per_cta, v.min_blocks_per_sm, v.static_smem_bytes, v.dyn_smem_bytes,
+        v.required_isa_mask, v.bm, v.bk, 1
+    };
+    return cg_is_variant_feasible(prof, &vf);
+}
+
+}  // namespace
+
+extern "C" uint64_t cg_workspace_bytes_splitk_c(int32_t m_max, int32_t n_dim, int32_t n_splits, int32_t part_elem_bytes) {
+    return cg_workspace_bytes_splitk(m_max, n_dim, n_splits, part_elem_bytes);
+}
+
+extern "C" uint64_t cg_workspace_bytes_splitkv_c(int32_t batch_max, int32_t n_q_heads, int32_t head_dim, int32_t n_splits) {
+    return cg_workspace_bytes_splitkv(batch_max, n_q_heads, head_dim, n_splits);
+}
+
+extern "C" uint64_t cg_workspace_bytes_ring_c(int32_t cmd_cap, int32_t telem_cap, int32_t moe_slots) {
+    return cg_workspace_bytes_ring(cmd_cap, telem_cap, moe_slots);
+}
+
+extern "C" int32_t cg_bundle_rung_count(void) {
+    return @@RUNG_COUNT@@;
+}
+
+extern "C" const char* cg_bundle_active_rung(void) {
+    return cg_active_rung().rung;
+}
+
+extern "C" int32_t cg_bundle_role_count(void) {
+    return @@ROLE_COUNT@@;
+}
+
+extern "C" int32_t cg_bundle_probe_live_gpu(int32_t device_id, CgLiveGpuProfile* out_profile) {
+    if (out_profile == nullptr) return -1;
+    std::memset(out_profile, 0, sizeof(*out_profile));
+    int32_t maj = 0, min = 0, sm_cnt = 0, l2_b = 0, smem_sm = 0, smem_opt = 0;
+    int32_t res_smem = 0, max_t = 0, max_blk = 0, async_eng = 0;
+    cudaError_t err = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, device_id);
+    if (err != cudaSuccess) return static_cast<int32_t>(err);
+    cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, device_id);
+    cudaDeviceGetAttribute(&sm_cnt, cudaDevAttrMultiProcessorCount, device_id);
+    cudaDeviceGetAttribute(&l2_b, cudaDevAttrL2CacheSize, device_id);
+    cudaDeviceGetAttribute(&smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, device_id);
+    cudaDeviceGetAttribute(&smem_opt, cudaDevAttrMaxSharedMemoryPerBlockOptin, device_id);
+    cudaDeviceGetAttribute(&res_smem, cudaDevAttrReservedSharedMemoryPerBlock, device_id);
+    cudaDeviceGetAttribute(&max_t, cudaDevAttrMaxThreadsPerMultiProcessor, device_id);
+    cudaDeviceGetAttribute(&max_blk, cudaDevAttrMaxBlocksPerMultiprocessor, device_id);
+    cudaDeviceGetAttribute(&async_eng, cudaDevAttrAsyncEngineCount, device_id);
+    int32_t sm_num = maj * 10 + min;
+    if (res_smem <= 0 && sm_num >= 80) res_smem = 1024;
+    int32_t ratio_x10 = 10, has_tc = 0;
+    out_profile->sm_major = maj;
+    out_profile->sm_minor = min;
+    out_profile->sm_count = sm_cnt;
+    out_profile->l2_bytes = l2_b;
+    out_profile->max_smem_per_sm = smem_sm;
+    out_profile->max_smem_optin = (smem_opt > 0) ? smem_opt : smem_sm;
+    out_profile->reserved_smem_per_cta = res_smem;
+    out_profile->max_warps_per_sm = max_t / 32;
+    out_profile->max_ctas_per_sm = (max_blk > 0) ? max_blk : 16;
+    out_profile->fp32_to_int8_ratio_x10 = ratio_x10;
+    has_tc = cg_probe_live_tensor_cores(device_id, sm_num);
+    out_profile->isa_op_mask = cg_derive_isa_op_mask(sm_num, 0, has_tc, &out_profile->fp32_to_int8_ratio_x10, &has_tc);
+    out_profile->async_engine_count = async_eng;
+    out_profile->has_live_tensor_cores = has_tc;
+    return 0;
+}
+
+extern "C" const char* cg_bundle_role_table_sha256(const char* role) {
+    const CgRoleDispatchRow* r = cg_find_role(role);
+    return (r != nullptr) ? r->sha : nullptr;
+}
+
+extern "C" int32_t cg_bundle_role_launch_info(
+    const char* role, int32_t* out_threads, int32_t* out_min_ctas, int32_t* out_max_regs, int32_t* out_static_smem
+) {
+    const CgRoleDispatchRow* r = cg_find_role(role);
+    return (r != nullptr) ? cg_fill_launch_info(r->spec, out_threads, out_min_ctas, out_max_regs, out_static_smem) : -1;
+}
+
+inline const CgSymRow* cg_find_sym(const char* symbol) {
+    if (symbol == nullptr) return nullptr;
+    static const CgSymRow k_syms[] = {
+@@SYM_TABLE_ROWS@@
+#endif
+        {nullptr, nullptr, nullptr, 0, 0, 0, 0},
+    };
+    for (const CgSymRow* p = k_syms; p->sym != nullptr; ++p) {
+        if (std::strcmp(symbol, p->sym) == 0) return p;
+    }
+    return nullptr;
+}
+
+extern "C" int32_t cg_bundle_symbol_launch_info(
+    const char* symbol, int32_t* out_threads, int32_t* out_min_ctas, int32_t* out_max_regs, int32_t* out_static_smem
+) {
+    const CgSymRow* p = cg_find_sym(symbol);
+    if (p == nullptr) return -1;
+    if (out_threads != nullptr) *out_threads = p->threads;
+    if (out_min_ctas != nullptr) *out_min_ctas = p->min_ctas;
+    if (out_max_regs != nullptr) *out_max_regs = p->max_regs;
+    if (out_static_smem != nullptr) *out_static_smem = p->static_smem_bytes;
+    return 0;
+}
+
+extern "C" int32_t cg_bundle_role_owns_symbol(const char* role, const char* symbol) {
+    if (role == nullptr || symbol == nullptr) return 0;
+    const CgSymRow* p = cg_find_sym(symbol);
+    return (p != nullptr && p->role != nullptr && std::strcmp(role, p->role) == 0) ? 1 : 0;
+}
+
+extern "C" int32_t cg_bundle_clear_autotune_cache(void) {
+    std::lock_guard<std::mutex> lk(g_cached_winners_mu);
+    g_cached_winners.clear();
+    return 0;
+}
+
+extern "C" int32_t cg_bundle_set_cached_winner_for_shape(const char* role, const char* table_sha256, const char* shape_key, const char* symbol) {
+    const CgRoleDispatchRow* r = cg_find_role(role);
+    if (r == nullptr || table_sha256 == nullptr || symbol == nullptr) return -1;
+    if (std::strcmp(r->sha, table_sha256) != 0 || cg_variant_index_in_table(r->vars, r->var_count, symbol) < 0) return -1;
+    std::string sk = (shape_key != nullptr) ? shape_key : "";
+    std::lock_guard<std::mutex> lk(g_cached_winners_mu);
+    for (auto& cw : g_cached_winners) {
+        if (cw.role == role && cw.shape_key == sk) { cw.table_sha = table_sha256; cw.symbol = symbol; return 0; }
+    }
+    g_cached_winners.push_back(CgCachedWinner{role, table_sha256, sk, symbol});
+    return 0;
+}
+
+extern "C" int32_t cg_bundle_set_cached_winner(const char* role, const char* table_sha256, const char* symbol) {
+    return cg_bundle_set_cached_winner_for_shape(role, table_sha256, "", symbol);
+}
+
+extern "C" int32_t cg_bundle_load_autotune_cache(const char* cache_json_path) {
+    if (cache_json_path == nullptr) return -1;
+    FILE* fp = std::fopen(cache_json_path, "rb");
+    if (fp == nullptr) return -1;
+    std::string buf;
+    char chunk[4096];
+    for (size_t nr = 0; (nr = std::fread(chunk, 1, sizeof(chunk), fp)) > 0; ) buf.append(chunk, nr);
+    std::fclose(fp);
+    size_t ep = buf.find("\"entries\"");
+    if (buf.find("cg_autotune_cache_v1") == std::string::npos || ep == std::string::npos) return -1;
+    size_t cur = buf.find('{', ep);
+    if (cur == std::string::npos) return -1;
+    const char* active_rung = cg_bundle_active_rung();
+    int32_t loaded = 0;
+    for (++cur; cur < buf.size(); ) {
+        size_t ob = buf.find('{', cur);
+        if (ob == std::string::npos) break;
+        int depth = 0; size_t oe = ob; bool in_str = false;
+        for (; oe < buf.size(); ++oe) {
+            char ch = buf[oe];
+            if (ch == '"' && (oe == 0 || buf[oe - 1] != '\\')) in_str = !in_str;
+            else if (!in_str && ch == '{') ++depth;
+            else if (!in_str && ch == '}') { --depth; if (depth == 0) break; }
+        }
+        if (depth != 0) break;
+        std::string obj = buf.substr(ob, oe - ob + 1), vr, vrole, vsha, vsk, vsym;
+        if (cg_json_extract_str(obj, "rung", vr) && vr == active_rung &&
+            cg_json_extract_str(obj, "role", vrole) && cg_json_extract_str(obj, "table_sha256", vsha) &&
+            cg_json_extract_str(obj, "shape_key", vsk) && !vsk.empty() &&
+            cg_json_extract_str(obj, "winner_symbol", vsym) &&
+            cg_bundle_set_cached_winner_for_shape(vrole.c_str(), vsha.c_str(), vsk.c_str(), vsym.c_str()) == 0) ++loaded;
+        cur = oe + 1;
+    }
+    return loaded;
+}
+
+extern "C" int32_t cg_bundle_select_variant_c(
+    const char* role, int32_t m_dim, int32_t n_dim, int32_t k_dim, const CgLiveGpuProfile* prof, const char** out_symbol
+) {
+    const CgRoleDispatchRow* r = cg_find_role(role);
+    if (r == nullptr || prof == nullptr || out_symbol == nullptr) return -1;
+    *out_symbol = nullptr;
+    std::string req_sk = cg_format_shape_key(m_dim, n_dim, k_dim, prof->sm_count);
+    {
+        std::lock_guard<std::mutex> lk(g_cached_winners_mu);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const auto& cw : g_cached_winners) {
+                const bool sk_match = (pass == 0) ? (cw.shape_key == req_sk) : cw.shape_key.empty();
+                if (cw.role == role && cw.table_sha == r->sha && sk_match) {
+                    int32_t cvi = cg_variant_index_in_table(r->vars, r->var_count, cw.symbol.c_str());
+                    if (cvi >= 0 && cg_is_variant_desc_feasible(prof, r->vars[cvi]) != 0) {
+                        *out_symbol = r->vars[cvi].symbol;
+                        return cvi;
+                    }
+                }
+            }
+        }
+    }
+    int32_t vi = cg_select_variant(r->vars, r->var_count, m_dim, n_dim, k_dim, prof->sm_count, prof->max_smem_per_sm, prof->max_warps_per_sm, prof->isa_op_mask);
+    if (vi < 0) return -1;
+    *out_symbol = r->vars[vi].symbol;
+    return vi;
+}
+
+extern "C" int32_t cg_bundle_launch_raw(
+    const char* symbol,
+    uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+    uint32_t block_x, uint32_t block_y, uint32_t block_z,
+    uint32_t dyn_smem_bytes, void* stream, void** kernel_params
+) {
+    const CgSymRow* p = cg_find_sym(symbol);
+    if (p == nullptr || p->fn == nullptr) return -1;
+    cudaError_t err = cudaLaunchKernel(
+        p->fn, dim3(grid_x, grid_y, grid_z), dim3(block_x, block_y, block_z),
+        kernel_params, static_cast<size_t>(dyn_smem_bytes), static_cast<cudaStream_t>(stream)
+    );
+    return static_cast<int32_t>(err);
+}

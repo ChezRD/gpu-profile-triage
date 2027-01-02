@@ -1,0 +1,215 @@
+/* Auto-generated from config/codecs.toml [requant_rules] by codegen_abi_gen.py. */
+#include "cg_requant_abi.h"
+
+#include <string.h>
+
+typedef struct CgCodecPair {
+    uint32_t src_codec_id;
+    uint32_t dst_codec_id;
+} CgCodecPair;
+
+typedef struct CgTierPair {
+    uint8_t src_tier;
+    uint8_t dst_tier;
+} CgTierPair;
+
+typedef struct CgCodecTierRow {
+    uint32_t codec_id;
+    uint8_t tier;
+    uint8_t is_asymmetric;
+    uint8_t needs_two_pass;
+    uint8_t _pad0;
+} CgCodecTierRow;
+
+static const CgCodecTierRow k_cg_codec_tiers[] = {
+@@CODEC_TIER_ROWS@@
+};
+
+static const CgCodecPair k_entropy_lossless_pairs[] = {
+@@ENTROPY_LOSSLESS_ROWS@@
+};
+
+static const CgCodecPair k_lossless_repack_edges[] = {
+@@LOSSLESS_REPACK_ROWS@@
+};
+
+static const CgCodecPair k_zero_repack_peel_edges[] = {
+@@ZERO_REPACK_PEEL_ROWS@@
+};
+
+static const CgCodecPair k_near_lossless_repack_edges[] = {
+@@NEAR_LOSSLESS_REPACK_ROWS@@
+};
+
+static const CgTierPair k_hessian_req_tier_pairs[] = {
+@@HESSIAN_REQ_TIER_PAIRS_ROWS@@
+};
+
+static const uint32_t k_hessian_bpw_lt_x1000 = @@HESSIAN_BPW_LT_X1000@@u;
+static const uint32_t k_safe_downquant_max_src_tier = @@SAFE_DOWNQUANT_MAX_SRC_TIER@@u;
+static const uint32_t k_double_quant_fp8_src_tier_mask = @@DOUBLE_QUANT_FP8_SRC_TIER_MASK@@u;
+static const uint32_t k_double_quant_fp8_dst_tier_mask = @@DOUBLE_QUANT_FP8_DST_TIER_MASK@@u;
+static const uint32_t k_asym_preferred_tier_mask = @@ASYM_PREFERRED_TIER_MASK@@u;
+static const uint32_t k_group_coarsen_is_lossy = @@GROUP_COARSEN_IS_LOSSY@@u;
+
+static int32_t cg_pair_in_table(const CgCodecPair* tbl, uint32_t n, uint32_t s, uint32_t d, int32_t bidir) {
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (tbl[i].src_codec_id == s && tbl[i].dst_codec_id == d) {
+            return 1;
+        }
+        if (bidir != 0 && tbl[i].src_codec_id == d && tbl[i].dst_codec_id == s) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int32_t cg_tier_pair_in_table(const CgTierPair* tbl, uint32_t n, uint8_t st, uint8_t dt) {
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (tbl[i].src_tier == st && tbl[i].dst_tier == dt) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static const CgCodecTierRow* cg_find_tier_row(uint32_t codec_id) {
+    uint32_t n = (uint32_t)(sizeof(k_cg_codec_tiers) / sizeof(k_cg_codec_tiers[0]));
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (k_cg_codec_tiers[i].codec_id == codec_id) {
+            return &k_cg_codec_tiers[i];
+        }
+    }
+    return NULL;
+}
+
+int32_t cg_requant_classify(
+    uint32_t src_codec, uint32_t dst_codec,
+    uint32_t src_basis_id, uint32_t dst_basis_id,
+    uint32_t src_layout_id, uint32_t dst_layout_id,
+    int32_t svd_rank,
+    CgRequantEdgeInfo* out_edge
+) {
+    if (out_edge == NULL) {
+        return CG_ERR_INVALID_ARG;
+    }
+    if (out_edge->struct_size != (uint32_t)sizeof(CgRequantEdgeInfo) ||
+        out_edge->abi_version != CG_CODEC_ABI_VERSION) {
+        return CG_ERR_ABI_MISMATCH;
+    }
+    if (svd_rank < 0 ||
+        src_basis_id > CG_BASIS_PERM_K_SORT ||
+        dst_basis_id > CG_BASIS_PERM_K_SORT ||
+        src_layout_id > CG_LAYOUT_TCA_TBE ||
+        dst_layout_id > CG_LAYOUT_TCA_TBE) {
+        return CG_ERR_INVALID_ARG;
+    }
+
+    CgCodecInfo src_info;
+    CgCodecInfo dst_info;
+    memset(&src_info, 0, sizeof(src_info));
+    memset(&dst_info, 0, sizeof(dst_info));
+    src_info.struct_size = (uint32_t)sizeof(CgCodecInfo);
+    src_info.abi_version = CG_CODEC_ABI_VERSION;
+    dst_info.struct_size = (uint32_t)sizeof(CgCodecInfo);
+    dst_info.abi_version = CG_CODEC_ABI_VERSION;
+
+    int32_t rc = cg_codec_query(src_codec, &src_info);
+    if (rc != CG_ERR_OK) return rc;
+    rc = cg_codec_query(dst_codec, &dst_info);
+    if (rc != CG_ERR_OK) return rc;
+
+    const CgCodecTierRow* src_meta = cg_find_tier_row(src_codec);
+    const CgCodecTierRow* dst_meta = cg_find_tier_row(dst_codec);
+    if (src_meta == NULL || dst_meta == NULL) {
+        return CG_ERR_INVALID_CODEC;
+    }
+
+    uint32_t needs_inv_basis = (src_basis_id != CG_BASIS_NONE && src_basis_id != dst_basis_id) ? 1u : 0u;
+    uint32_t needs_fwd_basis = (dst_basis_id != CG_BASIS_NONE && src_basis_id != dst_basis_id) ? 1u : 0u;
+    uint32_t fast_eligible = (needs_inv_basis == 0u && needs_fwd_basis == 0u && svd_rank == 0) ? 1u : 0u;
+    uint32_t edge_flags = 0u;
+    uint32_t edge_kind = CG_EDGE_LOSSY_TRANSCODE;
+    uint32_t needs_hessian = 0u;
+    uint32_t needs_two_pass = (svd_rank > 0 || dst_meta->needs_two_pass != 0u) ? 1u : 0u;
+    uint32_t fast_path = 0u;
+
+    if (src_codec == dst_codec && src_basis_id == dst_basis_id && src_layout_id == dst_layout_id) {
+        edge_flags |= CG_EDGE_FLAG_@@IDEMPOTENT_FLAG@@;
+    }
+    if (k_group_coarsen_is_lossy != 0u &&
+        src_meta->tier >= 1u &&
+        src_info.block_elems > 1 &&
+        dst_info.block_elems > src_info.block_elems) {
+        edge_flags |= CG_EDGE_FLAG_GROUP_COARSEN_LOSSY;
+    }
+    if ((k_double_quant_fp8_src_tier_mask & (1u << src_meta->tier)) != 0u &&
+        (k_double_quant_fp8_dst_tier_mask & (1u << dst_meta->tier)) != 0u) {
+        edge_flags |= CG_EDGE_FLAG_DOUBLE_QUANT_FP8;
+    }
+    if ((k_asym_preferred_tier_mask & (1u << dst_meta->tier)) != 0u) {
+        edge_flags |= CG_EDGE_FLAG_ASYM_PREFERRED;
+    }
+
+    uint32_t n_ent = (uint32_t)(sizeof(k_entropy_lossless_pairs) / sizeof(k_entropy_lossless_pairs[0]));
+    uint32_t n_rep = (uint32_t)(sizeof(k_lossless_repack_edges) / sizeof(k_lossless_repack_edges[0]));
+    uint32_t n_peel = (uint32_t)(sizeof(k_zero_repack_peel_edges) / sizeof(k_zero_repack_peel_edges[0]));
+    uint32_t n_near = (uint32_t)(sizeof(k_near_lossless_repack_edges) / sizeof(k_near_lossless_repack_edges[0]));
+    uint32_t n_htp = (uint32_t)(sizeof(k_hessian_req_tier_pairs) / sizeof(k_hessian_req_tier_pairs[0]));
+
+    if (svd_rank == 0 &&
+        src_basis_id == dst_basis_id &&
+        cg_pair_in_table(k_entropy_lossless_pairs, n_ent, src_codec, dst_codec, 1) != 0) {
+        edge_kind = CG_EDGE_ENTROPY_LOSSLESS;
+        fast_path = fast_eligible;
+        needs_hessian = 0u;
+        needs_two_pass = 0u;
+    } else if ((src_codec == dst_codec && (src_basis_id == dst_basis_id || src_meta->tier == 0u)) ||
+               (src_basis_id == dst_basis_id &&
+                cg_pair_in_table(k_lossless_repack_edges, n_rep, src_codec, dst_codec, 0) != 0)) {
+        edge_kind = CG_EDGE_LOSSLESS_REPACK;
+        fast_path = fast_eligible;
+        needs_hessian = 0u;
+        needs_two_pass = (svd_rank > 0) ? 1u : 0u;
+    } else if (src_basis_id == dst_basis_id &&
+               cg_pair_in_table(k_zero_repack_peel_edges, n_peel, src_codec, dst_codec, 0) != 0) {
+        edge_kind = CG_EDGE_ZERO_REPACK_PEEL;
+        fast_path = fast_eligible;
+        needs_hessian = 0u;
+        needs_two_pass = (svd_rank > 0) ? 1u : 0u;
+    } else if (src_basis_id == dst_basis_id &&
+               cg_pair_in_table(k_near_lossless_repack_edges, n_near, src_codec, dst_codec, 0) != 0) {
+        edge_kind = CG_EDGE_NEAR_LOSSLESS_REPACK;
+        fast_path = fast_eligible;
+        needs_hessian = 0u;
+        needs_two_pass = (svd_rank > 0) ? 1u : 0u;
+    } else if (dst_meta->tier < src_meta->tier ||
+               (dst_meta->tier == src_meta->tier && dst_info.bpw_x1000 > src_info.bpw_x1000)) {
+        edge_kind = CG_EDGE_REDUNDANT_UPQUANT;
+        fast_path = 0u;
+        needs_hessian = 0u;
+    } else if (src_meta->tier <= k_safe_downquant_max_src_tier && src_meta->tier < dst_meta->tier) {
+        edge_kind = CG_EDGE_SAFE_DOWNQUANT;
+        if (dst_info.bpw_x1000 < k_hessian_bpw_lt_x1000 ||
+            cg_tier_pair_in_table(k_hessian_req_tier_pairs, n_htp, src_meta->tier, dst_meta->tier) != 0) {
+            needs_hessian = 1u;
+        }
+    } else {
+        edge_kind = CG_EDGE_LOSSY_TRANSCODE;
+        if (dst_info.bpw_x1000 < k_hessian_bpw_lt_x1000) {
+            needs_hessian = 1u;
+        }
+    }
+
+    memset(out_edge, 0, sizeof(*out_edge));
+    out_edge->struct_size = (uint32_t)sizeof(CgRequantEdgeInfo);
+    out_edge->abi_version = CG_CODEC_ABI_VERSION;
+    out_edge->edge_kind = edge_kind;
+    out_edge->needs_inv_basis = needs_inv_basis;
+    out_edge->needs_fwd_basis = needs_fwd_basis;
+    out_edge->needs_hessian = needs_hessian;
+    out_edge->needs_two_pass_stats = needs_two_pass;
+    out_edge->fast_path_available = fast_path;
+    out_edge->edge_flags = edge_flags;
+    return CG_ERR_OK;
+}

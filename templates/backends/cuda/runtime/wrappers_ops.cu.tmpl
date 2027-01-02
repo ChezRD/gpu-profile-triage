@@ -1,0 +1,1925 @@
+// Extracted CUDA kernel wrapper templates for `wrappers_ops.py`.
+
+// @tmpl:begin attn_mla_swa_part_params
+    // FP32_BOUNDARY(reason=split_partial, proof=Split-KV Stage-1 partial O [S, T*H_q, D/4] consumed once by Stage-2 deterministic reduce)
+    float4* __restrict__ part_o,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+// @tmpl:end attn_mla_swa_part_params
+
+// @tmpl:begin attn_mla_swa_splitkv_reduce
+
+// Stage-2 launch geometry: grid = (n_q_heads, n_tok, 1), block = (@@THREADS@@, 1, 1) | 0 ATOM/RED deterministic merge
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@_reduce(
+@@RED_PART_PARAMS@@@@OUT_PARAMS@@    int n_q_heads, int n_splits
+) {
+    gpu_triage_cg::attn_splitkv_reduce_impl<gpu_triage_cg::@@POLICY_STRUCT@@, @@EXP_TYPE@@, gpu_triage_cg::AttnIoFp32>(
+        part_o, part_m, part_l, d_out, nullptr, n_q_heads, n_splits
+    );
+}
+// @tmpl:end attn_mla_swa_splitkv_reduce
+
+// @tmpl:begin attn_mla_kv_params
+    const int32_t* __restrict__ q_nope_i8, const void* __restrict__ q_nope_sc,
+    const int32_t* __restrict__ q_rope_i8, const void* __restrict__ q_rope_sc,
+    const int32_t* __restrict__ c_kv_i8, const void* __restrict__ c_kv_sc,
+    const int32_t* __restrict__ k_rope_i8, const void* __restrict__ k_rope_sc,
+// @tmpl:end attn_mla_kv_params
+
+// @tmpl:begin attn_mla_splitkv_stage1
+// Stage-1 launch geometry: grid = (n_q_heads, n_splits [rec=@@S_REC@@], n_tok), block = (@@THREADS@@, 1, 1) | Absorbed MLA D_c=@@HEAD_DIM@@+rope64 Split-KV
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@KV_PARAMS@@@@PART_PARAMS@@    int n_tok, int n_q_heads, int seq_len, int pos_end, int win_len, int n_splits, int split_size_tok,
+    float inv_sqrt_d, float softcap, const float* __restrict__ sinks_ptr
+) {
+    gpu_triage_cg::@@MLA_FN@@<@@TARGS@@>(
+        q_nope_i8, q_nope_sc, q_rope_i8, q_rope_sc, c_kv_i8, c_kv_sc, k_rope_i8, k_rope_sc,
+        nullptr, part_o, part_m, part_l,
+        n_tok, n_q_heads, seq_len, pos_end, win_len, n_splits, split_size_tok, inv_sqrt_d, softcap, sinks_ptr
+    );
+}
+// @tmpl:end attn_mla_splitkv_stage1
+
+// @tmpl:begin attn_mla_single
+// Launch geometry: grid = (n_q_heads, 1, n_tok), block = (@@THREADS@@, 1, 1) | Absorbed MLA D_c=@@HEAD_DIM@@+rope64
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@KV_PARAMS@@@@OUT_PARAMS@@    int n_tok, int n_q_heads, int seq_len, int pos_end, int win_len,
+    float inv_sqrt_d, float softcap, const float* __restrict__ sinks_ptr
+) {
+    gpu_triage_cg::@@MLA_FN@@<@@TARGS@@>(
+        q_nope_i8, q_nope_sc, q_rope_i8, q_rope_sc, c_kv_i8, c_kv_sc, k_rope_i8, k_rope_sc,
+        d_out, nullptr, nullptr, nullptr,
+        n_tok, n_q_heads, seq_len, pos_end, win_len, 1, 0, inv_sqrt_d, softcap, sinks_ptr
+    );
+}
+// @tmpl:end attn_mla_single
+
+// @tmpl:begin attn_swa_kv_params
+    const int32_t* __restrict__ q_q, const void* __restrict__ q_scales,
+    const void* __restrict__ k_data, const void* __restrict__ k_lo, const void* __restrict__ k_scales,
+    const void* __restrict__ v_data, const void* __restrict__ v_lo, const void* __restrict__ v_scales,
+// @tmpl:end attn_swa_kv_params
+
+// @tmpl:begin attn_swa_splitkv_stage1
+// Stage-1 launch geometry: grid = (n_q_heads, n_splits [rec=@@S_REC@@], n_tok), block = (@@THREADS@@, 1, 1) | @@QUANT@@ (@@KV_ID@@, D=@@HEAD_DIM@@) Split-KV
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@KV_PARAMS@@@@PART_PARAMS@@    int n_tok, int n_q_heads, int n_kv_heads, int seq_len, int pos_end, int win_len, int n_splits, int split_size_tok,
+    float inv_sqrt_d, float softcap, const float* __restrict__ sinks_ptr
+) {
+    gpu_triage_cg::attn_swa_softcap_decode_impl<@@TARGS@@>(
+        q_q, q_scales, k_data, k_lo, k_scales, v_data, v_lo, v_scales,
+        nullptr, part_o, part_m, part_l,
+        n_tok, n_q_heads, n_kv_heads, seq_len, pos_end, win_len, n_splits, split_size_tok, inv_sqrt_d, softcap, sinks_ptr
+    );
+}
+// @tmpl:end attn_swa_splitkv_stage1
+
+// @tmpl:begin attn_swa_single
+// Launch geometry: grid = (n_q_heads, 1, n_tok), block = (@@THREADS@@, 1, 1) | @@QUANT@@ (@@KV_ID@@, D=@@HEAD_DIM@@)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@KV_PARAMS@@@@OUT_PARAMS@@    int n_tok, int n_q_heads, int n_kv_heads, int seq_len, int pos_end, int win_len,
+    float inv_sqrt_d, float softcap, const float* __restrict__ sinks_ptr
+) {
+    gpu_triage_cg::attn_swa_softcap_decode_impl<@@TARGS@@>(
+        q_q, q_scales, k_data, k_lo, k_scales, v_data, v_lo, v_scales,
+        d_out, nullptr, nullptr, nullptr,
+        n_tok, n_q_heads, n_kv_heads, seq_len, pos_end, win_len, 1, 0, inv_sqrt_d, softcap, sinks_ptr
+    );
+}
+// @tmpl:end attn_swa_single
+
+// @tmpl:begin attn_prefill_dp4a_flash
+// Launch geometry: grid = ((seq_q + @@W_CTA_M1@@) / @@W_CTA@@, n_q_heads, 1), block = (@@THREADS@@, 1, 1) | Tiled dp4a FlashPrefill D=@@HEAD_DIM@@ scale=@@SCALE_FMT@@ (kv_mode: 0=q8 1=k5v5 2=k5v4 3=k4v4)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int32_t* __restrict__ q_i8, const float* __restrict__ q_scales,
+    const void* __restrict__ k_data, const void* __restrict__ k_lo, const void* __restrict__ k_scales,
+    const void* __restrict__ v_data, const void* __restrict__ v_lo, const void* __restrict__ v_scales,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Tiled dp4a FlashPrefill FP32 output [H_q, S_q, D]; 4*H_q*S_q*D bytes)
+    float* __restrict__ d_o,
+    int n_q_heads, int n_kv_heads, int seq_q, int seq_kv, int kv_mode, float inv_sqrt_d
+) {
+    gpu_triage_cg::dp4a_flash_prefill_impl<gpu_triage_cg::@@POLICY_STRUCT@@, @@SCALE_TYPE@@>(
+        q_i8, q_scales, k_data, k_lo, k_scales, v_data, v_lo, v_scales, d_o,
+        n_q_heads, n_kv_heads, seq_q, seq_kv, kv_mode, inv_sqrt_d
+    );
+}
+// @tmpl:end attn_prefill_dp4a_flash
+
+// @tmpl:begin attn_prefill_bidir
+// Launch geometry: grid = ((max_seq_q + @@W_CTA_M1@@) / @@W_CTA@@, n_kv_heads, n_batches), block = (@@THREADS@@, 1, 1) | Varlen bidir @@MODE_NOTE@@ D=@@HEAD_DIM@@
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int8_t* __restrict__ q_i8, const int8_t* __restrict__ k_i8, const int8_t* __restrict__ v_i8,
+    const float* __restrict__ q_scales, const float* __restrict__ k_scales, const float* __restrict__ v_scales,
+    const int32_t* __restrict__ cu_seqlens,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Varlen/bidir prefill FP32 output [total_q, H_q, D]; 4*total_q*H*D bytes)
+    float* __restrict__ out_f32,
+    int n_batches, int n_q_heads, int n_kv_heads, int head_dim, int prefix_len, int mask_cut, float inv_sqrt_d
+) {
+    (void)head_dim;
+    gpu_triage_cg::attn_prefill_varlen_bidir_impl<gpu_triage_cg::@@POLICY_STRUCT@@, @@BIDIR_MODE@@>(
+        q_i8, k_i8, v_i8, q_scales, k_scales, v_scales, cu_seqlens, out_f32,
+        n_batches, n_q_heads, n_kv_heads, prefix_len, mask_cut, inv_sqrt_d
+    );
+}
+// @tmpl:end attn_prefill_bidir
+
+// @tmpl:begin attn_prefill_imma
+// Launch geometry: grid = ((seq_q + @@W_CTA_M1@@) / @@W_CTA@@, n_kv_heads, 1), block = (@@THREADS@@, 1, 1) | @@MODE_NOTE@@
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int8_t* __restrict__ q_i8, const int8_t* __restrict__ k_i8, const int8_t* __restrict__ v_i8,
+    const float* __restrict__ q_scales, const float* __restrict__ k_scales, const float* __restrict__ v_scales,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Attention prefill FP32 output [H_q, S_q, D] consumed by host/downstream; 4*H*S*D bytes)
+    float* __restrict__ out_f32,
+    int n_q_heads, int n_kv_heads, int seq_q, int seq_kv, int head_dim, int window_size, int rope_dim, float inv_sqrt_d
+) {
+    gpu_triage_cg::attn_prefill_impl<gpu_triage_cg::@@POLICY_STRUCT@@, @@PREFILL_MODE@@, @@QK_OP@@, gpu_triage_cg::PrefillOutFp32, @@FAST_OP@@>(
+        q_i8, k_i8, v_i8, q_scales, k_scales, v_scales, out_f32, nullptr,
+        n_q_heads, n_kv_heads, seq_q, seq_kv, head_dim, window_size, rope_dim, inv_sqrt_d
+    );
+}
+// @tmpl:end attn_prefill_imma
+
+// @tmpl:begin attn_prefill_imma_i8
+// Launch geometry: grid = ((seq_q + @@W_CTA_M1@@) / @@W_CTA@@, n_kv_heads, 1), block = (@@THREADS@@, 1, 1) | @@MODE_NOTE@@ (i8_ue8m7 out)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int8_t* __restrict__ q_i8, const int8_t* __restrict__ k_i8, const int8_t* __restrict__ v_i8,
+    const float* __restrict__ q_scales, const float* __restrict__ k_scales, const float* __restrict__ v_scales,
+    uint32_t* __restrict__ d_out_q, uint16_t* __restrict__ d_out_scales,
+    int n_q_heads, int n_kv_heads, int seq_q, int seq_kv, int head_dim, int window_size, int rope_dim, float inv_sqrt_d
+) {
+    gpu_triage_cg::attn_prefill_impl<gpu_triage_cg::@@POLICY_STRUCT@@, @@PREFILL_MODE@@, @@QK_OP@@, gpu_triage_cg::PrefillOutI8, @@FAST_OP@@>(
+        q_i8, k_i8, v_i8, q_scales, k_scales, v_scales, d_out_q, d_out_scales,
+        n_q_heads, n_kv_heads, seq_q, seq_kv, head_dim, window_size, rope_dim, inv_sqrt_d
+    );
+}
+// @tmpl:end attn_prefill_imma_i8
+
+// @tmpl:begin attn_verify_retrieve_2stage
+// Launch geometry: grid = (n_kv_heads, 1, 1), block = (@@THREADS@@, 1, 1) | 2-stage VRAM page retrieval (1b XNOR -> 4b Q4 -> 257-bin hist, 0 global ATOM)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint32_t* __restrict__ q_sign, const int32_t* __restrict__ q_i8,
+    const uint32_t* __restrict__ k_b1, const uint32_t* __restrict__ k_hi4,
+    int32_t* __restrict__ out_page_ids, int32_t* __restrict__ out_n_selected,
+    int n_kv_heads, int n_pages, int page_tokens, int head_dim, int top_k_pages, int n_sink_pages, int n_recent_pages
+) {
+    gpu_triage_cg::attn_retrieve_2stage_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        q_sign, q_i8, k_b1, k_hi4, out_page_ids, out_n_selected,
+        n_kv_heads, n_pages, page_tokens, head_dim, top_k_pages, n_sink_pages, n_recent_pages
+    );
+}
+// @tmpl:end attn_verify_retrieve_2stage
+
+// @tmpl:begin verify_paged_in_params
+    const int32_t* __restrict__ q_q, const uint16_t* __restrict__ q_sc_ue8m7,
+    const void* __restrict__ k_data, const void* __restrict__ k_lo, const void* __restrict__ k_scales,
+    const void* __restrict__ v_data, const void* __restrict__ v_lo, const void* __restrict__ v_scales,
+    const uint32_t* __restrict__ kv_pages, const int32_t* __restrict__ block_tables, const int32_t* __restrict__ active_pages,
+    const uint32_t* __restrict__ tree_mask,
+// @tmpl:end verify_paged_in_params
+
+// @tmpl:begin verify_multi_in_params
+    // FP32_BOUNDARY(reason=host_boundary, proof=Query verify FP32 activations [T, H_q, D] consumed directly in registers; 4*T*H*D bytes)
+    const float* __restrict__ q_f32,
+    const uint32_t* __restrict__ k_hi4, const uint32_t* __restrict__ k_lo1, const uint16_t* __restrict__ k_sc,
+    const uint32_t* __restrict__ v_hi4, const uint32_t* __restrict__ v_lo1, const uint16_t* __restrict__ v_sc,
+    const uint32_t* __restrict__ tree_mask,
+// @tmpl:end verify_multi_in_params
+
+// @tmpl:begin attn_verify_paged_splitkv_stage1
+// Stage-1 launch geometry: grid = @@GRID_EXPR@@ [rec=@@S_REC@@], block = (@@THREADS@@, 1, 1) | Paged parity verify (@@KV_ID@@, @@KV_PACK@@, @@SCALE_FMT@@, part=@@PART_DTYPE@@, 0 ATOM/RED)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@VP_IN_PARAMS@@    // FP32_BOUNDARY(reason=split_partial, proof=Split-KV FP32 partial O [S, T, H_q, D] when part_mode==0)
+    float* __restrict__ part_o_f32,
+    int16_t* __restrict__ part_o_i16, uint16_t* __restrict__ part_o_sc,
+    int32_t* __restrict__ part_out_q16, int32_t* __restrict__ part_lse_q16,
+    float* __restrict__ part_m, float* __restrict__ part_l,
+    int n_tok, int n_q_heads, int n_kv_heads, int seq_len, int head_dim, int max_pages, int prefix_len, int n_splits, int split_size_tok, float inv_sqrt_d
+) {
+    (void)head_dim;
+    @@CALL_S1@@(q_q, q_sc_ue8m7, tree_mask, k_data, k_lo, k_scales, v_data, v_lo, v_scales, kv_pages, block_tables, active_pages, nullptr, nullptr, gpu_triage_cg::AttnVerifyPartOut{part_o_f32, part_o_i16, part_o_sc, part_out_q16, part_lse_q16, part_m, part_l}, n_tok, n_q_heads, n_kv_heads, seq_len, max_pages, prefix_len, n_splits, split_size_tok, inv_sqrt_d);
+}
+// @tmpl:end attn_verify_paged_splitkv_stage1
+
+// @tmpl:begin attn_verify_paged_splitkv_reduce
+
+// Stage-2 launch geometry: grid = ((n_q_heads + @@W_CTA_M1@@) / @@W_CTA@@, n_tok, 1), block = (@@THREADS@@, 1, 1) | @@RED_NOTE@@
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@_reduce(
+    // FP32_BOUNDARY(reason=split_partial, proof=Split-KV FP32 partial O [S, T, H_q, D] when part_mode==0)
+    const float* __restrict__ part_o_f32,
+    const int16_t* __restrict__ part_o_i16, const uint16_t* __restrict__ part_o_sc,
+    const int32_t* __restrict__ part_out_q16,
+    const float* __restrict__ part_m, const float* __restrict__ part_l,
+@@RED_OUT_PARAMS@@    int n_tok, int n_q_heads, int n_splits
+) {
+    gpu_triage_cg::attn_verify_paged_reduce_impl<gpu_triage_cg::@@POLICY_STRUCT@@, @@OUT_OP@@>(
+        part_o_f32, part_o_i16, part_o_sc, part_out_q16, part_m, part_l, @@OUT_ARGS@@, n_tok, n_q_heads, n_splits
+    );
+}
+// @tmpl:end attn_verify_paged_splitkv_reduce
+
+// @tmpl:begin attn_verify_paged_single
+// Launch geometry: grid = @@GRID_EXPR@@, block = (@@THREADS@@, 1, 1) | Paged parity verify (@@KV_ID@@, @@KV_PACK@@, @@SCALE_FMT@@, 0 ATOM/RED)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@VP_IN_PARAMS@@    // FP32_BOUNDARY(reason=host_boundary, proof=Verify FP32 output [T, H_q, D]; 4*T*H*D bytes)
+    float* __restrict__ out_f32,
+    int n_tok, int n_q_heads, int n_kv_heads, int seq_len, int head_dim, int max_pages, int prefix_len, float inv_sqrt_d
+) {
+    (void)head_dim;
+    @@CALL_S1@@(q_q, q_sc_ue8m7, tree_mask, k_data, k_lo, k_scales, v_data, v_lo, v_scales, kv_pages, block_tables, active_pages, out_f32, nullptr, gpu_triage_cg::AttnVerifyPartOut{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr}, n_tok, n_q_heads, n_kv_heads, seq_len, max_pages, prefix_len, 1, 0, inv_sqrt_d);
+}
+// @tmpl:end attn_verify_paged_single
+
+// @tmpl:begin attn_verify_paged_single_i8
+// Launch geometry: grid = @@GRID_EXPR@@, block = (@@THREADS@@, 1, 1) | Zero-FP32 paged parity verify (@@KV_ID@@, @@KV_PACK@@, @@SCALE_FMT@@, i8_ue8m7, 0 ATOM/RED)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@VP_IN_PARAMS@@    uint32_t* __restrict__ d_out_q,
+    uint16_t* __restrict__ d_out_scales,
+    int n_tok, int n_q_heads, int n_kv_heads, int seq_len, int head_dim, int max_pages, int prefix_len, float inv_sqrt_d
+) {
+    (void)head_dim;
+    @@CALL_S1@@(q_q, q_sc_ue8m7, tree_mask, k_data, k_lo, k_scales, v_data, v_lo, v_scales, kv_pages, block_tables, active_pages, d_out_q, d_out_scales, gpu_triage_cg::AttnVerifyPartOut{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr}, n_tok, n_q_heads, n_kv_heads, seq_len, max_pages, prefix_len, 1, 0, inv_sqrt_d);
+}
+// @tmpl:end attn_verify_paged_single_i8
+
+// @tmpl:begin attn_verify_multi_splitkv_stage1
+// Stage-1 launch geometry: grid = ((n_q_heads + @@W_CTA_M1@@) / @@W_CTA@@, n_tok, n_splits [rec=@@S_REC@@]), block = (@@THREADS@@, 1, 1) | Multi-token verify Split-KV (0 ATOM/RED)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@VMT_IN_PARAMS@@    // FP32_BOUNDARY(reason=split_partial, proof=Split-KV Stage-1 partial O [S, T, H_q, D] consumed once by Stage-2 deterministic reduce)
+    float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
+    int n_tok, int n_q_heads, int n_kv_heads, int kv_len, int head_dim, int n_splits, int split_size_tok, float inv_sqrt_d
+) {
+    gpu_triage_cg::attn_verify_split_stage1_impl<gpu_triage_cg::@@POLICY_STRUCT@@, @@VERIFY_MODE@@, @@BMMA_TYPE@@>(
+        q_f32, k_hi4, k_lo1, k_sc, v_hi4, v_lo1, v_sc, tree_mask, part_o, part_m, part_l,
+        n_tok, n_q_heads, n_kv_heads, kv_len, head_dim, n_splits, split_size_tok, inv_sqrt_d
+    );
+}
+// @tmpl:end attn_verify_multi_splitkv_stage1
+
+// @tmpl:begin attn_verify_multi_splitkv_reduce
+
+// Stage-2 launch geometry: grid = ((n_q_heads + @@W_CTA_M1@@) / @@W_CTA@@, n_tok, 1), block = (@@THREADS@@, 1, 1) | 0 ATOM/RED deterministic merge
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@_reduce(
+    // FP32_BOUNDARY(reason=split_partial, proof=Split-KV Stage-1 partial O [S, T, H_q, D] consumed once by Stage-2 deterministic reduce)
+    const float* __restrict__ part_o, const float* __restrict__ part_m, const float* __restrict__ part_l,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Attention verify FP32 output [T, H_q, D] consumed by host/epilogue; 4*T*H*D bytes)
+    float* __restrict__ out_f32,
+    int n_tok, int n_q_heads, int head_dim, int n_splits
+) {
+    gpu_triage_cg::attn_verify_split_reduce_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        part_o, part_m, part_l, out_f32, n_tok, n_q_heads, head_dim, n_splits
+    );
+}
+// @tmpl:end attn_verify_multi_splitkv_reduce
+
+// @tmpl:begin attn_verify_multi_single
+// Launch geometry: grid = ((n_q_heads + @@W_CTA_M1@@) / @@W_CTA@@, n_tok, 1), block = (@@THREADS@@, 1, 1) | Multi-token tree verify
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@VMT_IN_PARAMS@@    // FP32_BOUNDARY(reason=host_boundary, proof=Attention verify FP32 output [T, H_q, D] consumed by host/epilogue; 4*T*H*D bytes)
+    float* __restrict__ out_f32,
+    int n_tok, int n_q_heads, int n_kv_heads, int kv_len, int head_dim, float inv_sqrt_d
+) {
+    const int q_h = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) >> 5) + (static_cast<int>(threadIdx.x) >> 5);
+    const int tok = static_cast<int>(blockIdx.y);
+    if (q_h >= n_q_heads || tok >= n_tok) return;
+    gpu_triage_cg::attn_verify_range_impl<gpu_triage_cg::@@POLICY_STRUCT@@, @@VERIFY_MODE@@, false, @@BMMA_TYPE@@>(
+        q_f32, k_hi4, k_lo1, k_sc, v_hi4, v_lo1, v_sc, tree_mask,
+        out_f32, nullptr, nullptr, nullptr,
+        q_h, tok, 0u, 0, kv_len, n_tok, n_q_heads, n_kv_heads, kv_len, head_dim, inv_sqrt_d
+    );
+}
+// @tmpl:end attn_verify_multi_single
+
+// @tmpl:begin gdn_mamba2_ssd_chunk_scan
+// Launch geometry: grid = (batch * n_heads, (d_head + @@W_CTA_M1@@) / @@W_CTA@@, 1), block = (@@THREADS@@, 1, 1) | Mamba-2 SSD chunk scan (d_state <= 128 in regs)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ x_in, const float* __restrict__ b_in, const float* __restrict__ c_in,
+    const float* __restrict__ dt_log_a, const float* __restrict__ state_in,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Mamba-2 SSD chunk scan output [B, n_chunks, C, H, D_h] in FP32; 0 ATOM/RED)
+    float* __restrict__ y_out,
+    // FP32_BOUNDARY(reason=training_state, proof=Optional final SSD recurrent state [B, H, D_h, D_s] in FP32)
+    float* __restrict__ state_out,
+    // FP32_BOUNDARY(reason=training_state, proof=Optional per-chunk incoming state snapshots [B, n_chunks, H, D_h, D_s])
+    float* __restrict__ chunk_states_out,
+    int batch, int n_chunks, int chunk_size, int n_heads, int d_head, int d_state
+) {
+    gpu_triage_cg::mamba2_ssd_chunk_scan_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        x_in, b_in, c_in, dt_log_a, state_in, y_out, state_out, chunk_states_out,
+        batch, n_chunks, chunk_size, n_heads, d_head, d_state
+    );
+}
+// @tmpl:end gdn_mamba2_ssd_chunk_scan
+
+// @tmpl:begin gdn_wy_chunk
+// Launch geometry: grid = (n_chunks, split_dv, 1), block = (@@THREADS@@, 1, 1) | @@WY_NOTE@@
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    // FP32_BOUNDARY(reason=host_boundary, proof=Chunked key vectors [n_chunks, 16, D] in FP32 for exact WY solve; 64*D bytes/chunk)
+    const float* __restrict__ k_chunk, const float* __restrict__ beta_chunk,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Inverted lower-triangular WY matrix [n_chunks, 16, 16] in FP32; 1024 B/chunk)
+    float* __restrict__ inv_out, int n_chunks, int dim,
+    const float* __restrict__ v_chunk = nullptr,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Optional WY value output U = T * diag(beta) * V [n_chunks, 16, D_v] in FP32)
+    float* __restrict__ u_out = nullptr, int dim_v = 0, int split_dv = 1
+) {
+    gpu_triage_cg::gdn_wy_chunk_exec<gpu_triage_cg::@@POLICY_STRUCT@@, gpu_triage_cg::@@WY_MODE_TYPE@@>(k_chunk, beta_chunk, inv_out, n_chunks, dim, v_chunk, u_out, dim_v, split_dv);
+}
+// @tmpl:end gdn_wy_chunk
+
+// @tmpl:begin gdn_deferred_rollback
+// Launch geometry: grid = (n_heads, @@GRID_Y_EXPR@@, 1), block = (@@THREADS@@, 1, 1) | Non-mutating GDN verify (kDkGroup=@@DK_GROUP@@)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    // FP32_BOUNDARY(reason=host_boundary, proof=Speculative GDN Q/K/V sequence [T, H, D]; immutable S_base)
+    const float* __restrict__ q_seq, const float* __restrict__ k_seq, const float* __restrict__ v_seq,
+    const float* __restrict__ alpha_seq, const float* __restrict__ beta_seq,
+    // FP32_BOUNDARY(reason=training_state, proof=Immutable committed GDN state [H, D, D]; 4*H*D*D bytes)
+    const float* __restrict__ state_base,
+    // FP32_BOUNDARY(reason=training_state, proof=Scratch speculative GDN state [H, D, D] written at commit_k; 4*H*D*D bytes)
+    float* __restrict__ state_tmp,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Speculative verify FP32 outputs [T, H, D]; 4*T*H*D bytes)
+    float* __restrict__ out_seq, int n_tok, int commit_k, int n_heads, int dim
+) {
+    gpu_triage_cg::gdn_deferred_rollback_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        q_seq, k_seq, v_seq, alpha_seq, beta_seq, state_base, state_tmp, out_seq, n_tok, commit_k, n_heads, dim
+    );
+}
+// @tmpl:end gdn_deferred_rollback
+
+// @tmpl:begin gdn_recurrent_step
+// Launch geometry: grid = (n_heads, (dim + @@THREADS_M1@@) / @@THREADS@@, 1), block = (@@THREADS@@, 1, 1) | Single-step GDN decode
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    // FP32_BOUNDARY(reason=host_boundary, proof=GDN decode Q/K/V inputs [H, D] in FP32; 4*H*D bytes each)
+    const float* __restrict__ q_in, const float* __restrict__ k_in, const float* __restrict__ v_in,
+    const float* __restrict__ decay_alpha, const float* __restrict__ beta_in,
+    // FP32_BOUNDARY(reason=training_state, proof=Recurrent GDN state [H, D, D] updated in FP32; 4*H*D*D bytes)
+    float* __restrict__ state_s,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GDN decode FP32 output [H, D] consumed by host/residual; 4*H*D bytes)
+    float* __restrict__ out_y, int n_heads, int dim
+) {
+    gpu_triage_cg::gdn_delta_decode_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(q_in, k_in, v_in, decay_alpha, beta_in, state_s, out_y, n_heads, dim);
+}
+// @tmpl:end gdn_recurrent_step
+
+// @tmpl:begin moe_router_plan_last_cta
+// Launch geometry: grid = (n_experts, 1, 1), block = (@@THREADS@@, 1, 1) | 4-to-1 last-CTA router+TopK
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    // FP32_BOUNDARY(reason=host_boundary, proof=Router input/weights [K], [E, K] in FP32)
+    const float* __restrict__ x_f32, const float* __restrict__ w_router,
+    // FP32_BOUNDARY(reason=host_boundary, proof=1D router logits [E] written before last-CTA fence; 4*E bytes)
+    float* __restrict__ d_logits, uint32_t* __restrict__ d_done_ctr, int32_t* __restrict__ d_top_ids,
+    // FP32_BOUNDARY(reason=host_boundary, proof=1D Top-K routing weights [top_k]; 4*top_k bytes)
+    float* __restrict__ d_top_weights, int n_experts, int k_dim, int top_k
+) {
+    gpu_triage_cg::moe_router_plan_last_cta_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        x_f32, w_router, d_logits, d_done_ctr, d_top_ids, d_top_weights, n_experts, k_dim, top_k
+    );
+}
+// @tmpl:end moe_router_plan_last_cta
+
+// @tmpl:begin moe_gemm_dispatch
+// Launch geometry: grid = (@@GRID_X_EXPR@@, n_slots, 1), block = (@@THREADS@@, 1, 1) | @@MOE_NOTE@@
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int8_t* __restrict__ x_i8, const int8_t* __restrict__ w_experts_i8,
+    const int32_t* __restrict__ slot_experts, const float* __restrict__ scale_a,
+    const float* __restrict__ w_scales, const float* __restrict__ route_weights,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Grouped MoE FP32 output [S, N] per route slot; 4*S*N bytes)
+    float* __restrict__ out_slots, int n_slots, int top_k, int n_dim, int k_dim
+) {
+    gpu_triage_cg::@@IMPL_FN@@<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        gpu_triage_cg::MoeGemmPtrs{x_i8, w_experts_i8, slot_experts, scale_a, w_scales, route_weights, out_slots},
+        n_slots, top_k, n_dim, k_dim
+    );
+}
+// @tmpl:end moe_gemm_dispatch
+
+// @tmpl:begin moe_bucket_slots
+// Launch geometry: grid = (num_experts, 1, 1), block = (@@THREADS@@, 1, 1) | GPU-side deterministic MoE slot bucketing
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int32_t* __restrict__ slot_experts,
+    int32_t* __restrict__ d_expert_counts,
+    int32_t* __restrict__ d_expert_slots,
+    int n_slots,
+    int num_experts
+) {
+    gpu_triage_cg::moe_bucket_slots_by_codec_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        slot_experts, d_expert_counts, d_expert_slots, n_slots, num_experts
+    );
+}
+// @tmpl:end moe_bucket_slots
+
+// @tmpl:begin moe_gather_basis_quant
+// Launch geometry: grid = (n_slots, 1, 1), block = (@@THREADS@@, 1, 1) | Per-expert GPU gather with optional FWHT-128
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint8_t* __restrict__ x_slots_raw,
+    const float* __restrict__ x_scale_row,
+    const int32_t* __restrict__ x_row_sum,
+    const int32_t* __restrict__ d_expert_counts,
+    const int32_t* __restrict__ d_expert_slots,
+    uint32_t* __restrict__ x_gather_u32,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Per-row FP32 activation scales [S] consumed by cg_linear_exec; 4*S bytes)
+    float* __restrict__ scale_a_out,
+    int32_t* __restrict__ x_sum_out,
+    int expert_idx,
+    int n_slots,
+    int k_dim,
+    int src_is_fp32,
+    int do_fwht128
+) {
+    gpu_triage_cg::moe_gather_basis_quant_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        x_slots_raw, x_scale_row, x_row_sum, d_expert_counts, d_expert_slots,
+        x_gather_u32, scale_a_out, x_sum_out, expert_idx, n_slots, k_dim, src_is_fp32, do_fwht128
+    );
+}
+// @tmpl:end moe_gather_basis_quant
+
+// @tmpl:begin moe_scatter_weighted
+// Launch geometry: grid = (n_slots, 1, 1), block = (@@THREADS@@, 1, 1) | GPU-predicated weighted scatter (i8_ue8m7 / fp32)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint8_t* __restrict__ y_tmp_raw,
+    const uint16_t* __restrict__ y_tmp_scales,
+    const int32_t* __restrict__ d_expert_counts,
+    const int32_t* __restrict__ d_expert_slots,
+    const float* __restrict__ route_weights,
+    uint8_t* __restrict__ y_slots_raw,
+    uint16_t* __restrict__ y_slots_scales,
+    int expert_idx,
+    int n_slots,
+    int n_dim,
+    int out_is_i8_ue8m7
+) {
+    gpu_triage_cg::moe_scatter_weighted_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        y_tmp_raw, y_tmp_scales, d_expert_counts, d_expert_slots, route_weights,
+        y_slots_raw, y_slots_scales, expert_idx, n_slots, n_dim, out_is_i8_ue8m7
+    );
+}
+// @tmpl:end moe_scatter_weighted
+
+// @tmpl:begin sublayer_ring_poll_ctrl
+// Launch geometry: grid = (1, 1, 1), block = (@@THREADS@@, 1, 1) | Single-thread SPSC command poll + watchdog + cancel/reset/KV-xfer
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    CgHostGpuRingHeader* __restrict__ hdr,
+    const CgRingCmdSlot* __restrict__ cmd_ring,
+    CgRingCmdSlot* __restrict__ d_out_cmd,
+    CgKvPageXferSlot* __restrict__ d_kv_xfer_out,
+    int32_t* __restrict__ d_m_ptr,
+    uint64_t* __restrict__ d_cancel_seq_out,
+    uint32_t* __restrict__ d_fault_out,
+    uint32_t* __restrict__ d_cmd_status_out,
+    int32_t* __restrict__ d_exec_flag,
+    uint64_t kv_dev_base_ptr,
+    uint64_t kv_host_base_ptr,
+    uint64_t last_step_ns,
+    int32_t max_active_m,
+    uint32_t watchdog_us
+) {
+    gpu_triage_cg::ring_poll_ctrl_impl(
+        hdr, cmd_ring, d_out_cmd, d_kv_xfer_out, d_m_ptr, d_cancel_seq_out,
+        d_fault_out, d_cmd_status_out, d_exec_flag,
+        kv_dev_base_ptr, kv_host_base_ptr, last_step_ns, max_active_m, watchdog_us
+    );
+}
+// @tmpl:end sublayer_ring_poll_ctrl
+
+// @tmpl:begin sublayer_ring_commit_ctrl
+// Launch geometry: grid = (1, 1, 1), block = (@@THREADS@@, 1, 1) | Single-thread response publish + zero-cost telemetry gate + NaN/Inf fault check
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    CgHostGpuRingHeader* __restrict__ hdr,
+    CgRingRespSlot* __restrict__ resp_ring,
+    CgTelemetryEvent* __restrict__ telem_ring,
+    const int32_t* __restrict__ d_out_token,
+    const float* __restrict__ d_metric_a,
+    const float* __restrict__ d_metric_b,
+    const uint16_t* __restrict__ d_expert_ids,
+    const uint16_t* __restrict__ d_expert_loads,
+    uint64_t seq_id, int32_t active_m, int32_t layer_id, int32_t top_k,
+    int32_t status_in, int32_t accept_len
+) {
+    gpu_triage_cg::ring_commit_ctrl_impl(
+        hdr, resp_ring, telem_ring, d_out_token, d_metric_a, d_metric_b,
+        d_expert_ids, d_expert_loads, seq_id, active_m, layer_id, top_k, status_in, accept_len
+    );
+}
+// @tmpl:end sublayer_ring_commit_ctrl
+
+// @tmpl:begin sublayer_cuda_graph_while
+// Launch geometry: step + ctrl kernels on CUDA 12.4+ Conditional WHILE node (grid=1, block=(@@THREADS@@,1,1))
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    gpu_triage_cg::L2CondLoopState* __restrict__ st,
+    uint32_t* __restrict__ d_ring_out,
+    const int32_t* __restrict__ d_m_ptr,
+    int ring_cap
+) {
+    gpu_triage_cg::l2_while_step_impl(st, d_ring_out, d_m_ptr, ring_cap);
+}
+
+// Control kernel called at end of WHILE body graph
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@_ctrl(
+    const gpu_triage_cg::L2CondLoopState* __restrict__ st,
+    cudaGraphConditionalHandle handle
+) {
+    gpu_triage_cg::l2_while_ctrl_impl(st, handle);
+}
+// @tmpl:end sublayer_cuda_graph_while
+
+// @tmpl:begin sublayer_gate_up_act_i8out
+// Launch geometry: grid = ((n_dim + 127) / 128, (m_dim + 3) / 4, 1), block = (@@THREADS@@, 1, 1) | 4-row fused gate+up+act -> int8x4+UE8M7 (0 global gate/up)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint32_t* __restrict__ x_q, const float* __restrict__ x_scale,
+    const uint32_t* __restrict__ w_gate_q, const float* __restrict__ w_gate_scale,
+    const uint32_t* __restrict__ w_up_q, const float* __restrict__ w_up_scale,
+    uint32_t* __restrict__ out_q, uint16_t* __restrict__ out_scales,
+    int m_dim, int n_dim, int k_dim, int act_mode
+) {
+    gpu_triage_cg::l2_gate_up_act_i8out_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        x_q, x_scale, w_gate_q, w_gate_scale, w_up_q, w_up_scale, out_q, out_scales, m_dim, n_dim, k_dim, act_mode
+    );
+}
+// @tmpl:end sublayer_gate_up_act_i8out
+
+// @tmpl:begin sublayer_rmsnorm_qkv
+// Launch geometry: grid = (m_dim, 1, 1), block = (@@THREADS@@, 1, 1) | fused down+resadd+RMSNorm -> int8x4
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint32_t* __restrict__ x_q, const float* __restrict__ x_scale,
+    const uint32_t* __restrict__ w_down_q, const float* __restrict__ w_down_scale,
+    // FP32_BOUNDARY(reason=residual_fp32, proof=Fused L2 down+resadd+RMSNorm residual stream [M, N]; 4*M*N bytes)
+    float* __restrict__ res_io, const float* __restrict__ gamma,
+    uint32_t* __restrict__ out_q,
+    // FP32_BOUNDARY(reason=host_boundary, proof=1D per-row quantization scale vector [M] paired with packed int8x4 output; 4*M bytes)
+    float* __restrict__ out_scale, int m_dim, int n_dim, int k_dim, float eps
+) {
+    gpu_triage_cg::l2_down_resadd_norm_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        x_q, x_scale, w_down_q, w_down_scale, res_io, gamma, out_q, out_scale, m_dim, n_dim, k_dim, eps
+    );
+}
+// @tmpl:end sublayer_rmsnorm_qkv
+
+// @tmpl:begin sublayer_down_resadd_norm_i8
+// Launch geometry: grid = (m_dim, 1, 1), block = (@@THREADS@@, 1, 1) | fused down+i8_ue8m7_resadd+RMSNorm -> int8x4
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint32_t* __restrict__ x_q, const uint16_t* __restrict__ x_scales,
+    const uint32_t* __restrict__ w_down_q, const float* __restrict__ w_down_scale,
+    uint32_t* __restrict__ res_q_io, uint16_t* __restrict__ res_scales_io,
+    const float* __restrict__ gamma, uint32_t* __restrict__ out_q,
+    // FP32_BOUNDARY(reason=host_boundary, proof=1D per-row quantization scale vector [M] paired with packed int8x4 output; 4*M bytes)
+    float* __restrict__ out_scale, int m_dim, int n_dim, int k_dim, float eps
+) {
+    gpu_triage_cg::l2_down_resadd_norm_i8_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        x_q, x_scales, w_down_q, w_down_scale, res_q_io, res_scales_io, gamma, out_q, out_scale, m_dim, n_dim, k_dim, eps
+    );
+}
+// @tmpl:end sublayer_down_resadd_norm_i8
+
+// @tmpl:begin embed_f32_out_params
+    // FP32_BOUNDARY(reason=host_boundary, proof=Embedding FP32 output [n_tokens, D] for host/norm input; 4*n_tokens*D bytes)
+    float* __restrict__ y_out,
+    uint16_t* __restrict__ y_scales,
+// @tmpl:end embed_f32_out_params
+
+// @tmpl:begin embed_lookup
+// Launch geometry: grid = (n_tokens, 1, 1), block = (@@THREADS@@, 1, 1) | Quantized embed lookup (q8_0/q4_k/q6_k/fp16 -> @@IO_DTYPE@@)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int32_t* __restrict__ token_ids,
+    const uint8_t* __restrict__ table_bytes,
+@@Y_OUT_PARAMS@@    int n_tokens, int vocab_size, int d_dim, int row_bytes, int fmt
+) {
+    gpu_triage_cg::embed_quant_lookup_impl<gpu_triage_cg::@@POLICY_STRUCT@@, @@OUT_TY@@>(
+        token_ids, table_bytes, y_out, y_scales, n_tokens, vocab_size, d_dim, row_bytes, fmt
+    );
+}
+// @tmpl:end embed_lookup
+
+// @tmpl:begin sample_topk_topp
+// Launch geometry: grid = (n_batch, 1, 1), block = (@@THREADS@@, 1, 1) | 0-D2H GPU sampler + LogitRectifier + Philox-4x32-10
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ logits,
+    const int32_t* __restrict__ token_ids,
+    const int32_t* __restrict__ token_counts,
+    const uint32_t* __restrict__ rectifier_script_mask,
+    const uint32_t* __restrict__ rectifier_hesit_mask,
+    int32_t* __restrict__ out_token_ids,
+    int n_batch, int vocab_size, int hist_len,
+    float inv_temp, float rep_penalty, float freq_penalty, float pres_penalty,
+    int top_k, float top_p, float min_p, float rectifier_pen, int repeat_triggered,
+    uint64_t rng_seed, uint64_t step_offset
+) {
+    gpu_triage_cg::sample_topkp_minp_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        logits, token_ids, token_counts, rectifier_script_mask, rectifier_hesit_mask, out_token_ids,
+        n_batch, vocab_size, hist_len, inv_temp, rep_penalty, freq_penalty, pres_penalty,
+        top_k, top_p, min_p, rectifier_pen, repeat_triggered, rng_seed, step_offset
+    );
+}
+// @tmpl:end sample_topk_topp
+
+// @tmpl:begin vision_patch_embed_conv
+// Launch geometry: grid = ((d_out + @@THREADS_M1@@) / @@THREADS@@, max_img_tokens, n_imgs), block = (@@THREADS@@, 1, 1) | Conv2D/3D patchify embed
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ src_pixels, const float* __restrict__ weight, const float* __restrict__ bias,
+    const int32_t* __restrict__ grid_thw, const int32_t* __restrict__ cu_seqlens,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Patch-embedding output tokens [total_tokens, d_out] in FP32; 0 ATOM/RED)
+    float* __restrict__ out_tokens, int n_imgs, int c_in, int p_t, int p_h, int p_w, int d_out
+) {
+    gpu_triage_cg::vision_patch_embed_conv_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        src_pixels, weight, bias, grid_thw, cu_seqlens, out_tokens, n_imgs, c_in, p_t, p_h, p_w, d_out
+    );
+}
+// @tmpl:end vision_patch_embed_conv
+
+// @tmpl:begin vision_mrope_2d
+// Launch geometry: grid = (total_tokens, 1, 1), block = (@@THREADS@@, 1, 1) | 2D/3D M-RoPE over grid_thw + cu_seqlens
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ x_in, const int32_t* __restrict__ grid_thw, const int32_t* __restrict__ cu_seqlens,
+    // FP32_BOUNDARY(reason=host_boundary, proof=M-RoPE rotated activations [total_tokens, n_heads, head_dim] in FP32; 0 ATOM/RED)
+    float* __restrict__ x_out, int n_imgs, int total_tokens, int n_heads, int head_dim,
+    int mrope_t, int mrope_h, int mrope_w, double neg_two_log2_theta_over_d
+) {
+    gpu_triage_cg::vision_mrope_2d_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        x_in, grid_thw, cu_seqlens, x_out, n_imgs, total_tokens, n_heads, head_dim, mrope_t, mrope_h, mrope_w, neg_two_log2_theta_over_d
+    );
+}
+// @tmpl:end vision_mrope_2d
+
+// @tmpl:begin vision_spatial_merge
+// Launch geometry: grid = (total_merged_tokens, 1, 1), block = (@@THREADS@@, 1, 1) | Spatial pixel/token merge over grid_thw + cu_seqlens
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ src_tokens, const int32_t* __restrict__ grid_thw, const int32_t* __restrict__ cu_seqlens,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Merged spatial tokens [total_merged, mh*mw*d_dim] in FP32; 0 ATOM/RED)
+    float* __restrict__ out_merged, int n_imgs, int total_merged_tokens, int d_dim, int merge_h, int merge_w
+) {
+    gpu_triage_cg::vision_spatial_merge_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        src_tokens, grid_thw, cu_seqlens, out_merged, n_imgs, total_merged_tokens, d_dim, merge_h, merge_w
+    );
+}
+// @tmpl:end vision_spatial_merge
+
+// @tmpl:begin collective_allreduce_1shot_2shot
+// Launch geometry: grid = (n_ctas, 1, 1), block = (@@THREADS@@, 1, 1) | 1-shot/2-shot All-Reduce (posted-write epoch sync, 0 ATOM/RED)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ const* __restrict__ peer_ptrs,
+    // FP32_BOUNDARY(reason=host_boundary, proof=All-Reduce output shard/buffer [n_elems] in FP32; 0 ATOM/RED)
+    float* __restrict__ out_ptr, uint64_t* __restrict__ peer_flags, int32_t* __restrict__ d_fault_code,
+    int rank, int world_size, int n_elems, int mode, uint64_t epoch, int max_spins
+) {
+    gpu_triage_cg::collective_allreduce_1shot_2shot_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        peer_ptrs, out_ptr, peer_flags, d_fault_code, rank, world_size, n_elems, mode, epoch, max_spins
+    );
+}
+// @tmpl:end collective_allreduce_1shot_2shot
+
+// @tmpl:begin collective_allgather_rs
+// Launch geometry: grid = (n_recv_tokens, 1, 1), block = (@@THREADS@@, 1, 1) | Pull-gather MoE All-to-All (0 indirect writes, 0 ATOM/RED)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ const* __restrict__ peer_ptrs,
+    const int32_t* __restrict__ peer_src_rows, const int32_t* __restrict__ peer_src_ranks,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Local MoE All-to-All received tokens [n_recv_tokens, token_dim] in FP32; 0 ATOM/RED)
+    float* __restrict__ recv_out, int rank, int world_size, int n_recv_tokens, int token_dim
+) {
+    gpu_triage_cg::collective_moe_alltoall_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        peer_ptrs, peer_src_rows, peer_src_ranks, recv_out, rank, world_size, n_recv_tokens, token_dim
+    );
+}
+// @tmpl:end collective_allgather_rs
+
+// @tmpl:begin train_bwd_ozaki2_crt_gemm
+// Launch geometry: grid = ((n_dim + @@W_CTA_X8_M1@@) / @@W_CTA_X8@@, (m_dim + 15) / 16, 1), block = (@@THREADS@@, 1, 1) | Ozaki-II CRT IMMA.S8
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int32_t* __restrict__ a_i32, const int32_t* __restrict__ b_i32, int32_t* __restrict__ c_i32,
+    int m_dim, int n_dim, int k_dim
+) {
+    gpu_triage_cg::train_ozaki2_crt_gemm_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(a_i32, b_i32, c_i32, m_dim, n_dim, k_dim);
+}
+// @tmpl:end train_bwd_ozaki2_crt_gemm
+
+// @tmpl:begin train_bwd_ozaki3_gemm
+// Launch geometry: grid = ((n_dim + @@W_CTA_X8_M1@@) / @@W_CTA_X8@@, (m_dim + 15) / 16, 1), block = (@@THREADS@@, 1, 1) | Ozaki-3 s8/u8 IMMA + ESC
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ a_f32, const float* __restrict__ b_f32,
+    // FP32_BOUNDARY(reason=training_state, proof=Ozaki-3 FP32-grade GEMM output [M, N] via s8/u8 IMMA.16832; 4*M*N bytes)
+    float* __restrict__ c_f32, int32_t* __restrict__ tile_slices_out,
+    int m_dim, int n_dim, int k_dim, int target_bits
+) {
+    gpu_triage_cg::train_ozaki3_gemm_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(a_f32, b_f32, c_f32, tile_slices_out, m_dim, n_dim, k_dim, target_bits);
+}
+// @tmpl:end train_bwd_ozaki3_gemm
+
+// @tmpl:begin train_bwd_fp8_2lvl_splitk_stage1
+// Stage-1 launch geometry: grid = ((n_dim + 63) / 64, (m_dim + 31) / 32, n_splits [rec=@@S_REC@@]), block = (@@THREADS@@, 1, 1) | Tiled FP8 2-level Split-K (0 ATOM/RED)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint8_t* __restrict__ a_e4m3, const uint8_t* __restrict__ b_e4m3,
+    // FP32_BOUNDARY(reason=split_partial, proof=Split-K Stage-1 FP8 backward partials [S, M, N] consumed once deterministically)
+    float* __restrict__ d_part, float scale_a, float scale_b, int m_dim, int n_dim, int k_dim, int n_splits
+) {
+    gpu_triage_cg::train_fp8_bwd_2lvl_range_impl<gpu_triage_cg::@@POLICY_STRUCT@@, true>(a_e4m3, b_e4m3, d_part, scale_a, scale_b, m_dim, n_dim, k_dim, n_splits);
+}
+// @tmpl:end train_bwd_fp8_2lvl_splitk_stage1
+
+// @tmpl:begin train_bwd_fp8_2lvl_splitk_reduce
+
+// Stage-2 launch geometry: grid = (((m_dim * n_dim + 3) / 4 + @@THREADS_M1@@) / @@THREADS@@, 1, 1), block = (@@THREADS@@, 1, 1) | float4 deterministic Split-K reduce
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@_reduce(
+    // FP32_BOUNDARY(reason=split_partial, proof=Split-K Stage-1 FP8 backward partials [S, M, N] consumed once deterministically)
+    const float* __restrict__ d_part,
+    // FP32_BOUNDARY(reason=training_state, proof=Reduced backward GEMM output [M, N] in FP32; 4*M*N bytes)
+    float* __restrict__ c_f32, float scale_a, float scale_b, int m_dim, int n_dim, int n_splits
+) {
+    gpu_triage_cg::train_fp8_bwd_splitk_reduce_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(d_part, c_f32, scale_a, scale_b, m_dim, n_dim, n_splits);
+}
+// @tmpl:end train_bwd_fp8_2lvl_splitk_reduce
+
+// @tmpl:begin train_bwd_fp8_2lvl_single
+// Launch geometry: grid = ((n_dim + 63) / 64, (m_dim + 31) / 32, 1), block = (@@THREADS@@, 1, 1) | Tiled 32x64x32 FP8 2-level FP32 promotion
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint8_t* __restrict__ a_e4m3, const uint8_t* __restrict__ b_e4m3,
+    // FP32_BOUNDARY(reason=training_state, proof=Two-level FP32-promoted backward GEMM output [M, N]; 4*M*N bytes)
+    float* __restrict__ c_f32, float scale_a, float scale_b, int m_dim, int n_dim, int k_dim
+) {
+    gpu_triage_cg::train_fp8_bwd_2lvl_range_impl<gpu_triage_cg::@@POLICY_STRUCT@@, false>(a_e4m3, b_e4m3, c_f32, scale_a, scale_b, m_dim, n_dim, k_dim, 1);
+}
+// @tmpl:end train_bwd_fp8_2lvl_single
+
+// @tmpl:begin train_bwd_rmsnorm
+// Stage-1 launch geometry: grid = ((n_rows + @@W_CTA_M1@@) / @@W_CTA@@, 1, 1), block = (@@THREADS@@, 1, 1) | RMSNorm backward
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ dy, const float* __restrict__ x, const float* __restrict__ gamma, const float* __restrict__ rstd,
+    // FP32_BOUNDARY(reason=training_state, proof=RMSNorm backward dX [M, D] in FP32; 4*M*D bytes)
+    float* __restrict__ dx,
+    // FP32_BOUNDARY(reason=training_state, proof=Deterministic per-row dGamma partials [M, D]; 4*M*D bytes)
+    float* __restrict__ dg_part, int n_rows, int dim
+) {
+    gpu_triage_cg::train_rmsnorm_bwd_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(dy, x, gamma, rstd, dx, dg_part, n_rows, dim);
+}
+
+// Stage-2 launch geometry: grid = ((dim + @@THREADS_M1@@) / @@THREADS@@, 1, 1), block = (@@THREADS@@, 1, 1) | deterministic float4 dGamma reduce (0 ATOM/RED)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@_dgamma_reduce(
+    // FP32_BOUNDARY(reason=training_state, proof=Deterministic per-row dGamma partials [M, D]; 0 ATOM/RED)
+    const float* __restrict__ dg_part,
+    // FP32_BOUNDARY(reason=training_state, proof=Reduced dGamma gradient [D] in FP32; 4*D bytes)
+    float* __restrict__ dgamma, int n_rows, int dim
+) {
+    gpu_triage_cg::train_rmsnorm_dgamma_reduce_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(dg_part, dgamma, n_rows, dim);
+}
+// @tmpl:end train_bwd_rmsnorm
+
+// @tmpl:begin train_bwd_rope
+// Launch geometry: grid = ((n_rows * (head_dim / 2) + @@THREADS_M1@@) / @@THREADS@@, 1, 1), block = (@@THREADS@@, 1, 1) | FP64-Horner RoPE bwd
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ dy, const int32_t* __restrict__ pos,
+    // FP32_BOUNDARY(reason=training_state, proof=RoPE backward dX [N, D] in FP32; 4*N*D bytes)
+    float* __restrict__ dx, int n_rows, int head_dim, double neg_two_log2_theta_over_d
+) {
+    gpu_triage_cg::train_rope_bwd_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(dy, pos, dx, n_rows, head_dim, neg_two_log2_theta_over_d);
+}
+// @tmpl:end train_bwd_rope
+
+// @tmpl:begin train_bwd_swiglu
+// Launch geometry: grid = ((n_elems + @@THREADS_M1@@) / @@THREADS@@, 1, 1), block = (@@THREADS@@, 1, 1) | SwiGLU backward
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ dy, const float* __restrict__ gate, const float* __restrict__ up,
+    // FP32_BOUNDARY(reason=training_state, proof=SwiGLU backward dGate [N] in FP32; 4*N bytes)
+    float* __restrict__ dgate,
+    // FP32_BOUNDARY(reason=training_state, proof=SwiGLU backward dUp [N] in FP32; 4*N bytes)
+    float* __restrict__ dup, int n_elems
+) {
+    gpu_triage_cg::train_swiglu_bwd_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(dy, gate, up, dgate, dup, n_elems);
+}
+// @tmpl:end train_bwd_swiglu
+
+// @tmpl:begin train_bwd_sqrelu
+// Launch geometry: grid = ((n_elems + @@THREADS_M1@@) / @@THREADS@@, 1, 1), block = (@@THREADS@@, 1, 1) | SqReLU backward
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ dy, const float* __restrict__ x,
+    // FP32_BOUNDARY(reason=training_state, proof=Squared-ReLU backward dX [N] in FP32; 4*N bytes)
+    float* __restrict__ dx, int n_elems
+) {
+    gpu_triage_cg::train_sqrelu_bwd_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(dy, x, dx, n_elems);
+}
+// @tmpl:end train_bwd_sqrelu
+
+// @tmpl:begin train_bwd_flash_attn
+// Forward(LSE) launch: grid=((seq_len+15)/16, batch*n_q_heads, 1), block=(@@THREADS@@,1,1) | Ozaki-2 IMMA causal GQA FlashAttn-2
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@_fwd_lse(
+    const float* __restrict__ q_ptr, const float* __restrict__ k_ptr, const float* __restrict__ v_ptr,
+    // FP32_BOUNDARY(reason=training_state, proof=Causal GQA FlashAttn-2 forward output O [B, Hq, S, D] saved for backward)
+    float* __restrict__ o_ptr,
+    // FP32_BOUNDARY(reason=host_boundary, proof=1D per-query log-sum-exp LSE [B, Hq, S] for backward)
+    float* __restrict__ lse_ptr,
+    int batch, int n_q_heads, int n_kv_heads, int seq_len, int head_dim, float sm_scale
+) {
+    gpu_triage_cg::train_fa2_fwd_lse_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(q_ptr, k_ptr, v_ptr, o_ptr, lse_ptr, batch, n_q_heads, n_kv_heads, seq_len, head_dim, sm_scale);
+}
+
+// Backward dQ launch: grid=((seq_len+15)/16, batch*n_q_heads, 1), block=(@@THREADS@@,1,1) | 0 ATOM/RED
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@_dq(
+    const float* __restrict__ q_ptr, const float* __restrict__ k_ptr, const float* __restrict__ v_ptr,
+    const float* __restrict__ o_ptr, const float* __restrict__ do_ptr, const float* __restrict__ lse_ptr,
+    // FP32_BOUNDARY(reason=training_state, proof=FlashAttn-2 backward gradient dQ [B, Hq, S, D]; 0 ATOM/RED)
+    float* __restrict__ dq_ptr,
+    int batch, int n_q_heads, int n_kv_heads, int seq_len, int head_dim, float sm_scale
+) {
+    gpu_triage_cg::train_fa2_bwd_dq_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(q_ptr, k_ptr, v_ptr, o_ptr, do_ptr, lse_ptr, dq_ptr, batch, n_q_heads, n_kv_heads, seq_len, head_dim, sm_scale);
+}
+
+// Backward dKV (LPT) launch: grid=((seq_len+15)/16, batch*n_kv_heads, 1), block=(@@THREADS@@,1,1) | LPT cross-head, 0 ATOM/RED
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ q_ptr, const float* __restrict__ k_ptr, const float* __restrict__ v_ptr,
+    const float* __restrict__ o_ptr, const float* __restrict__ do_ptr, const float* __restrict__ lse_ptr,
+    // FP32_BOUNDARY(reason=training_state, proof=FlashAttn-2 backward gradient dK [B, Hkv, S, D]; LPT, 0 ATOM/RED)
+    float* __restrict__ dk_ptr,
+    // FP32_BOUNDARY(reason=training_state, proof=FlashAttn-2 backward gradient dV [B, Hkv, S, D]; LPT, 0 ATOM/RED)
+    float* __restrict__ dv_ptr,
+    int batch, int n_q_heads, int n_kv_heads, int seq_len, int head_dim, float sm_scale
+) {
+    gpu_triage_cg::train_fa2_bwd_dkv_lpt_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(q_ptr, k_ptr, v_ptr, o_ptr, do_ptr, lse_ptr, dk_ptr, dv_ptr, batch, n_q_heads, n_kv_heads, seq_len, head_dim, sm_scale);
+}
+// @tmpl:end train_bwd_flash_attn
+
+// @tmpl:begin train_bwd_gdn
+// Launch geometry: grid=(n_chunks, split_dv, 1), block=(@@THREADS@@, 1, 1) | Ozaki-2 log-space WY GDN bwd (H_32 + split-DV)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ q_in, const float* __restrict__ k_in, const float* __restrict__ v_in,
+    const float* __restrict__ log_g_in, const float* __restrict__ beta_in, const float* __restrict__ do_in,
+    // FP32_BOUNDARY(reason=training_state, proof=GDN backward dQ [n_chunks, 16, D] in FP32; 0 ATOM/RED)
+    float* __restrict__ dq_out,
+    // FP32_BOUNDARY(reason=training_state, proof=GDN backward dK [n_chunks, 16, D] in FP32; 0 ATOM/RED)
+    float* __restrict__ dk_out,
+    // FP32_BOUNDARY(reason=training_state, proof=GDN backward dV [n_chunks, 16, Dv] in FP32; 2-way split-DV, 0 ATOM/RED)
+    float* __restrict__ dv_out,
+    // FP32_BOUNDARY(reason=training_state, proof=GDN backward dLogG [n_chunks, 16] in FP32)
+    float* __restrict__ dlogg_out,
+    // FP32_BOUNDARY(reason=training_state, proof=GDN backward dBeta [n_chunks, 16] in FP32)
+    float* __restrict__ dbeta_out,
+    int n_chunks, int dim_k, int dim_v, int split_dv
+) {
+    gpu_triage_cg::train_gdn_bwd_chunk_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(q_in, k_in, v_in, log_g_in, beta_in, do_in, dq_out, dk_out, dv_out, dlogg_out, dbeta_out, n_chunks, dim_k, dim_v, split_dv);
+}
+// @tmpl:end train_bwd_gdn
+
+// @tmpl:begin train_bwd_trit5_dx
+// Launch geometry: grid=((k_dim+@@W_CTA_X20_M1@@)/@@W_CTA_X20@@, m_dim, 1), block=(@@THREADS@@, 1, 1) | 5-trit SWAR base-3 backward dX
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int8_t* __restrict__ dy_i8, const int32_t* __restrict__ dy_isum, const float* __restrict__ dy_scale,
+    const uint8_t* __restrict__ w_t5, const float* __restrict__ w_scale,
+    // FP32_BOUNDARY(reason=training_state, proof=5-trit backward activation gradient dX [M, K] in FP32; 0 SMEM LUT)
+    float* __restrict__ dx_out, int m_dim, int n_dim, int k_dim
+) {
+    gpu_triage_cg::train_trit5_bwd_dx_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(dy_i8, dy_isum, dy_scale, w_t5, w_scale, dx_out, m_dim, n_dim, k_dim);
+}
+// @tmpl:end train_bwd_trit5_dx
+
+// @tmpl:begin train_bwd_lora_fused_gemm
+// Launch geometry: grid=((n_dim+63)/64, (m_dim+15)/16, 1), block=(@@THREADS@@, 1, 1) | Fused IMMA.16832 LoRA forward
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int8_t* __restrict__ x_i8, const int8_t* __restrict__ w_base_i8,
+    const int8_t* __restrict__ lora_a_i8, const int8_t* __restrict__ lora_b_i8,
+    const float* __restrict__ x_scale, const float* __restrict__ w_scale, const float* __restrict__ lora_scale,
+    // FP32_BOUNDARY(reason=training_state, proof=Fused LoRA forward output Y [M, N] in FP32; 0 DRAM intermediate)
+    float* __restrict__ y_out, int m_dim, int n_dim, int k_dim, int rank, float alpha
+) {
+    gpu_triage_cg::train_lora_fused_gemm_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(x_i8, w_base_i8, lora_a_i8, lora_b_i8, x_scale, w_scale, lora_scale, y_out, m_dim, n_dim, k_dim, rank, alpha);
+}
+// @tmpl:end train_bwd_lora_fused_gemm
+
+// @tmpl:begin train_bwd_conv1d
+// Launch geometry: grid=(channels, 1, 1), block=(@@THREADS@@, 1, 1) | Causal depthwise Conv1D backward
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ dy, const float* __restrict__ x, const float* __restrict__ w,
+    // FP32_BOUNDARY(reason=training_state, proof=Causal depthwise Conv1D backward dX [B, D, T] in FP32)
+    float* __restrict__ dx,
+    // FP32_BOUNDARY(reason=training_state, proof=Causal depthwise Conv1D backward dW [D, K] in FP32; 0 ATOM/RED)
+    float* __restrict__ dw, int batch, int channels, int seq_len, int k_size
+) {
+    gpu_triage_cg::train_conv1d_bwd_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(dy, x, w, dx, dw, batch, channels, seq_len, k_size);
+}
+// @tmpl:end train_bwd_conv1d
+
+// @tmpl:begin train_bwd_embed
+// Launch geometry: grid=(vocab_size, 1, 1), block=(@@THREADS@@, 1, 1) | Deterministic bucketed embed VJP (0 ATOM/RED)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ dy, const int32_t* __restrict__ bucket_offsets, const int32_t* __restrict__ bucket_positions,
+    // FP32_BOUNDARY(reason=training_state, proof=Deterministic bucketed embedding gradient dEmbed [V, D] in FP32; 0 ATOM/RED)
+    float* __restrict__ d_embed, int vocab_size, int d_dim
+) {
+    gpu_triage_cg::train_embed_bwd_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(dy, bucket_offsets, bucket_positions, d_embed, vocab_size, d_dim);
+}
+// @tmpl:end train_bwd_embed
+
+// @tmpl:begin train_bwd_generic_dx
+// Launch geometry: grid = (n_rows, 1, 1), block = (@@THREADS@@, 1, 1) | Single-pass SMEM (V<=4096) / online CE backward
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ logits, const int32_t* __restrict__ targets,
+    // FP32_BOUNDARY(reason=training_state, proof=Online cross-entropy backward dLogits [B, V] in FP32; 4*B*V bytes)
+    float* __restrict__ dlogits,
+    // FP32_BOUNDARY(reason=host_boundary, proof=1D per-row CE loss [B]; 4*B bytes)
+    float* __restrict__ losses, int n_rows, int vocab_size, float inv_active_rows
+) {
+    gpu_triage_cg::train_cross_entropy_bwd_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(logits, targets, dlogits, losses, n_rows, vocab_size, inv_active_rows);
+}
+// @tmpl:end train_bwd_generic_dx
+
+// @tmpl:begin train_opt_lion_fused
+// Launch geometry: grid = (((n_elems + 3) / 4 + @@THREADS_M1@@) / @@THREADS@@, 1, 1), block = (@@THREADS@@, 1, 1) | Fused Lion
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    // FP32_BOUNDARY(reason=training_state, proof=Lion master weight buffer [N] in FP32; 4*N bytes)
+    float* __restrict__ w,
+    // FP32_BOUNDARY(reason=training_state, proof=Lion momentum buffer [N] in FP32; 4*N bytes)
+    float* __restrict__ m, const float* __restrict__ g,
+    int n_elems, float lr, float wd, float b1, float b2, float clip_scale
+) {
+    gpu_triage_cg::train_lion_fused_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(w, m, g, n_elems, lr, wd, b1, b2, clip_scale);
+}
+// @tmpl:end train_opt_lion_fused
+
+// @tmpl:begin train_opt_grad_norm_clip
+// Stage-1 launch geometry: grid=(n_parts, 1, 1) block=(@@THREADS@@, 1, 1) | Deterministic 2-step L2 grad-norm clip (0 ATOM/RED)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ g,
+    // FP32_BOUNDARY(reason=split_partial, proof=Deterministic Stage-1 per-CTA L2 squared-norm partial [n_parts]; 4*P bytes)
+    float* __restrict__ part_sq,
+    // FP32_BOUNDARY(reason=split_partial, proof=Deterministic Stage-1 per-CTA max-abs partial [n_parts] for Inf/NaN guard; 4*P bytes)
+    float* __restrict__ part_max, int n_elems, int n_parts
+) {
+    gpu_triage_cg::train_grad_norm_clip_part_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(g, part_sq, part_max, n_elems, n_parts);
+}
+
+// Stage-2 launch geometry: grid=(1, 1, 1) block=(@@THREADS@@, 1, 1) | Deterministic final L2 norm + NaN-safe clip scale
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@_reduce(
+    const float* __restrict__ part_sq, const float* __restrict__ part_max,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Scalar final L2 gradient norm [1] consumed by optimizer/logger; 4 B)
+    float* __restrict__ out_norm,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Scalar final clip scale [1] (0 on non-finite) consumed by optimizer; 4 B)
+    float* __restrict__ out_clip_scale, int n_parts, float max_norm, float eps
+) {
+    gpu_triage_cg::train_grad_norm_clip_reduce_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(part_sq, part_max, out_norm, out_clip_scale, n_parts, max_norm, eps);
+}
+// @tmpl:end train_opt_grad_norm_clip
+
+// @tmpl:begin train_opt_adamw_q7_24
+// Stage-1 launch: grid=(((n_elems+3)/4+@@THREADS_M1@@)/@@THREADS@@, 1, 1), block=(@@THREADS@@, 1, 1) | Pure-INT Q7.24 AdamW
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    int32_t* __restrict__ w_q24, int32_t* __restrict__ m_q24, int32_t* __restrict__ v_q24,
+    const float* __restrict__ g, int n_elems, float lr, float wd, float b1, float b2,
+    float inv_bc1, float inv_bc2, float eps, float clip_scale, uint32_t sr_seed
+) {
+    gpu_triage_cg::train_adamw_q7_24_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(w_q24, m_q24, v_q24, g, n_elems, lr, wd, b1, b2, inv_bc1, inv_bc2, eps, clip_scale, sr_seed);
+}
+
+// Batch-prep launch: grid=(1, 1, 1), block=(@@THREADS@@, 1, 1) | alignas(64) TrainBatchCtl PCG RNG (0 host sync, 0 atomics)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@_batch_prep(
+    gpu_triage_cg::TrainBatchCtl* __restrict__ ctl, const int32_t* __restrict__ corpus_tokens,
+    int32_t* __restrict__ out_input_ids, int32_t* __restrict__ out_targets, uint32_t* __restrict__ out_sample_ids
+) {
+    gpu_triage_cg::train_batch_prep_pcg_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(ctl, corpus_tokens, out_input_ids, out_targets, out_sample_ids);
+}
+// @tmpl:end train_opt_adamw_q7_24
+
+// @tmpl:begin train_opt_adamw_8bit_ue8m7
+// Launch geometry: grid = (((n_elems + 31) / 32 + @@W_CTA_M1@@) / @@W_CTA@@, 1, 1), block = (@@THREADS@@, 1, 1) | Block-32 8-bit UE8M7 AdamW
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    // FP32_BOUNDARY(reason=training_state, proof=AdamW-8bit master weight buffer [N] in FP32; 4*N bytes)
+    float* __restrict__ w, int8_t* __restrict__ m_q, uint16_t* __restrict__ m_sc, uint8_t* __restrict__ v_q, uint16_t* __restrict__ v_sc,
+    const float* __restrict__ g, int n_elems, float lr, float wd, float b1, float b2, float inv_bc1, float inv_bc2, float eps, float clip_scale, uint32_t sr_seed
+) {
+    gpu_triage_cg::train_adamw_8bit_ue8m7_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(w, m_q, m_sc, v_q, v_sc, g, n_elems, lr, wd, b1, b2, inv_bc1, inv_bc2, eps, clip_scale, sr_seed);
+}
+// @tmpl:end train_opt_adamw_8bit_ue8m7
+
+// @tmpl:begin train_opt_adamw_fp32_master
+// Launch geometry: grid = (((n_elems + 3) / 4 + @@THREADS_M1@@) / @@THREADS@@, 1, 1), block = (@@THREADS@@, 1, 1) | Fused AdamW
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    // FP32_BOUNDARY(reason=training_state, proof=AdamW master weight buffer [N] in FP32; 4*N bytes)
+    float* __restrict__ w,
+    // FP32_BOUNDARY(reason=training_state, proof=AdamW 1st moment buffer [N] in FP32; 4*N bytes)
+    float* __restrict__ m,
+    // FP32_BOUNDARY(reason=training_state, proof=AdamW 2nd moment buffer [N] in FP32; 4*N bytes)
+    float* __restrict__ v, const float* __restrict__ g,
+    int n_elems, float lr, float wd, float b1, float b2, float inv_bc1, float inv_bc2, float eps, float clip_scale
+) {
+    gpu_triage_cg::train_adamw_fused_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(w, m, v, g, n_elems, lr, wd, b1, b2, inv_bc1, inv_bc2, eps, clip_scale);
+}
+// @tmpl:end train_opt_adamw_fp32_master
+
+// @tmpl:begin moe_rg_params
+    @@RG_XW_PARAMS@@
+    const float* scale_a, const float* row_scales,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c, int m_dim, int n_dim, int k_dim
+) {
+// @tmpl:end moe_rg_params
+
+// @tmpl:begin rung_bmma_params
+    const uint32_t* __restrict__ x_b1, const uint32_t* __restrict__ w_b1,
+    const float* __restrict__ scale_a, const float* __restrict__ row_scales,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c, int m_dim, int n_dim, int k_dim
+) {
+// @tmpl:end rung_bmma_params
+
+// @tmpl:begin rung_isa_dp4a_4row
+// Launch geometry: grid = (((n_dim + 3) / 4 + @@W_CTA_M1@@) / @@W_CTA@@, m_dim, 1), block = (@@THREADS@@, 1, 1) | 4-row dp4a
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@RG_PARAMS@@
+    gpu_triage_cg::rung_sm61_dp4a_4row_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(x_i8, w_i8, scale_a, row_scales, d_c, m_dim, n_dim, k_dim);
+}
+// @tmpl:end rung_isa_dp4a_4row
+
+// @tmpl:begin rung_isa_hmma_884
+// Launch geometry: grid = ((n_dim + 63) / 64, (m_dim + 63) / 64, 1), block = (@@THREADS@@, 1, 1) | Volta sm_70 HMMA.884
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@RG_PARAMS@@
+    gpu_triage_cg::rung_sm70_hmma884_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(x_i8, w_i8, scale_a, row_scales, d_c, m_dim, n_dim, k_dim);
+}
+// @tmpl:end rung_isa_hmma_884
+
+// @tmpl:begin rung_isa_imma_8816_s8
+// Launch geometry: grid = ((n_dim + 63) / 64, (m_dim + 31) / 32, 1), block = (@@THREADS@@, 1, 1) | sm_75 tiled 32x64x32 IMMA.8816 (check has_tensor_cores_live)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@RG_PARAMS@@
+    gpu_triage_cg::rung_sm75_imma8816_s8_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(x_i8, w_i8, scale_a, row_scales, d_c, m_dim, n_dim, k_dim);
+}
+// @tmpl:end rung_isa_imma_8816_s8
+
+// @tmpl:begin rung_isa_imma_8832_s4
+// Launch geometry: grid = ((n_dim + 63) / 64, (m_dim + 31) / 32, 1), block = (@@THREADS@@, 1, 1) | sm_75 tiled 32x64x64 IMMA.8832.S4 (check has_tensor_cores_live)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint32_t* __restrict__ x_s4, const uint32_t* __restrict__ w_s4,
+    const float* __restrict__ scale_a, const float* __restrict__ row_scales,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c, int m_dim, int n_dim, int k_dim
+) {
+    gpu_triage_cg::rung_sm75_imma8832_s4_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(x_s4, w_s4, scale_a, row_scales, d_c, m_dim, n_dim, k_dim);
+}
+// @tmpl:end rung_isa_imma_8832_s4
+
+// @tmpl:begin rung_isa_bmma_88128_xor
+// Launch geometry: grid = ((n_dim + 63) / 64, (m_dim + 31) / 32, 1), block = (@@THREADS@@, 1, 1) | sm_75 tiled 32x64x256 BMMA.88128.XOR
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@BMMA_PARAMS@@
+    gpu_triage_cg::rung_sm75_bmma88128_xor_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(x_b1, w_b1, scale_a, row_scales, d_c, m_dim, n_dim, k_dim);
+}
+// @tmpl:end rung_isa_bmma_88128_xor
+
+// @tmpl:begin rung_isa_bmma_168256_and
+// Launch geometry: grid = ((n_dim + 63) / 64, (m_dim + 31) / 32, 1), block = (@@THREADS@@, 1, 1) | sm_80..sm_90a tiled 32x64x256 BMMA.168256.AND
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@BMMA_PARAMS@@
+    gpu_triage_cg::rung_bmma168256_and_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(x_b1, w_b1, scale_a, row_scales, d_c, m_dim, n_dim, k_dim);
+}
+// @tmpl:end rung_isa_bmma_168256_and
+
+// @tmpl:begin rung_isa_wgmma_fp8_ws
+// Launch geometry: grid = ((n_dim + 63) / 64, (m_dim + 63) / 64, 1), block = (@@THREADS@@, 1, 1) | Hopper sm_90a WGMMA+TMA+setmaxnreg+PDL
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@RG_PARAMS@@
+    gpu_triage_cg::rung_sm90a_wgmma_impl<gpu_triage_cg::@@POLICY_STRUCT@@, true>(x_in, w_in, scale_a, row_scales, d_c, m_dim, n_dim, k_dim);
+}
+// @tmpl:end rung_isa_wgmma_fp8_ws
+
+// @tmpl:begin rung_isa_wgmma_s8_tma
+// Launch geometry: grid = ((n_dim + 63) / 64, (m_dim + 63) / 64, 1), block = (@@THREADS@@, 1, 1) | Hopper sm_90a IGMMA S8+TMA+setmaxnreg+PDL
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@RG_PARAMS@@
+    gpu_triage_cg::rung_sm90a_wgmma_impl<gpu_triage_cg::@@POLICY_STRUCT@@, false>(reinterpret_cast<const uint8_t*>(x_i8), reinterpret_cast<const uint8_t*>(w_i8), scale_a, row_scales, d_c, m_dim, n_dim, k_dim);
+}
+// @tmpl:end rung_isa_wgmma_s8_tma
+
+// @tmpl:begin rung_isa_tcgen05_s8_tma
+// Launch geometry: grid = ((n_dim + 63) / 64, (m_dim + 63) / 64, 1), block = (@@THREADS@@, 1, 1) | ISA_TEMPLATE (no live Blackwell DC silicon) | sm_100a tcgen05 S8+TMA+TMEM+PDL
+// SMEM_BYTE_WIDE_OK(reason=warp_broadcast_zero_bc, proof=ptxas 13.5 emits 1 predicated STS.U8 initializing mbarrier.init byte field on sm_100a; 0 user byte-wide SMEM ops)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@RG_PARAMS@@
+    gpu_triage_cg::rung_sm100a_tcgen05_s8_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(x_i8, w_i8, scale_a, row_scales, d_c, m_dim, n_dim, k_dim);
+}
+// @tmpl:end rung_isa_tcgen05_s8_tma
+
+// @tmpl:begin rung_isa_tcgen05_utc
+// Launch geometry: grid = ((n_dim + 3) / 4, (m_dim + 31) / 32, 1), block = (@@THREADS@@, 1, 1) | ISA_TEMPLATE (no live Blackwell DC silicon) | sm_100a tcgen05+TMEM+K-loop+CLC+credux.f32+PDL
+// SMEM_BYTE_WIDE_OK(reason=warp_broadcast_zero_bc, proof=ptxas 13.5 emits 1 predicated STS.U8 initializing mbarrier.init byte field on sm_100a; 0 user byte-wide SMEM ops)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    uint64_t desc_a, uint64_t desc_b, uint32_t idesc, uint32_t tmem_sfa, uint32_t tmem_sfb,
+    const float* __restrict__ scale_a, const float* __restrict__ row_scales,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c,
+    // FP32_BOUNDARY(reason=host_boundary, proof=1D per-M-tile absmax vector [(M+31)/32] from CREDUX.MAX.F32 (caller-safe if sized M); 4*ceil(M/32) bytes)
+    float* __restrict__ d_row_max, int m_dim, int n_dim, int k_tiles
+) {
+    gpu_triage_cg::rung_sm100a_tcgen05_impl<gpu_triage_cg::@@POLICY_STRUCT@@, @@IS_FP4@@>(desc_a, desc_b, idesc, tmem_sfa, tmem_sfb, scale_a, row_scales, d_c, d_row_max, m_dim, n_dim, k_tiles);
+}
+// @tmpl:end rung_isa_tcgen05_utc
+
+// @tmpl:begin rung_isa_tcgen05_utc_i8
+// Launch geometry: grid = ((n_dim + 3) / 4, (m_dim + 31) / 32, 1), block = (@@THREADS@@, 1, 1) | ISA_TEMPLATE (no live Blackwell DC silicon) | sm_100a tcgen05+TMEM+CLC+credux.f32+PDL (i8_ue8m7 out)
+// SMEM_BYTE_WIDE_OK(reason=warp_broadcast_zero_bc, proof=ptxas 13.5 emits 1 predicated STS.U8 initializing mbarrier.init byte field on sm_100a; 0 user byte-wide SMEM ops)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    uint64_t desc_a, uint64_t desc_b, uint32_t idesc, uint32_t tmem_sfa, uint32_t tmem_sfb,
+    const float* __restrict__ scale_a, const float* __restrict__ row_scales,
+    uint32_t* __restrict__ d_out_q, uint16_t* __restrict__ d_out_scales,
+    // FP32_BOUNDARY(reason=host_boundary, proof=1D per-M-tile absmax vector [(M+31)/32] from CREDUX.MAX.F32 (caller-safe if sized M); 4*ceil(M/32) bytes)
+    float* __restrict__ d_row_max, int m_dim, int n_dim, int k_tiles
+) {
+    gpu_triage_cg::rung_sm100a_tcgen05_i8_impl<gpu_triage_cg::@@POLICY_STRUCT@@, @@IS_FP4@@>(
+        desc_a, desc_b, idesc, tmem_sfa, tmem_sfb, scale_a, row_scales,
+        d_out_q, d_out_scales, d_row_max, m_dim, n_dim, k_tiles
+    );
+}
+// @tmpl:end rung_isa_tcgen05_utc_i8
+
+// @tmpl:begin rung_isa_omma_sf
+// Launch geometry: grid = ((n_dim + 15) / 16, (m_dim + 15) / 16, 1), block = (@@THREADS@@, 1, 1) | ISA_TEMPLATE (no live Blackwell RTX silicon) | sm_120a OMMA.SF+LDSM.8.MT1616 (16x16x64, 2x A reuse)@@CAP_NOTE@@
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint32_t* __restrict__ a_fp4, const uint32_t* __restrict__ b_fp4,
+    const uint32_t* __restrict__ sfa_words, const uint32_t* __restrict__ sfb_words,
+    // FP32_BOUNDARY(reason=host_boundary, proof=GEMM FP32 output matrix [M, N] consumed by host/downstream consumer; 4*M*N bytes)
+    float* __restrict__ d_c, int m_dim, int n_dim, int k_dim
+) {
+    gpu_triage_cg::rung_sm120a_omma_sf_impl<gpu_triage_cg::@@POLICY_STRUCT@@, @@IS_NVFP4@@>(a_fp4, b_fp4, sfa_words, sfb_words, d_c, m_dim, n_dim, k_dim);
+}
+// @tmpl:end rung_isa_omma_sf
+
+// @tmpl:begin rung_isa_omma_sf_i8
+// Launch geometry: grid = ((n_dim + 127) / 128, (m_dim + 15) / 16, 1), block = (@@THREADS@@, 1, 1) | ISA_TEMPLATE (no live Blackwell RTX silicon) | sm_120a OMMA.SF+LDSM.8.MT1616 (16x128 group, i8_ue8m7 out)@@CAP_NOTE@@
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint32_t* __restrict__ a_fp4, const uint32_t* __restrict__ b_fp4,
+    const uint32_t* __restrict__ sfa_words, const uint32_t* __restrict__ sfb_words,
+    const uint32_t* __restrict__ res_q_in, const uint16_t* __restrict__ res_scales_in,
+    uint32_t* __restrict__ d_out_q, uint16_t* __restrict__ d_out_scales,
+    float mix_scale, int m_dim, int n_dim, int k_dim
+) {
+    gpu_triage_cg::rung_sm120a_omma_sf_i8_impl<gpu_triage_cg::@@POLICY_STRUCT@@, @@IS_NVFP4@@>(
+        a_fp4, b_fp4, sfa_words, sfb_words, res_q_in, res_scales_in,
+        d_out_q, d_out_scales, mix_scale, m_dim, n_dim, k_dim
+    );
+}
+// @tmpl:end rung_isa_omma_sf_i8
+
+// @tmpl:begin rung_isa_imma_16832_s8
+// Launch geometry: grid = ((n_dim + 63) / 64, (m_dim + 31) / 32, 1), block = (@@THREADS@@, 1, 1) | Transposed tiled 32x64x64 SwapAB IMMA.16832.S8
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+@@RG_PARAMS@@
+    gpu_triage_cg::rung_transposed_imma_s8_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(x_i8, w_i8, scale_a, row_scales, d_c, m_dim, n_dim, k_dim);
+}
+// @tmpl:end rung_isa_imma_16832_s8
+
+// @tmpl:begin repack_flat_k16b
+// Launch geometry: grid = ((k_u4 + 15) / 16, (n_dim + 15) / 16, 1), block = (@@THREADS@@, 1, 1) | FlatK16B transpose
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint4* __restrict__ src, uint4* __restrict__ dst, int n_dim, int k_u4
+) {
+    gpu_triage_cg::repack_flat_k16b_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(src, dst, n_dim, k_u4);
+}
+// @tmpl:end repack_flat_k16b
+
+// @tmpl:begin repack_w8a8_g128
+// Launch geometry: grid = (((k_dim / 128) + @@WARPS_CTA@@ - 1) / @@WARPS_CTA@@, n_dim, 1), block = (@@THREADS@@, 1, 1) | FP8 -> INT8+UE8M7
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint32_t* __restrict__ src_fp8_u32, const void* __restrict__ src_scales,
+    uint32_t* __restrict__ dst_i8_u32, uint16_t* __restrict__ dst_scales_ue8m7,
+    int n_dim, int k_dim, int scale_mode
+) {
+    gpu_triage_cg::repack_w8a8_g128_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        src_fp8_u32, src_scales, dst_i8_u32, dst_scales_ue8m7, n_dim, k_dim, scale_mode
+    );
+}
+// @tmpl:end repack_w8a8_g128
+
+// @tmpl:begin repack_ozaki2_soa
+// Launch geometry: grid = ((n_dim + @@WARPS_CTA@@ - 1) / @@WARPS_CTA@@, 1, 1), block = (@@THREADS@@, 1, 1) | FP32 -> 2-limb Ozaki-2 SoA
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float4* __restrict__ src_f4, uint32_t* __restrict__ dst_w_hi, uint32_t* __restrict__ dst_w_lo,
+    // FP32_BOUNDARY(reason=host_boundary, proof=1D per-row Ozaki-2 scale vector [N] paired with w_hi/w_lo; 4*N bytes)
+    float* __restrict__ dst_sw_hi, int n_dim, int k_dim
+) {
+    gpu_triage_cg::repack_ozaki2_soa_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        src_f4, dst_w_hi, dst_w_lo, dst_sw_hi, n_dim, k_dim
+    );
+}
+// @tmpl:end repack_ozaki2_soa
+
+// @tmpl:begin repack_k5v5_split
+// Launch geometry: grid = ((n_rows + @@WARPS_CTA@@ - 1) / @@WARPS_CTA@@, 1, 1), block = (@@THREADS@@, 1, 1) | FP32 -> K5V5 hi4+lo1+sign+UE8M7
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float4* __restrict__ src_f4, uint32_t* __restrict__ dst_hi4_u32,
+    uint32_t* __restrict__ dst_lo1_u32, uint32_t* __restrict__ dst_sign_u32,
+    uint16_t* __restrict__ dst_scales_ue8m7, int n_rows, int head_dim
+) {
+    gpu_triage_cg::repack_k5v5_split_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        src_f4, dst_hi4_u32, dst_lo1_u32, dst_sign_u32, dst_scales_ue8m7, n_rows, head_dim
+    );
+}
+// @tmpl:end repack_k5v5_split
+
+// @tmpl:begin repack_block_r8
+// Launch geometry: grid = ((n_dim * (k_dim >> @@SHIFT_BITS@@) + @@THREADS_M1@@) / @@THREADS@@, 1, 1), block = (@@THREADS@@, 1, 1) | 8-row 18B SoA repack (@@QUANT@@)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint8_t* __restrict__ src, uint16_t* __restrict__ dst_d, uint32_t* __restrict__ dst_qs,
+    int n_dim, int k_dim
+) {
+    gpu_triage_cg::repack_block18_x8_impl<@@SHIFT_BITS@@, gpu_triage_cg::@@POLICY_STRUCT@@>(src, dst_d, dst_qs, n_dim, k_dim);
+}
+// @tmpl:end repack_block_r8
+
+// @tmpl:begin repack_planar_u4
+// Launch geometry: grid = ((n_dim * k_steps + @@THREADS_M1@@) / @@THREADS@@, 1, 1), block = (@@THREADS@@, 1, 1) | FlatK16B planar @@PLANES@@-plane u4 repack
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint4* __restrict__ src, uint4* __restrict__ dst, int n_dim, int k_steps
+) {
+    gpu_triage_cg::repack_planar_u4_impl<@@PLANES@@, gpu_triage_cg::@@POLICY_STRUCT@@>(src, dst, n_dim, k_steps);
+}
+// @tmpl:end repack_planar_u4
+
+// @tmpl:begin repack_planar_scales
+// Launch geometry: grid = ((n_grp + 31) / 32, (n_dim + 31) / 32, 1), block = (@@THREADS@@, 1, 1) | 32x32 tiled planar scale transpose (@@ELEM_TYPE@@)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const @@ELEM_TYPE@@* __restrict__ src, @@ELEM_TYPE@@* __restrict__ dst, int n_dim, int n_grp
+) {
+    gpu_triage_cg::repack_planar_scales_impl<@@ELEM_TYPE@@, gpu_triage_cg::@@POLICY_STRUCT@@>(src, dst, n_dim, n_grp);
+}
+// @tmpl:end repack_planar_scales
+
+// @tmpl:begin repack_tile_page4k
+// Launch geometry: grid = (n_rows, 1, 1), block = (@@THREADS@@, 1, 1) | 4096B page-aligned tile packer
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint4* __restrict__ src_u4, const uint16_t* __restrict__ src_scales_ue8m7,
+    uint4* __restrict__ dst_pages_u4, int n_rows, int row_u4, int page_u4
+) {
+    gpu_triage_cg::repack_tile_page4k_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        src_u4, src_scales_ue8m7, dst_pages_u4, n_rows, row_u4, page_u4
+    );
+}
+// @tmpl:end repack_tile_page4k
+
+// @tmpl:begin repack_generic
+// Launch geometry: grid = (n_dim / 32, n_dim / 32, 1), block = (@@THREADS@@, 1, 1) | zero-VRAM in-place INT8 transpose
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    uint32_t* __restrict__ mat_u32, int n_dim
+) {
+    gpu_triage_cg::repack_q8_inplace_xpose_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(mat_u32, n_dim);
+}
+// @tmpl:end repack_generic
+
+// @tmpl:begin moe_vram_ring_stream
+// Launch geometry: grid = ((n_dim + @@W_CTA_M1@@) / @@W_CTA@@, ring_depth, 1), block = (@@THREADS@@, 1, 1) | VRAM mailbox MoE ring + 1-warp partition + LRU victim + 160B group coalesce
+extern "C" __global__ @@LAUNCH_BOUNDS@@ void @@KERNEL_NAME@@(
+    CgMoeVramRingDesc* __restrict__ ring_desc,
+    const uint64_t* __restrict__ vram_mailbox,
+    const int8_t* __restrict__ x_i8,
+    const int8_t* __restrict__ w_ring_i8,
+    const int32_t* __restrict__ slot_experts,
+    const int32_t* __restrict__ slot_to_ring,
+    const int32_t* __restrict__ task_resident,
+    const uint32_t* __restrict__ cache_states,
+    const uint64_t* __restrict__ cache_last_step,
+    const float* __restrict__ scale_a,
+    const float* __restrict__ w_scales,
+    const float* __restrict__ route_weights,
+    // FP32_BOUNDARY(reason=host_boundary, proof=VRAM-ring MoE FP32 slot outputs [S, N] consumed by combine/host; 4*S*N bytes)
+    float* __restrict__ out_slots,
+    void* __restrict__ d_group_tiles,
+    int32_t* __restrict__ d_task_to_pos,
+    int32_t* __restrict__ d_n_groups,
+    int32_t* __restrict__ d_lru_victim,
+    int32_t* __restrict__ d_prefetch_ok,
+    uint32_t* __restrict__ d_fault_out,
+    int n_slots, int top_k, int n_dim, int k_dim,
+    int n_cache_slots, int num_anchor_slots,
+    uint64_t expected_seq, uint32_t poll_iters
+) {
+    const gpu_triage_cg::MoeVramRingMeta meta{
+        reinterpret_cast<gpu_triage_cg::MoeGroupTile*>(d_group_tiles),
+        d_task_to_pos, d_n_groups, d_lru_victim, d_prefetch_ok, d_fault_out
+    };
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int ring_depth = (ring_desc != nullptr) ? static_cast<int>(ring_desc->depth) : 0;
+    if (n_slots <= 0 || ring_depth <= 0 || ring_depth > static_cast<int>(CG_RING_MAX_MOE_SLOTS) || vram_mailbox == nullptr) {
+        if (blockIdx.x == 0u && blockIdx.y == 0u && tid == 0) {
+            if (meta.n_groups != nullptr) meta.n_groups[0] = 0;
+            if (meta.lru_victim != nullptr) meta.lru_victim[0] = -1;
+            if (meta.prefetch_ok != nullptr) meta.prefetch_ok[0] = 0;
+        }
+        return;
+    }
+    if (blockIdx.x == 0u && blockIdx.y == 0u && wid == 0) {
+        gpu_triage_cg::moe_vram_ring_emit_meta(
+            ring_desc, slot_experts, slot_to_ring, task_resident,
+            cache_states, cache_last_step, w_scales, route_weights, meta,
+            ring_depth, n_slots, n_dim, n_cache_slots, num_anchor_slots, lane
+        );
+    }
+    const int r_slot = static_cast<int>(blockIdx.y);
+    if (r_slot >= ring_depth) return;
+    gpu_triage_cg::moe_vram_ring_dp4a_slot<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        ring_desc, vram_mailbox, x_i8, w_ring_i8, slot_to_ring, scale_a, w_scales, route_weights, out_slots, meta.fault_out,
+        r_slot, r_slot, ring_depth, n_slots, top_k, n_dim, k_dim, expected_seq, poll_iters, tid, wid, lane
+    );
+}
+// @tmpl:end moe_vram_ring_stream
+
+// @tmpl:begin spec_accept_reject
+// Launch geometry: grid = (1, 1, 1), block = (@@THREADS@@, 1, 1) | 0-host-sync speculative accept/reject + 4 graph invariants
+extern "C" __global__ @@LAUNCH_BOUNDS@@ void @@KERNEL_NAME@@(
+    const int32_t* __restrict__ draft_token_ids,
+    const int32_t* __restrict__ target_token_ids,
+    const float* __restrict__ draft_probs,
+    const float* __restrict__ target_probs,
+    const float* __restrict__ draft_dist,
+    const float* __restrict__ target_dist,
+    int32_t* __restrict__ out_token_ids,
+    int32_t* __restrict__ d_m_ptr,
+    int32_t* __restrict__ d_kv_pos,
+    int32_t* __restrict__ d_gdn_rollback,
+    int32_t* __restrict__ d_gdn_rollback_steps,
+    int32_t* __restrict__ d_update_coarse_kv,
+    int32_t* __restrict__ d_fault_code,
+    int32_t* __restrict__ d_indexer_rollback_pos,
+    int32_t* __restrict__ d_indexer_do_rollback,
+    int32_t* __restrict__ d_eos_seen,
+    int32_t* __restrict__ d_b_in,
+    int32_t* __restrict__ d_tree_m,
+    int32_t* __restrict__ d_n_accepted,
+    int32_t* __restrict__ d_n_emitted,
+    int m_verify, int vocab_size, int eos_token_id, int swa_win, int swa_cap,
+    uint64_t rng_seed, uint64_t step_offset
+) {
+    gpu_triage_cg::spec_accept_reject_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        draft_token_ids, target_token_ids, draft_probs, target_probs, draft_dist, target_dist, out_token_ids,
+        d_m_ptr, d_kv_pos, d_gdn_rollback, d_gdn_rollback_steps, d_update_coarse_kv,
+        d_fault_code, d_indexer_rollback_pos, d_indexer_do_rollback, d_eos_seen,
+        d_b_in, d_tree_m, d_n_accepted, d_n_emitted,
+        m_verify, vocab_size, eos_token_id, swa_win, swa_cap, rng_seed, step_offset
+    );
+}
+// @tmpl:end spec_accept_reject
+
+// @tmpl:begin gdn_kda_decode
+// Launch geometry: grid = (n_heads, (dim + @@THREADS_M1@@) / @@THREADS@@, 1), block = (@@THREADS@@, 1, 1) | Kimi Delta Attention channel-wise decay
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ q_in,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const float* __restrict__ decay_alpha_vec,
+    const float* __restrict__ beta_in,
+    const float* __restrict__ out_gate_logits,
+    // FP32_BOUNDARY(reason=training_state, proof=KDA recurrent state matrix [H, D, D] updated in FP32; 4*H*D*D bytes)
+    float* __restrict__ state_s,
+    // FP32_BOUNDARY(reason=host_boundary, proof=KDA decode FP32 output [H, D] consumed by W_o/residual; 4*H*D bytes)
+    float* __restrict__ out_y,
+    int n_heads, int dim
+) {
+    gpu_triage_cg::gdn_kda_decode_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        q_in, k_in, v_in, decay_alpha_vec, beta_in, out_gate_logits, state_s, out_y, n_heads, dim
+    );
+}
+// @tmpl:end gdn_kda_decode
+
+// @tmpl:begin attn_verify_dsa_indexer
+// Launch geometry: grid = (n_tok, 1, 1), block = (@@THREADS@@, 1, 1) | DeepSeek Sparse Attention Lightning Indexer + exact Top-K
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int32_t* __restrict__ q_idx_i8,
+    const float* __restrict__ q_idx_sc,
+    const float* __restrict__ head_w,
+    const int32_t* __restrict__ k_idx_i8,
+    const float* __restrict__ k_idx_sc,
+    // FP32_BOUNDARY(reason=split_partial, proof=DSA Lightning Indexer relevance scores [T, S] scanned for exact Top-K; 4*T*S bytes)
+    float* __restrict__ out_scores,
+    int32_t* __restrict__ out_topk_idx,
+    int n_tok, int n_idx_heads, int seq_len, int idx_dim, int top_k_sel
+) {
+    gpu_triage_cg::@@IMPL_FN@@<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        q_idx_i8, q_idx_sc, head_w, k_idx_i8, k_idx_sc, out_scores, out_topk_idx,
+        n_tok, n_idx_heads, seq_len, idx_dim, top_k_sel
+    );
+}
+// @tmpl:end attn_verify_dsa_indexer
+
+// @tmpl:begin gemv_nvfp4_i8_ue8m7
+// Launch geometry: grid = (n_dim / 128, 1, 1), block = (@@THREADS@@, 1, 1) | Zero-FP32-materialization NVFP4 GEMV -> int8x4+UE8M7
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint8_t* __restrict__ w_blocks,
+    const float* __restrict__ x_f32,
+    const uint32_t* __restrict__ res_q_in,
+    const uint16_t* __restrict__ res_scales_in,
+    uint32_t* __restrict__ d_out_q,
+    uint16_t* __restrict__ d_out_scales,
+    float mix_scale,
+    float tensor_scale,
+    int n_dim,
+    int k_dim
+) {
+    gpu_triage_cg::modern_gemv_nvfp4_i8_ue8m7_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        w_blocks, x_f32, res_q_in, res_scales_in, d_out_q, d_out_scales, mix_scale, tensor_scale, n_dim, k_dim
+    );
+}
+// @tmpl:end gemv_nvfp4_i8_ue8m7
+
+// @tmpl:begin embed_engram_lookup_gate
+// Launch geometry: grid = (n_tokens, 1, 1), block = (@@THREADS@@, 1, 1) | DeepSeek Engram N-gram multi-head hash lookup + context sigmoid gate
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int32_t* __restrict__ token_ids,
+    const float* __restrict__ table_data,
+    const uint32_t* __restrict__ hash_coeffs,
+    const float* __restrict__ h_state,
+    const float* __restrict__ w_k_diag,
+    const float* __restrict__ w_v_diag,
+    const float* __restrict__ conv_w,
+    // FP32_BOUNDARY(reason=residual_fp32, proof=Engram gated residual output [T, D] in FP32; 4*T*D bytes)
+    float* __restrict__ out_h,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Optional 1D Engram context gate scalar alpha_t [T]; 4*T bytes)
+    float* __restrict__ out_alpha,
+    int n_tokens, int d_dim, int n_hash_heads, int table_slots, int ngram_n, float eps
+) {
+    gpu_triage_cg::engram_lookup_gate_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        token_ids, table_data, hash_coeffs, h_state, w_k_diag, w_v_diag, conv_w,
+        out_h, out_alpha, n_tokens, d_dim, n_hash_heads, table_slots, ngram_n, eps
+    );
+}
+// @tmpl:end embed_engram_lookup_gate
+
+// @tmpl:begin sample_diffusion_unmask_step
+// Launch geometry: grid = (batch_size, 1, 1), block = (@@THREADS@@, 1, 1) | 0-D2H GPU block-diffusion parallel confidence unmasking
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ logits,
+    int32_t* __restrict__ token_ids,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Block-diffusion per-position confidence [B, L_blk] in FP32; 4*B*L bytes)
+    float* __restrict__ out_conf,
+    int32_t* __restrict__ out_unmasked_count,
+    int batch_size, int block_len, int vocab_size, int32_t mask_token_id,
+    float conf_threshold, int max_unmask_per_step, float temperature, uint64_t rng_seed, uint32_t step_idx
+) {
+    gpu_triage_cg::diffusion_unmask_step_impl<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        logits, token_ids, out_conf, out_unmasked_count,
+        batch_size, block_len, vocab_size, mask_token_id,
+        conf_threshold, max_unmask_per_step, temperature, rng_seed, step_idx
+    );
+}
+// @tmpl:end sample_diffusion_unmask_step
+
+// @tmpl:begin dequant_tile_dispatch
+// Launch geometry: grid = (slab_rows, 1, 1), block = (@@THREADS@@, 1, 1) | Streaming slab dequant (@@QUANT@@) -> float4
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint8_t* __restrict__ w_raw,
+    const void* __restrict__ w_scales,
+    const void* __restrict__ w_aux,
+    const uint32_t* __restrict__ g_lut,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Streaming slab dequant FP32 float4 output [slab_rows, k_cols]; 16*slab_rows*(k_cols/4) bytes)
+    float4* __restrict__ dst_f4,
+    int row_offset,
+    int slab_rows,
+    int k_cols
+) {
+    gpu_triage_cg::dequant_tile_run<gpu_triage_cg::@@POLICY_STRUCT@@, @@DECODE_TYPE@@>(
+        w_raw, w_scales, w_aux, g_lut, dst_f4, row_offset, slab_rows, k_cols
+    );
+}
+// @tmpl:end dequant_tile_dispatch
+
+// @tmpl:begin ldlq_hessian_prep_dispatch
+// Launch geometry: grid = (1, 1, 1), block = (@@THREADS@@, 1, 1) | FP64 Hessian prep (sym + dead decouple + norm + damp)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    // FP32_BOUNDARY(reason=host_boundary, proof=Offline FP64 calibration Hessian matrix [k_cols, k_cols])
+    double* __restrict__ h_mat,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Offline FP64 GPTAQ cross-covariance matrix [k_cols, k_cols])
+    double* __restrict__ dxxt_mat,
+    int* __restrict__ dead_mask,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Single FP64 scalar output mean(diag(H_live)))
+    double* __restrict__ out_mean_diag,
+    double damp,
+    int k_cols
+) {
+    gpu_triage_cg::ldlq_hessian_prep_run<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        h_mat, dxxt_mat, dead_mask, out_mean_diag, damp, k_cols
+    );
+}
+// @tmpl:end ldlq_hessian_prep_dispatch
+
+// @tmpl:begin ldlq_chol_inv_dispatch
+// Launch geometry: grid = (1, 1, 1), block = (@@THREADS@@, 1, 1) | Blocked FP64 Cholesky inverse H^-1=U^T U + GPTAQ P
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    // FP32_BOUNDARY(reason=host_boundary, proof=Offline FP64 normalized damped Hessian matrix [k_cols, k_cols])
+    const double* __restrict__ h_norm,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Offline FP64 normalized GPTAQ cross-covariance [k_cols, k_cols])
+    const double* __restrict__ dxxt_norm,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Offline FP64 Cholesky factor and inverse scratch [k_cols, k_cols])
+    double* __restrict__ work_l,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Offline FP64 upper Cholesky inverse U [k_cols, k_cols])
+    double* __restrict__ u_out,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Offline FP64 GPTAQ upper triangular matrix P [k_cols, k_cols])
+    double* __restrict__ p_out,
+    int* __restrict__ out_status,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Single FP64 scalar output recording final effective damp)
+    double* __restrict__ out_used_damp,
+    double base_damp,
+    double alpha,
+    int flags,
+    int k_cols
+) {
+    gpu_triage_cg::ldlq_chol_inv_run<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        h_norm, dxxt_norm, work_l, u_out, p_out, out_status, out_used_damp, base_damp, alpha, flags, k_cols
+    );
+}
+// @tmpl:end ldlq_chol_inv_dispatch
+
+// @tmpl:begin ldlq_step_scalar_dispatch
+// Launch geometry: grid = (ceil(n_out/(@@THREADS@@/32)), 1, 1), block = (@@THREADS@@, 1, 1) | BlockLDLQ b=1 + GPTAQ + FOEM
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    // FP32_BOUNDARY(reason=host_boundary, proof=Original un-mutated weight matrix [n_out, k_cols])
+    const float* __restrict__ w_raw,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Mutable working weight matrix [n_out, k_cols])
+    float* __restrict__ w_work,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Quantized output weight matrix [n_out, k_cols])
+    float* __restrict__ q_out,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Offline FP64 upper Cholesky inverse U [k_cols, k_cols])
+    const double* __restrict__ u_mat,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Offline FP64 GPTAQ matrix P [k_cols, k_cols])
+    const double* __restrict__ p_mat,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Per-row symmetric INT4 quantization scales [n_out])
+    const float* __restrict__ row_scale,
+    float beta,
+    int flags,
+    int n_out,
+    int k_cols
+) {
+    gpu_triage_cg::ldlq_step_scalar_run<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        w_raw, w_work, q_out, u_mat, p_mat, row_scale, beta, flags, n_out, k_cols
+    );
+}
+// @tmpl:end ldlq_step_scalar_dispatch
+
+// @tmpl:begin ldlq_step_tile16_dispatch
+// Launch geometry: grid = (ceil(n_out/(@@THREADS@@/16)), 1, 1), block = (@@THREADS@@, 1, 1) | BlockLDLQ b=16 + GPTAQ + FOEM + YAQA
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    // FP32_BOUNDARY(reason=host_boundary, proof=Original un-mutated weight matrix [n_out, k_cols])
+    const float* __restrict__ w_raw,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Mutable working weight matrix [n_out, k_cols])
+    float* __restrict__ w_work,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Quantized output weight matrix [n_out, k_cols])
+    float* __restrict__ q_out,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Offline FP64 upper Cholesky inverse U [k_cols, k_cols])
+    const double* __restrict__ u_mat,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Offline FP64 GPTAQ matrix P [k_cols, k_cols])
+    const double* __restrict__ p_mat,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Optional offline FP64 YAQA output Hessian [n_out, n_out])
+    const double* __restrict__ h_out_ptr,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Per-row symmetric INT4 quantization scales [n_out])
+    const float* __restrict__ row_scale,
+    float beta,
+    int flags,
+    int n_out,
+    int k_cols
+) {
+    gpu_triage_cg::ldlq_step_tile16_run<gpu_triage_cg::@@POLICY_STRUCT@@>(
+        w_raw, w_work, q_out, u_mat, p_mat, h_out_ptr, row_scale, beta, flags, n_out, k_cols
+    );
+}
+// @tmpl:end ldlq_step_tile16_dispatch
+
+// @tmpl:begin sublayer_svd_residual_vx
+// Launch geometry: grid = ((m_tokens + 3) / 4, 1, 1), block = (@@THREADS@@, 1, 1) | Pure-INT SVD residual Z = V^T X
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int8_t* __restrict__ x_i8, const void* __restrict__ x_scales_ptr,
+    const int8_t* __restrict__ svd_v_i8, const float* __restrict__ svd_v_sc_f32,
+    int8_t* __restrict__ z_i8, float* __restrict__ z_sc_f32,
+    int32_t m_tokens, int32_t r_rank, int32_t k_cols, int32_t x_sc_is_ue8m7
+) {
+    gpu_triage_cg::svd_residual_vx_i8_impl<@@THREADS@@>(
+        x_i8, x_scales_ptr, svd_v_i8, svd_v_sc_f32, z_i8, z_sc_f32, m_tokens, r_rank, k_cols, x_sc_is_ue8m7
+    );
+}
+// @tmpl:end sublayer_svd_residual_vx
+
+// @tmpl:begin sublayer_svd_residual_uz_add
+// Launch geometry: grid = ((((n_rows + 127) / 128) + 3) / 4, m_tokens, 1), block = (@@THREADS@@, 1, 1) | Pure-INT SVD residual Y += mix * U Z
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int8_t* __restrict__ svd_u_i8, const float* __restrict__ svd_u_sc_f32,
+    const int8_t* __restrict__ z_i8, const float* __restrict__ z_sc_f32,
+    int8_t* __restrict__ y_q, uint16_t* __restrict__ y_sc_ue8m7,
+    int32_t m_tokens, int32_t n_rows, int32_t r_rank, float mix_scale
+) {
+    gpu_triage_cg::svd_residual_uz_add_ue8m7_impl<@@THREADS@@>(
+        svd_u_i8, svd_u_sc_f32, z_i8, z_sc_f32, y_q, y_sc_ue8m7, m_tokens, n_rows, r_rank, mix_scale
+    );
+}
+// @tmpl:end sublayer_svd_residual_uz_add
+
+// @tmpl:begin sublayer_bmf_bitpack_x
+// Launch geometry: grid = ((m_tokens * ((k_words_pad + 3) / 4) + 3) / 4, 1, 1), block = (@@THREADS@@, 1, 1) | BMF int8->8-bitplane pack
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint32_t* __restrict__ x_i8_u32, uint32_t* __restrict__ x_bits_out,
+    int m_tokens, int k_cols, int k_words_pad
+) {
+    gpu_triage_cg::bmf_bitpack_x_impl<@@THREADS@@>(x_i8_u32, x_bits_out, m_tokens, k_cols, k_words_pad);
+}
+// @tmpl:end sublayer_bmf_bitpack_x
+
+// @tmpl:begin sublayer_bmf_bmma_gemm
+// Launch geometry: grid = ((n_out + tile_rows - 1) / tile_rows, 1, 1), block = (@@THREADS@@, 1, 1) | BMF NanoQuant ISA-mode=@@ISA_MODE@@
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint32_t* __restrict__ u_bits, const uint32_t* __restrict__ v_bits,
+    const uint32_t* __restrict__ x_bits, int32_t* __restrict__ y_int_out,
+    int m_tokens, int n_out, int k_cols, int k_words_pad, int tile_rows, int rank
+) {
+    gpu_triage_cg::bmf_bmma_gemm_impl<@@ISA_MODE@@, @@THREADS@@>(
+        u_bits, v_bits, x_bits, y_int_out, m_tokens, n_out, k_cols, k_words_pad, tile_rows, rank
+    );
+}
+// @tmpl:end sublayer_bmf_bmma_gemm
+
+// @tmpl:begin sublayer_bmf_epi_ue8m7
+// Launch geometry: grid = (m_tokens, 1, 1), block = (@@THREADS@@, 1, 1) | BMF NanoQuant i8_ue8m7 epilogue
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const int32_t* __restrict__ y_int, const float* __restrict__ alpha_tiles,
+    const float* __restrict__ x_sc, int8_t* __restrict__ y_q_out, uint16_t* __restrict__ y_sc_ue8m7_out,
+    int m_tokens, int n_out, int tile_rows
+) {
+    gpu_triage_cg::bmf_epi_ue8m7_impl<@@THREADS@@>(
+        y_int, alpha_tiles, x_sc, y_q_out, y_sc_ue8m7_out, m_tokens, n_out, tile_rows
+    );
+}
+// @tmpl:end sublayer_bmf_epi_ue8m7
+
+// @tmpl:begin sublayer_req_rt_dequant_tile
+// Launch geometry: grid = (slab_rows, 1, 1), block = (@@THREADS@@, 1, 1) | Requant runtime slab dequant
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const void* __restrict__ src_ptr,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Offline streaming requant FP32 dequant slab [slab_rows, k_cols]; 4*slab_rows*k_cols bytes)
+    float* __restrict__ scratch_ptr,
+    int32_t row_offset, int32_t slab_rows, int32_t k_cols, uint32_t src_codec,
+    const void* __restrict__ src_scales_ptr, const void* __restrict__ src_aux_ptr,
+    uint32_t src_flags, int32_t n_rows
+) {
+    gpu_triage_cg::req_rt_dequant_tile_impl<@@THREADS@@>(
+        src_ptr, scratch_ptr, row_offset, slab_rows, k_cols, src_codec,
+        src_scales_ptr, src_aux_ptr, src_flags, n_rows
+    );
+}
+// @tmpl:end sublayer_req_rt_dequant_tile
+
+// @tmpl:begin sublayer_req_rt_basis_xform
+// Launch geometry: grid = (slab_rows, 1, 1), block = (@@THREADS@@, 1, 1) | Requant runtime basis transform
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    // FP32_BOUNDARY(reason=host_boundary, proof=Offline streaming requant in-place basis transform slab [slab_rows, k_cols])
+    float* __restrict__ scratch_ptr,
+    int32_t row_offset, int32_t slab_rows, int32_t k_cols, uint32_t s_basis, uint32_t d_basis
+) {
+    gpu_triage_cg::req_rt_basis_xform_impl<@@THREADS@@>(scratch_ptr, row_offset, slab_rows, k_cols, s_basis, d_basis);
+}
+// @tmpl:end sublayer_req_rt_basis_xform
+
+// @tmpl:begin sublayer_req_rt_svd_sketch_slab
+// Launch geometry: grid = (slab_rows, 1, 1), block = (@@THREADS@@, 1, 1) | Requant runtime SVD sketch slab
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const void* __restrict__ src_ptr,
+    // FP32_BOUNDARY(reason=atomic_accum, proof=Offline randomized SVD sketch accumulator [k_cols, svd_rank]; 4*k_cols*svd_rank bytes)
+    float* __restrict__ stats_accum_ptr,
+    int32_t row_offset, int32_t slab_rows, int32_t k_cols, int32_t svd_rank,
+    uint32_t src_codec, const void* __restrict__ src_scales_ptr, const void* __restrict__ src_aux_ptr, int32_t n_rows
+) {
+    gpu_triage_cg::req_rt_svd_sketch_slab_impl<@@THREADS@@>(
+        src_ptr, stats_accum_ptr, row_offset, slab_rows, k_cols, svd_rank,
+        src_codec, src_scales_ptr, src_aux_ptr, n_rows
+    );
+}
+// @tmpl:end sublayer_req_rt_svd_sketch_slab
+
+// @tmpl:begin sublayer_req_rt_svd_finalize_v
+// Launch geometry: grid = (1, 1, 1), block = (@@THREADS@@, 1, 1) | Requant runtime SVD finalize V (orthonormal INT8 + F32 scales)
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    // FP32_BOUNDARY(reason=atomic_accum, proof=Offline randomized SVD sketch+scratch buffer [(r+16)*k + r*k]; 4*(2r+16)*k bytes)
+    float* __restrict__ stats_accum_ptr,
+    int8_t* __restrict__ svd_v_ptr,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Per-rank FP32 scale for INT8 V [svd_rank]; 4*svd_rank bytes)
+    float* __restrict__ svd_v_scales_ptr,
+    int32_t k_cols, int32_t svd_rank
+) {
+    gpu_triage_cg::req_rt_svd_finalize_v_impl<@@THREADS@@>(stats_accum_ptr, svd_v_ptr, svd_v_scales_ptr, k_cols, svd_rank);
+}
+// @tmpl:end sublayer_req_rt_svd_finalize_v
+
+// @tmpl:begin sublayer_req_rt_svd_subtract_slab
+// Launch geometry: grid = (slab_rows, 1, 1), block = (@@THREADS@@, 1, 1) | Requant runtime SVD subtract INT8 U*V^T
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    // FP32_BOUNDARY(reason=host_boundary, proof=Offline streaming requant FP32 slab updated by subtracting U*V^T [slab_rows, k_cols])
+    float* __restrict__ scratch_ptr,
+    int8_t* __restrict__ u_ptr,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Per-row FP32 scale for INT8 U [n_rows]; 4*n_rows bytes)
+    float* __restrict__ u_scales_ptr,
+    const int8_t* __restrict__ v_ptr,
+    const float* __restrict__ v_scales_ptr,
+    int32_t row_offset, int32_t slab_rows, int32_t k_cols, int32_t svd_rank
+) {
+    gpu_triage_cg::req_rt_svd_subtract_slab_impl<@@THREADS@@>(
+        scratch_ptr, u_ptr, u_scales_ptr, v_ptr, v_scales_ptr, row_offset, slab_rows, k_cols, svd_rank
+    );
+}
+// @tmpl:end sublayer_req_rt_svd_subtract_slab
+
+// @tmpl:begin sublayer_req_rt_block_ldlq
+// Launch geometry: grid = (slab_rows, 1, 1), block = (@@THREADS@@, 1, 1) | Requant runtime GPTAQ+FOEM block LDLQ
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    // FP32_BOUNDARY(reason=host_boundary, proof=Offline GPTAQ+FOEM LDLQ compensated slab [slab_rows, k_cols])
+    float* __restrict__ scratch_ptr,
+    const float* __restrict__ h_ptr, const float* __restrict__ chol_ptr, const float* __restrict__ dxxt_ptr,
+    int32_t row_offset, int32_t slab_rows, int32_t k_cols,
+    float eff_alpha, float eff_beta, float eff_damp, uint32_t flags
+) {
+    gpu_triage_cg::req_rt_block_ldlq_impl<@@THREADS@@>(
+        scratch_ptr, h_ptr, chol_ptr, dxxt_ptr, row_offset, slab_rows, k_cols, eff_alpha, eff_beta, eff_damp, flags
+    );
+}
+// @tmpl:end sublayer_req_rt_block_ldlq
+
+// @tmpl:begin sublayer_req_rt_quant_encode
+// Launch geometry: grid = (slab_rows, 1, 1), block = (@@THREADS@@, 1, 1) | Requant runtime scalar/group encode
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ scratch_ptr, void* __restrict__ dst_ptr,
+    int32_t row_offset, int32_t slab_rows, int32_t k_cols,
+    uint32_t dst_codec, uint32_t flags, float eff_alpha, float eff_beta, float eff_damp,
+    void* __restrict__ dst_scales_ptr, void* __restrict__ dst_aux_ptr, void* __restrict__ dst_lut_ptr, int32_t n_rows
+) {
+    gpu_triage_cg::req_rt_quant_encode_impl<@@THREADS@@>(
+        scratch_ptr, dst_ptr, row_offset, slab_rows, k_cols, dst_codec, flags,
+        eff_alpha, eff_beta, eff_damp, dst_scales_ptr, dst_aux_ptr, dst_lut_ptr, n_rows
+    );
+}
+// @tmpl:end sublayer_req_rt_quant_encode
+
+// @tmpl:begin sublayer_req_rt_trellis_dp
+// Launch geometry: grid = (slab_rows, 1, 1), block = (@@THREADS@@, 1, 1) | Requant runtime trellis DP encode
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ scratch_ptr, void* __restrict__ dst_ptr,
+    int32_t row_offset, int32_t slab_rows, int32_t k_cols,
+    uint32_t dst_codec, uint32_t flags, float eff_alpha, float eff_beta, float eff_damp,
+    void* __restrict__ dst_scales_ptr, void* __restrict__ dst_aux_ptr, void* __restrict__ dst_lut_ptr, int32_t n_rows
+) {
+    gpu_triage_cg::req_rt_trellis_dp_impl<@@THREADS@@>(
+        scratch_ptr, dst_ptr, row_offset, slab_rows, k_cols, dst_codec, flags,
+        eff_alpha, eff_beta, eff_damp, dst_scales_ptr, dst_aux_ptr, dst_lut_ptr, n_rows
+    );
+}
+// @tmpl:end sublayer_req_rt_trellis_dp
+
+// @tmpl:begin sublayer_req_rt_repack
+// Launch geometry: grid = (slab_rows, 1, 1), block = (@@THREADS@@, 1, 1) | Requant runtime fast lossless/peel repack
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const void* __restrict__ src_ptr, void* __restrict__ dst_ptr, void* __restrict__ scratch_ptr,
+    int32_t row_offset, int32_t slab_rows, int32_t k_cols,
+    uint32_t src_codec, uint32_t dst_codec, uint32_t flags, float eff_alpha, float eff_beta, float eff_damp,
+    const void* __restrict__ src_scales_ptr, void* __restrict__ dst_scales_ptr,
+    const void* __restrict__ src_aux_ptr, void* __restrict__ dst_aux_ptr,
+    uint32_t src_layout, uint32_t dst_layout, int32_t n_rows
+) {
+    gpu_triage_cg::req_rt_repack_impl<@@THREADS@@>(
+        src_ptr, dst_ptr, scratch_ptr, row_offset, slab_rows, k_cols, src_codec, dst_codec, flags,
+        eff_alpha, eff_beta, eff_damp, src_scales_ptr, dst_scales_ptr, src_aux_ptr, dst_aux_ptr,
+        src_layout, dst_layout, n_rows
+    );
+}
+// @tmpl:end sublayer_req_rt_repack
+
+// @tmpl:begin sublayer_req_rt_stats_pass1_amax
+// Launch geometry: grid = (slab_rows, 1, 1), block = (@@THREADS@@, 1, 1) | Requant runtime pass-1 absmax stats
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const void* __restrict__ src_ptr,
+    // FP32_BOUNDARY(reason=atomic_accum, proof=Offline pass-1 per-column absmax accumulator [k_cols]; 4*k_cols bytes)
+    float* __restrict__ stats_accum_ptr,
+    int32_t row_offset, int32_t slab_rows, int32_t k_cols, int32_t svd_rank,
+    uint32_t src_codec, const void* __restrict__ src_scales_ptr, const void* __restrict__ src_aux_ptr, int32_t n_rows
+) {
+    gpu_triage_cg::req_rt_stats_pass1_amax_impl<@@THREADS@@>(
+        src_ptr, stats_accum_ptr, row_offset, slab_rows, k_cols, svd_rank,
+        src_codec, src_scales_ptr, src_aux_ptr, n_rows
+    );
+}
+// @tmpl:end sublayer_req_rt_stats_pass1_amax
+
+// @tmpl:begin sublayer_req_rt_finalize_stats
+// Launch geometry: grid = (1, 1, 1), block = (@@THREADS@@, 1, 1) | Requant runtime finalize pass-1 stats
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const float* __restrict__ stats_accum_ptr,
+    // FP32_BOUNDARY(reason=host_boundary, proof=Offline finalized per-column quantization scales [k_cols]; 4*k_cols bytes)
+    float* __restrict__ dst_sc_ptr,
+    int32_t n_rows, int32_t k_cols
+) {
+    gpu_triage_cg::req_rt_finalize_stats_impl<@@THREADS@@>(stats_accum_ptr, dst_sc_ptr, n_rows, k_cols);
+}
+// @tmpl:end sublayer_req_rt_finalize_stats
+
+// @tmpl:begin sublayer_req_rt_stats_slab
+// Launch geometry: grid = (slab_rows, 1, 1), block = (@@THREADS@@, 1, 1) | Requant runtime inline slab quality stats
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const void* __restrict__ src_ptr, const void* __restrict__ dst_ptr,
+    // FP32_BOUNDARY(reason=atomic_accum, proof=Offline inline requant 4-scalar stats buffer [err2, ref2, dot, max_err]; 16 bytes)
+    float* __restrict__ d_stats,
+    int32_t row_offset, int32_t slab_rows, int32_t k_cols, uint32_t dst_codec, uint32_t src_codec,
+    const void* __restrict__ src_scales_ptr, const void* __restrict__ src_aux_ptr,
+    const void* __restrict__ dst_scales_ptr, const void* __restrict__ dst_aux_ptr, int32_t n_rows
+) {
+    gpu_triage_cg::req_rt_stats_slab_impl<@@THREADS@@>(
+        src_ptr, dst_ptr, d_stats, row_offset, slab_rows, k_cols, dst_codec, src_codec,
+        src_scales_ptr, src_aux_ptr, dst_scales_ptr, dst_aux_ptr, n_rows
+    );
+}
+// @tmpl:end sublayer_req_rt_stats_slab
+
+// @tmpl:begin r9_int67_peel_gemv
+// Launch geometry: grid = ((n_dim + 127) / 128, 1, 1), block = (@@THREADS@@, 1, 1) | int6/7 peel GEMV -> i8_ue8m7
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint32_t* __restrict__ w_hi4_u32, const uint32_t* __restrict__ w_lo2_u32,
+    const uint32_t* __restrict__ w_lo1_u32, const uint16_t* __restrict__ w_scales_u16,
+    const int8_t* __restrict__ x_i8, const uint16_t* __restrict__ x_scales_u16,
+    int8_t* __restrict__ d_out_q, uint16_t* __restrict__ d_out_scales, int n_dim, int k_dim
+) {
+    gpu_triage_cg::i67_peel_gemv_ue8m7_impl<@@PEEL_MODE@@, @@THREADS@@>(
+        w_hi4_u32, w_lo2_u32, w_lo1_u32, w_scales_u16, x_i8, x_scales_u16, d_out_q, d_out_scales, n_dim, k_dim
+    );
+}
+// @tmpl:end r9_int67_peel_gemv
+
+// @tmpl:begin r9_int67_peel_imma
+// Launch geometry: grid = ((n_dim + 127) / 128, (m_dim + @@BM_M1@@) / @@BM@@, 1), block = (@@THREADS@@, 1, 1), dyn_smem=@@DYN_SMEM@@ | int6/7 peel IMMA -> i8_ue8m7
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint32_t* __restrict__ w_hi4_u32, const uint32_t* __restrict__ w_lo2_u32,
+    const uint32_t* __restrict__ w_lo1_u32, const uint16_t* __restrict__ w_scales_u16,
+    const int8_t* __restrict__ x_i8, const uint16_t* __restrict__ x_scales_u16,
+    int8_t* __restrict__ d_out_q, uint16_t* __restrict__ d_out_scales, int m_dim, int n_dim, int k_dim
+) {
+    gpu_triage_cg::i67_peel_imma_ue8m7_impl<@@PEEL_MODE@@, @@THREADS@@, @@BM@@, @@STAGES@@>(
+        w_hi4_u32, w_lo2_u32, w_lo1_u32, w_scales_u16, x_i8, x_scales_u16, d_out_q, d_out_scales, m_dim, n_dim, k_dim
+    );
+}
+// @tmpl:end r9_int67_peel_imma
+
+// @tmpl:begin r9_w8_w4_ksplit_gemv
+// Launch geometry: grid = ((n_dim + 127) / 128, 1, 1), block = (@@THREADS@@, 1, 1) | w8_w4_ksplit GEMV -> i8_ue8m7
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint32_t* __restrict__ w8_u32, const uint16_t* __restrict__ w8_scales_u16,
+    const uint32_t* __restrict__ w4_u32, const uint16_t* __restrict__ w4_scales_u16,
+    const int8_t* __restrict__ x_i8, const uint16_t* __restrict__ x_scales_u16,
+    int8_t* __restrict__ d_out_q, uint16_t* __restrict__ d_out_scales, int n_dim, int k_dim, int k_split
+) {
+    gpu_triage_cg::w8_w4_ksplit_gemv_ue8m7_impl<@@THREADS@@>(
+        w8_u32, w8_scales_u16, w4_u32, w4_scales_u16, x_i8, x_scales_u16, d_out_q, d_out_scales, n_dim, k_dim, k_split
+    );
+}
+// @tmpl:end r9_w8_w4_ksplit_gemv
+
+// @tmpl:begin r9_w8_w4_ksplit_imma
+// Launch geometry: grid = ((n_dim + 127) / 128, (m_dim + @@BM_M1@@) / @@BM@@, 1), block = (@@THREADS@@, 1, 1) | w8_w4_ksplit IMMA -> i8_ue8m7
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint32_t* __restrict__ w8_u32, const uint16_t* __restrict__ w8_scales_u16,
+    const uint32_t* __restrict__ w4_u32, const uint16_t* __restrict__ w4_scales_u16,
+    const int8_t* __restrict__ x_i8, const uint16_t* __restrict__ x_scales_u16,
+    int8_t* __restrict__ d_out_q, uint16_t* __restrict__ d_out_scales, int m_dim, int n_dim, int k_dim, int k_split
+) {
+    gpu_triage_cg::w8_w4_ksplit_imma_ue8m7_impl<@@THREADS@@, @@BM@@>(
+        w8_u32, w8_scales_u16, w4_u32, w4_scales_u16, x_i8, x_scales_u16, d_out_q, d_out_scales, m_dim, n_dim, k_dim, k_split
+    );
+}
+// @tmpl:end r9_w8_w4_ksplit_imma
+
+// @tmpl:begin r9_rowscale_gemv
+// Launch geometry: grid = ((n_dim + 127) / 128, 1, 1), block = (@@THREADS@@, 1, 1) | @@QUANT@@ GEMV -> i8_ue8m7
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    @@W_PTR_DECL@@, const float* __restrict__ row_scales,
+    const int8_t* __restrict__ x_i8, const float* __restrict__ x_scales,
+    int8_t* __restrict__ d_out_q, uint16_t* __restrict__ d_out_scales, int n_dim, int k_dim
+) {
+    @@CALL_STMT@@
+}
+// @tmpl:end r9_rowscale_gemv
+
+// @tmpl:begin r9_rowscale_imma
+// Launch geometry: grid = ((n_dim + 127) / 128, (m_dim + @@BM_M1@@) / @@BM@@, 1), block = (@@THREADS@@, 1, 1) | @@QUANT@@ IMMA -> i8_ue8m7
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    @@W_PTR_DECL@@, const float* __restrict__ row_scales,
+    const int8_t* __restrict__ x_i8, const float* __restrict__ x_scales,
+    int8_t* __restrict__ d_out_q, uint16_t* __restrict__ d_out_scales, int m_dim, int n_dim, int k_dim
+) {
+    @@CALL_STMT@@
+}
+// @tmpl:end r9_rowscale_imma
+
+// @tmpl:begin r9_aqlm_vptq_gemv
+// Launch geometry: grid = ((n_dim + 127) / 128, 1, 1), block = (@@THREADS@@, 1, 1) | @@QUANT@@ GEMV -> i8_ue8m7
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint32_t* __restrict__ w_codes, const int32_t* __restrict__ aux_ptr,
+    const float* __restrict__ row_scales, const int8_t* __restrict__ x_i8,
+    const float* __restrict__ x_scales, int8_t* __restrict__ d_out_q, uint16_t* __restrict__ d_out_scales,
+    int32_t res_shift_num, int n_dim, int k_dim
+) {
+    gpu_triage_cg::aqlm_vptq_gemv_ue8m7_impl<@@AQLM_MODE@@, @@AQLM_RATE@@, @@THREADS@@>(
+        w_codes, aux_ptr, row_scales, x_i8, d_out_q, d_out_scales, x_scales[0], res_shift_num, n_dim, k_dim
+    );
+}
+// @tmpl:end r9_aqlm_vptq_gemv
+
+// @tmpl:begin r9_aqlm_vptq_imma
+// Launch geometry: grid = ((n_dim + 127) / 128, (m_dim + @@BM_M1@@) / @@BM@@, 1), block = (@@THREADS@@, 1, 1) | @@QUANT@@ IMMA -> i8_ue8m7
+extern "C" __global__ @@LB@@ void @@KERNEL_NAME@@(
+    const uint32_t* __restrict__ w_codes, const int32_t* __restrict__ aux_ptr,
+    const float* __restrict__ row_scales, const int8_t* __restrict__ x_i8,
+    const float* __restrict__ x_scales, int8_t* __restrict__ d_out_q, uint16_t* __restrict__ d_out_scales,
+    int32_t res_shift_num, int m_dim, int n_dim, int k_dim
+) {
+    gpu_triage_cg::aqlm_vptq_imma_ue8m7_impl<@@AQLM_MODE@@, @@AQLM_RATE@@, @@M_TILES@@>(
+        w_codes, aux_ptr, row_scales, x_i8, x_scales, d_out_q, d_out_scales, res_shift_num, m_dim, n_dim, k_dim
+    );
+}
+// @tmpl:end r9_aqlm_vptq_imma

@@ -1,0 +1,71 @@
+#ifndef CG_REQUANT_ABI_H
+#define CG_REQUANT_ABI_H
+
+/* Auto-generated from config/abi_schema.toml by codegen_abi_gen.py.
+ * Pure C11 / C++20 POD ABI for streaming requant and mixed-bpw planning.
+ */
+
+#include "cg_codec_abi.h"
+
+#ifdef __cplusplus
+extern "C" {
+#define CG_REQUANT_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
+#else
+#define CG_REQUANT_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
+#endif
+
+@@REQUANT_CONSTANTS@@
+
+#define CG_NEAR_LOSSLESS_MIN_SQNR_DB @@NEAR_LOSSLESS_MIN_SQNR_DB@@f
+
+@@REQUANT_STRUCTS@@
+
+@@REQUANT_ASSERTS@@
+
+int32_t cg_requant_classify(
+    uint32_t src_codec, uint32_t dst_codec,
+    uint32_t src_basis_id, uint32_t dst_basis_id,
+    uint32_t src_layout_id, uint32_t dst_layout_id,
+    int32_t svd_rank,
+    CgRequantEdgeInfo* out_edge
+);
+
+int32_t cg_requant_workspace_bytes(
+    const CgRuntimeCtx* ctx, const CgRequantDesc* desc, CgRequantWorkspaceReq* out_req
+);
+
+int32_t cg_requant_stats_slab(
+    const CgRuntimeCtx* ctx, const CgRequantDesc* desc, const CgWeightDesc* src,
+    int32_t row_offset, int32_t slab_rows,
+    uint64_t stats_accum_ptr, uint64_t stats_accum_bytes, void* stream
+);
+
+int32_t cg_requant_finalize_stats(
+    const CgRuntimeCtx* ctx, const CgRequantDesc* desc,
+    uint64_t stats_accum_ptr, uint64_t stats_accum_bytes,
+    CgWeightDesc* dst_inout, void* stream
+);
+
+int32_t cg_requant_slab(
+    const CgRuntimeCtx* ctx, const CgRequantDesc* desc,
+    const CgWeightDesc* src, const CgWeightDesc* dst,
+    const CgHessianView* h_opt, int32_t row_offset, int32_t slab_rows,
+    uint64_t scratch_ptr, uint64_t scratch_bytes,
+    CgRequantStats* out_stats, void* stream
+);
+
+int32_t cg_requant_plan_mixed_bpw(
+    const CgTensorSensitivity* tensors, int32_t n_tensors,
+    const CgTensorCodecCost* costs_opt, int32_t n_costs,
+    const CgPlanBudget* budget,
+    const uint32_t* allowed_codecs, int32_t n_allowed,
+    CgTensorCodecChoice* out_choices
+);
+
+#undef CG_REQUANT_STATIC_ASSERT
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CG_REQUANT_ABI_H */

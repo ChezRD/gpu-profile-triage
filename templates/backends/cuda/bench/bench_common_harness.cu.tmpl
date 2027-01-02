@@ -1,0 +1,835 @@
+// Auto-generated cold-DRAM PRNG benchmark + CPU FP64 parity + `--plant-fault` harness.
+// Build: nvcc -O3 -std=c++20 -arch={sm} {bench_name} -o bench_run
+// Run:   ./bench_run [--layers 32] [--iters 10] [--warmup 3] [--graph] [--plant-fault]
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+{kernel_include}
+
+#define CG_CK(call) do {{ \
+    cudaError_t _e = (call); \
+    if (_e != cudaSuccess) {{ \
+        std::fprintf(stderr, "CUDA error %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(_e)); \
+        std::exit(1); \
+    }} \
+}} while (0)
+
+[[maybe_unused]] static inline uint64_t splitmix64(uint64_t& x) {{
+    uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}}
+
+[[maybe_unused]] static inline uint16_t f32_to_f16_bits(float v) {{
+    uint32_t u;
+    std::memcpy(&u, &v, sizeof(u));
+    uint32_t s = (u >> 16) & 0x8000u;
+    int32_t e = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t m = u & 0x7FFFFFu;
+    if (e <= 0) return static_cast<uint16_t>(s);
+    if (e >= 31) return static_cast<uint16_t>(s | 0x7C00u);
+    return static_cast<uint16_t>(s | (static_cast<uint32_t>(e) << 10) | (m >> 13));
+}}
+
+[[maybe_unused]] static inline float f16_to_f32_host(uint16_t h) {{
+    uint32_t s = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x3FFu;
+    uint32_t u = (e == 0) ? s : (s | ((e + 112u) << 23) | (m << 13));
+    float f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}}
+
+[[maybe_unused]] static inline uint16_t f32_to_ue8m7_host(float v) {{
+    if (v < 0.0f) v = 0.0f;
+    uint32_t u;
+    std::memcpy(&u, &v, sizeof(u));
+    return static_cast<uint16_t>((u + 0xFFFFu) >> 16u);
+}}
+
+[[maybe_unused]] static inline float ue8m7_to_f32_host(uint16_t h) {{
+    uint32_t u = static_cast<uint32_t>(h) << 16u;
+    float f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}}
+
+[[maybe_unused]] static inline float e8m0_to_f32_host(uint8_t e) {{
+    uint32_t u = static_cast<uint32_t>(e) << 23u;
+    float f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}}
+
+[[maybe_unused]] static inline uint32_t host_trellis_k0(uint32_t ph) {{
+    static const uint32_t k[4] = {{0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u}};
+    return k[ph & 3u];
+}}
+[[maybe_unused]] static inline uint32_t host_trellis_k1(uint32_t ph) {{
+    static const uint32_t k[4] = {{0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u}};
+    return k[ph & 3u];
+}}
+[[maybe_unused]] static inline uint32_t host_ring_state(uint32_t lo, uint32_t hi, uint32_t tg) {{
+    if (tg == 3u) return lo;
+    uint32_t sh = (tg + 1u) << 3u;
+    return (hi << sh) | (lo >> (32u - sh));
+}}
+[[maybe_unused]] static inline uint32_t host_q3(uint32_t st, uint32_t k0, uint32_t k1) {{
+    uint32_t a = st * k0, b = st * k1;
+    return (a - 15u * ((a >> 4u) & 0x0F0F0F0Fu)) + (b & 0x0F0F0F0Fu);
+}}
+[[maybe_unused]] static inline uint32_t host_q4(uint32_t st, uint32_t k0, uint32_t k1) {{
+    uint32_t a = st * k0, b = st * k1;
+    return (a - 15u * ((a >> 4u) & 0x0F0F0F0Fu)) + (b - 15u * ((b >> 4u) & 0x0F0F0F0Fu));
+}}
+[[maybe_unused]] static inline uint32_t host_sym64(uint32_t val, uint32_t rot_bits, uint32_t sb) {{
+    uint32_t rv = (rot_bits == 0u) ? val : ((val >> rot_bits) | (val << (32u - rot_bits)));
+    uint32_t out = 0u;
+    for (int i = 0; i < 4; ++i) {{
+        int8_t b = static_cast<int8_t>((rv >> (i * 8)) & 0xFFu);
+        if ((sb >> i) & 1u) b = static_cast<int8_t>(-b);
+        out |= (static_cast<uint32_t>(static_cast<uint8_t>(b)) << (i * 8));
+    }}
+    return out;
+}}
+[[maybe_unused]] static inline int8_t host_e2m1_s3(uint32_t nib, uint32_t exp_off) {{
+    static const int8_t mag[8] = {{0, 1, 2, 3, 4, 6, 8, 12}};
+    int8_t v = static_cast<int8_t>(mag[nib & 7u] << exp_off);
+    return (nib & 8u) ? static_cast<int8_t>(-v) : v;
+}}
+[[maybe_unused]] static inline void host_fwht128(double* v) {{
+    for (int len = 1; len < 128; len <<= 1) {{
+        for (int i = 0; i < 128; i += len * 2) {{
+            for (int j = 0; j < len; ++j) {{
+                double a = v[i + j], b = v[i + j + len];
+                v[i + j] = a + b;
+                v[i + j + len] = a - b;
+            }}
+        }}
+    }}
+    const double s = 1.0 / std::sqrt(128.0);
+    for (int i = 0; i < 128; ++i) v[i] *= s;
+}}
+[[maybe_unused]] static inline void cg_emit_bench_json(
+    const char* op, const char* quant, const char* shape,
+    double median_ms, double bytes_moved, double ops_count,
+    const char* bound, bool parity_ok, double max_rel_err
+) {{
+    double gbs = (median_ms > 0.0) ? (bytes_moved / (median_ms * 1e6)) : 0.0;
+    double tops = (median_ms > 0.0) ? (ops_count / (median_ms * 1e9)) : 0.0;
+    std::printf("BENCH_JSON: {{\"op\":\"%s\",\"quant\":\"%s\",\"shape\":\"%s\",\"median_ms\":%.6f,\"bytes_moved\":%.0f,\"ops_count\":%.0f,\"achieved_gbs\":%.2f,\"achieved_tops\":%.2f,\"bound\":\"%s\",\"parity_ok\":%s,\"max_rel_err\":%.6g}}\n", op, quant, shape, median_ms, bytes_moved, ops_count, gbs, tops, bound, parity_ok ? "true" : "false", max_rel_err);
+}}
+
+template <typename T>
+[[maybe_unused]] static inline T* cg_dev_alloc(size_t count) {{
+    T* p = nullptr;
+    CG_CK(cudaMalloc(&p, count * sizeof(T)));
+    return p;
+}}
+
+template <typename T>
+[[maybe_unused]] static inline T* cg_dev_upload(const std::vector<T>& src) {{
+    T* p = cg_dev_alloc<T>(src.size());
+    CG_CK(cudaMemcpy(p, src.data(), src.size() * sizeof(T), cudaMemcpyHostToDevice));
+    return p;
+}}
+
+template <typename T>
+[[maybe_unused]] static inline void cg_bench_fill_u32(std::vector<T>& v, uint64_t& rng) {{
+    for (auto& x : v) x = static_cast<T>(splitmix64(rng));
+}}
+
+[[maybe_unused]] static inline void cg_bench_fill_f32_sym(
+    std::vector<float>& v, uint64_t& rng, uint32_t mask, float bias, float scale
+) {{
+    for (auto& x : v) x = (static_cast<float>(static_cast<int>(splitmix64(rng) & mask)) - bias) * scale;
+}}
+
+[[maybe_unused]] static inline int cg_host_e2m3_x8(uint32_t c) {{
+    uint32_t e = (c >> 3u) & 3u;
+    int m = static_cast<int>(c & 7u);
+    int mag = (e == 0u) ? m : ((8 + m) << (e - 1u));
+    return (c & 16u) ? -mag : mag;
+}}
+
+[[maybe_unused]] static inline void cg_bench_parse_gemm_cli(
+    int argc, char** argv, int& M, int& N, int& K, int& n_splits, int& active_m,
+    int& layers, int& warmup, int& iters, bool& use_graph, bool& plant_fault
+) {{
+    for (int i = 1; i < argc; ++i) {{
+        if ((!std::strcmp(argv[i], "--m") || !std::strcmp(argv[i], "--M")) && i + 1 < argc) M = std::atoi(argv[++i]);
+        else if ((!std::strcmp(argv[i], "--n") || !std::strcmp(argv[i], "--N")) && i + 1 < argc) N = std::atoi(argv[++i]);
+        else if ((!std::strcmp(argv[i], "--k") || !std::strcmp(argv[i], "--K")) && i + 1 < argc) K = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--splits") && i + 1 < argc) n_splits = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--active-m") && i + 1 < argc) active_m = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--layers") && i + 1 < argc) layers = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) iters = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--warmup") && i + 1 < argc) warmup = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--graph")) use_graph = true;
+        else if (!std::strcmp(argv[i], "--plant-fault")) plant_fault = true;
+    }}
+}}
+
+[[maybe_unused]] static inline void cg_bench_swapab_init_weights(
+    int qid, int N, int K, uint64_t& rng,
+    std::vector<uint8_t>& hW0, std::vector<uint8_t>& hAux0, size_t& w_bytes, size_t& aux_bytes
+) {{
+    w_bytes = 0; aux_bytes = 16;
+    if (qid == 0 || qid == 1 || qid == 12) w_bytes = static_cast<size_t>(N) * K;
+    else if (qid == 2 || qid == 3 || qid == 4 || qid == 6 || qid == 7 || qid == 11) w_bytes = static_cast<size_t>(N) * (K / 2);
+    else if (qid == 5) {{ w_bytes = static_cast<size_t>(N) * (K / 4); aux_bytes = static_cast<size_t>(N) * (K / 8); }}
+    else if (qid == 8) w_bytes = static_cast<size_t>(N / 16) * (K / 16) * 16 * 4;
+    else if (qid == 9) w_bytes = static_cast<size_t>(N / 16) * (K / 16) * 32 * 4;
+    else if (qid == 10) w_bytes = static_cast<size_t>(N / 16) * (K / 16) * 64 * 4;
+    if (qid == 1) aux_bytes = static_cast<size_t>(K / 64) * N;
+    if (qid == 2) aux_bytes = static_cast<size_t>(N) * (K / 128) * 2;
+    if (qid == 11 || qid == 12) aux_bytes = static_cast<size_t>(N) * (K / 32) * 2;
+    if (qid == 7) aux_bytes = static_cast<size_t>(N) * (K / 32);
+    hW0.assign(w_bytes, 0u);
+    hAux0.assign(aux_bytes, 0u);
+    for (size_t i = 0; i < w_bytes; ++i) hW0[i] = static_cast<uint8_t>(splitmix64(rng) & 0xFFu);
+    if (qid == 0 || qid == 1 || qid == 12) for (size_t i = 0; i < w_bytes; ++i) hW0[i] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(hW0[i] % 21u) - 10));
+    if (qid == 1) for (size_t i = 0; i < aux_bytes; ++i) hAux0[i] = static_cast<uint8_t>(64u + (splitmix64(rng) & 127u));
+    if (qid == 2 || qid == 11 || qid == 12) {{
+        uint16_t* p = reinterpret_cast<uint16_t*>(hAux0.data());
+        for (size_t i = 0; i < aux_bytes / 2; ++i) p[i] = f32_to_f16_bits(0.01f + 0.002f * static_cast<float>(splitmix64(rng) & 7u));
+    }}
+    if (qid == 5) for (size_t i = 0; i < aux_bytes; ++i) hAux0[i] = static_cast<uint8_t>(splitmix64(rng) & 0xFFu);
+    if (qid == 7) for (size_t i = 0; i < aux_bytes; ++i) hAux0[i] = static_cast<uint8_t>(splitmix64(rng) & 3u);
+}}
+
+[[maybe_unused]] static inline double cg_bench_swapab_decode_w(
+    int qid, int n, int k, int N, int K,
+    const std::vector<uint8_t>& hW0, const std::vector<uint8_t>& hAux0, const std::vector<uint32_t>& hLut, bool gemv_q5_layout
+) {{
+    if (qid == 0 || qid == 1 || qid == 12) {{
+        double v = static_cast<double>(reinterpret_cast<const int8_t*>(hW0.data())[static_cast<size_t>(n) * K + k]);
+        if (qid == 1) v *= static_cast<double>(hAux0[static_cast<size_t>(k / 64) * N + n]) / 255.0;
+        if (qid == 12) {{
+            const uint16_t* s32 = reinterpret_cast<const uint16_t*>(hAux0.data());
+            v *= static_cast<double>(f16_to_f32_host(s32[static_cast<size_t>(n) * (K / 32) + (k / 32)]));
+        }}
+        return v;
+    }}
+    if (qid == 2 || qid == 11) {{
+        uint32_t pk = reinterpret_cast<const uint32_t*>(hW0.data())[static_cast<size_t>(n) * (K / 8) + (k / 32) * 4 + ((k & 15) / 4)];
+        int q = static_cast<int>(((pk >> ((k & 16) ? 4u : 0u)) >> ((k & 3) * 8)) & 0xFu) - 8;
+        const uint16_t* sg = reinterpret_cast<const uint16_t*>(hAux0.data());
+        const int gdiv = (qid == 11) ? 32 : 128;
+        return static_cast<double>(q) * static_cast<double>(f16_to_f32_host(sg[static_cast<size_t>(n) * (K / gdiv) + (k / gdiv)]));
+    }}
+    if (qid == 3) {{
+        uint32_t pk = reinterpret_cast<const uint32_t*>(hW0.data())[static_cast<size_t>(n) * (K / 8) + (k / 32) * 4 + ((k & 15) / 4)];
+        uint32_t nib = ((pk >> ((k & 16) ? 16u : 0u)) >> ((k & 3) * 4)) & 0xFu;
+        return static_cast<double>(static_cast<int8_t>((hLut[nib >> 2] >> ((nib & 3u) * 8)) & 0xFFu));
+    }}
+    if (qid == 4) {{
+        uint32_t pk = reinterpret_cast<const uint32_t*>(hW0.data())[static_cast<size_t>(n) * (K / 8) + (k / 32) * 4 + ((k & 15) / 4)];
+        int pair_i = ((k & 16) ? 2 : 0) + ((k & 3) >> 1);
+        uint32_t idx = (pk >> (pair_i * 8)) & 0xFFu;
+        uint32_t tw = (hLut[idx >> 1] >> ((idx & 1u) * 16)) & 0xFFFFu;
+        return static_cast<double>(static_cast<int8_t>((tw >> ((k & 1) * 8)) & 0xFFu));
+    }}
+    if (qid == 5) {{
+        uint32_t c = 0u, s = 0u;
+        if (gemv_q5_layout) {{
+            int b = k >> 5, j = (k & 15) >> 2, sub2 = (k & 16) ? 1 : 0;
+            size_t off = static_cast<size_t>(n) * (K / 32) + b;
+            uint32_t lo = reinterpret_cast<const uint32_t*>(hW0.data())[off * 2 + sub2];
+            uint32_t hi = reinterpret_cast<const uint32_t*>(hAux0.data())[off];
+            c = (lo >> (j * 8)) & 0xFFu;
+            s = (hi >> ((sub2 * 4 + j) * 4)) & 15u;
+        }} else {{
+            int step = k / 64, rk = k & 63, sb = rk >> 5, tg = (rk & 15) >> 2, sub2 = (rk & 16) ? 1 : 0;
+            const uint32_t* wlo = reinterpret_cast<const uint32_t*>(hW0.data()) + (static_cast<size_t>(n) * (K / 64) + step) * 4;
+            const uint32_t* whi = reinterpret_cast<const uint32_t*>(hAux0.data()) + (static_cast<size_t>(n) * (K / 64) + step) * 2;
+            uint32_t lo = wlo[sb * 2 + (tg >> 1)];
+            uint32_t bsh = static_cast<uint32_t>((tg & 1) * 16 + sub2 * 8);
+            c = (lo >> bsh) & 0xFFu;
+            s = (whi[sb] >> (tg * 8 + sub2 * 4)) & 15u;
+        }}
+        uint32_t w4 = host_sym64(hLut[c & 63u], ((c >> 6u) & 3u) << 3u, s);
+        return static_cast<double>(static_cast<int8_t>((w4 >> ((k & 3) * 8)) & 0xFFu));
+    }}
+    if (qid == 6) {{
+        uint32_t pk = reinterpret_cast<const uint32_t*>(hW0.data())[static_cast<size_t>(n) * (K / 8) + (k / 32) * 4 + ((k & 15) / 4)];
+        uint32_t c = (k & 16) ? (pk >> 16u) : (pk & 0xFFFFu);
+        uint32_t w4 = host_sym64(hLut[c & 1023u], ((c >> 10u) & 3u) << 3u, (c >> 12u) & 15u);
+        return static_cast<double>(static_cast<int8_t>((w4 >> ((k & 3) * 8)) & 0xFFu));
+    }}
+    if (qid == 7) {{
+        uint32_t pk = reinterpret_cast<const uint32_t*>(hW0.data())[static_cast<size_t>(n) * (K / 8) + (k / 32) * 4 + ((k & 15) / 4)];
+        uint32_t nib = ((pk >> ((k & 16) ? 16u : 0u)) >> ((k & 3) * 4)) & 0xFu;
+        uint32_t eo = hAux0[static_cast<size_t>(n) * (K / 32) + (k / 32)] & 3u;
+        return static_cast<double>(host_e2m1_s3(nib, eo));
+    }}
+    int nt = n >> 4, r = n & 15, tk = k >> 4, tg = (k & 15) >> 2, el = k & 3;
+    int rq = (qid == 8) ? 16 : ((qid == 9) ? 32 : 64);
+    const uint32_t* tw = reinterpret_cast<const uint32_t*>(hW0.data()) + (static_cast<size_t>(nt) * (K / 16) + tk) * rq;
+    uint32_t stv = host_ring_state(tw[r], tw[(r - 1) & 15], tg);
+    if (qid == 8) return static_cast<double>((host_q3(stv, host_trellis_k0(tg), host_trellis_k1(tg)) >> (el * 8)) & 0xFFu) - 22.5;
+    if (qid == 9) {{
+        uint32_t u4 = host_q4(stv, host_trellis_k0(tg), host_trellis_k1(tg));
+        uint32_t f = (tw[16 + r] >> (tg * 2)) & 0x03030303u;
+        return static_cast<double>(((u4 + f * 5u) >> (el * 8)) & 0xFFu) - 37.5;
+    }}
+    uint32_t qc = (host_q4(stv, host_trellis_k0(tg), host_trellis_k1(tg)) + 0x62626262u) ^ 0x80808080u;
+    const uint32_t* wf = tw + 16;
+    uint32_t lo = (wf[(r << 1) + (tg >> 1)] >> ((tg & 1) << 2)) & 0x0F0F0F0Fu;
+    uint32_t hi = (wf[32 + r] >> (tg << 1)) & 0x03030303u;
+    uint32_t qf = ((lo | (hi << 4)) + 0x61616161u) ^ 0x80808080u;
+    return static_cast<double>(static_cast<int8_t>((qc >> (el * 8)) & 0xFFu) * 14 + static_cast<int8_t>((qf >> (el * 8)) & 0xFFu) * 5) - 2.5;
+}}
+
+template <typename Fn>
+[[maybe_unused]] static inline float cg_bench_time_graph(
+    cudaStream_t st, bool use_graph, int warmup, int iters, Fn launch_all, bool return_median = false
+) {{
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t gexec = nullptr;
+    if (use_graph) {{
+        CG_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+        launch_all();
+        CG_CK(cudaStreamEndCapture(st, &graph));
+        CG_CK(cudaGraphInstantiate(&gexec, graph, 0));
+    }}
+    for (int w = 0; w < warmup; ++w) {{ if (use_graph) CG_CK(cudaGraphLaunch(gexec, st)); else launch_all(); }}
+    CG_CK(cudaStreamSynchronize(st));
+    cudaEvent_t ev0, ev1;
+    CG_CK(cudaEventCreate(&ev0)); CG_CK(cudaEventCreate(&ev1));
+    std::vector<float> times(iters);
+    for (int it = 0; it < iters; ++it) {{
+        CG_CK(cudaEventRecord(ev0, st));
+        if (use_graph) CG_CK(cudaGraphLaunch(gexec, st)); else launch_all();
+        CG_CK(cudaEventRecord(ev1, st));
+        CG_CK(cudaEventSynchronize(ev1));
+        CG_CK(cudaEventElapsedTime(&times[it], ev0, ev1));
+    }}
+    std::sort(times.begin(), times.end());
+    CG_CK(cudaEventDestroy(ev0)); CG_CK(cudaEventDestroy(ev1));
+    if (gexec) CG_CK(cudaGraphExecDestroy(gexec));
+    if (graph) CG_CK(cudaGraphDestroy(graph));
+    return return_median ? times[iters / 2] : times[0];
+}}
+
+template <typename Fn>
+[[maybe_unused]] static inline float cg_bench_time_events(cudaEvent_t ev0, cudaEvent_t ev1, int iters, Fn launch, bool best_mode = true) {{
+    std::vector<float> ts(iters);
+    for (int it = 0; it < iters; ++it) {{
+        CG_CK(cudaEventRecord(ev0));
+        launch();
+        CG_CK(cudaEventRecord(ev1));
+        CG_CK(cudaEventSynchronize(ev1));
+        CG_CK(cudaEventElapsedTime(&ts[it], ev0, ev1));
+    }}
+    std::sort(ts.begin(), ts.end());
+    if (best_mode) return ts[0];
+    return (iters >= 2 && (iters % 2) == 0) ? (0.5f * (ts[iters / 2 - 1] + ts[iters / 2])) : ts[iters / 2];
+}}
+
+[[maybe_unused]] static inline float cg_bench_inject_fault_f32(std::vector<float>& hOut, float bias) {{
+    float fault_ref = 1.0f;
+    for (float v : hOut) fault_ref = std::fmax(fault_ref, std::fabs(v));
+    if (!hOut.empty()) hOut[0] += fault_ref * 0.5f + bias;
+    return fault_ref;
+}}
+
+[[maybe_unused]] static inline void cg_bench_parse_mnk_pf(int argc, char** argv, int& M, int& N, int& K, bool& plant_fault) {{
+    int dummy_s = 1, dummy_a = -1, dummy_l = 1, dummy_w = 0, dummy_i = 1;
+    bool dummy_g = false;
+    cg_bench_parse_gemm_cli(argc, argv, M, N, K, dummy_s, dummy_a, dummy_l, dummy_w, dummy_i, dummy_g, plant_fault);
+}}
+
+[[maybe_unused]] static inline void cg_bench_plant_signed_peak(std::vector<float>& hY, int M, int N, float bias) {{
+    size_t pi = 0;
+    for (int m = 0; m < ((M < 8) ? M : 8); ++m) for (int n = 0; n < ((N < 32) ? N : 32); ++n) {{
+        size_t idx = static_cast<size_t>(m) * N + n;
+        if (std::fabs(hY[idx]) > std::fabs(hY[pi])) pi = idx;
+    }}
+    hY[pi] = -hY[pi] - (std::signbit(hY[pi]) ? -bias : bias);
+}}
+
+[[maybe_unused]] static inline void cg_bench_planar_ref_and_copy(
+    float* dC, std::vector<float>& hOut, std::vector<double>& ref,
+    const std::vector<int8_t>& hX, const std::vector<double>& hWd, const std::vector<float>& hSa, int M, int N, int K
+) {{
+    CG_CK(cudaMemcpy(hOut.data(), dC, hOut.size() * 4, cudaMemcpyDeviceToHost));
+    for (int m = 0; m < M; ++m) for (int n = 0; n < N; ++n) {{
+        double s = 0.0;
+        for (int k = 0; k < K; ++k) s += static_cast<double>(hX[static_cast<size_t>(m) * K + k]) * hWd[static_cast<size_t>(n) * K + k];
+        ref[static_cast<size_t>(m) * N + n] = s * static_cast<double>(hSa[m]);
+    }}
+}}
+
+[[maybe_unused]] static inline void cg_bench_init_rand_i8_scales(
+    int M, int N, int K, uint64_t& rng, std::vector<uint32_t>& hLut, std::vector<float>& hSa, std::vector<uint16_t>& hSb
+) {{
+    (void)M; (void)K;
+    for (int n = 0; n < N; ++n) hSb[n] = f32_to_f16_bits(0.01f + 0.002f * static_cast<float>(splitmix64(rng) & 7u));
+    (void)hSa;
+    for (auto& w : hLut) {{
+        uint32_t v = 0u;
+        for (int b = 0; b < 4; ++b) v |= (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(splitmix64(rng) % 41u) - 20))) << (b * 8));
+        w = v;
+    }}
+}}
+
+template <typename DotFn>
+[[maybe_unused]] static inline double cg_bench_max_rel_loop(
+    const std::vector<float>& hY, int M, int N, const std::vector<float>& hSa, const std::vector<float>& hRs,
+    DotFn dot_fn
+) {{
+    double max_rel = 0.0;
+    for (int m = 0; m < M; ++m) for (int n = 0; n < N; ++n) {{
+        double ref = static_cast<double>(dot_fn(m, n)) * hSa[m] * hRs[n];
+        double rel = std::fabs(static_cast<double>(hY[static_cast<size_t>(m) * N + n]) - ref) / std::max(1.0, std::fabs(ref));
+        if (rel > max_rel) max_rel = rel;
+    }}
+    return max_rel;
+}}
+
+[[maybe_unused]] static inline double cg_bench_max_rel_u32_gemm(
+    const std::vector<float>& hY, const std::vector<uint32_t>& hA, const std::vector<uint32_t>& hB,
+    const std::vector<float>& hSa, const std::vector<float>& hRs, int M, int N, int kw, bool is_s4
+) {{
+    auto s4 = [](uint32_t w, int idx) -> int32_t {{
+        int32_t v = static_cast<int32_t>((w >> (idx * 4)) & 0xFu);
+        return (v >= 8) ? (v - 16) : v;
+    }};
+    return cg_bench_max_rel_loop(hY, M, N, hSa, hRs, [&](int m, int n) -> int32_t {{
+        int32_t s = 0;
+        for (int k = 0; k < kw; ++k) {{
+            uint32_t aw = hA[(size_t)m * kw + k], bw = hB[(size_t)n * kw + k];
+            if (is_s4) {{ for (int e = 0; e < 8; ++e) s += s4(aw, e) * s4(bw, e); }}
+            else s += __builtin_popcount(aw & bw);
+        }}
+        return s;
+    }});
+}}
+
+[[maybe_unused]] static inline double cg_bench_max_rel_i8_gemm(
+    const std::vector<float>& hY, const std::vector<int8_t>& hX, const std::vector<int8_t>& hW,
+    const std::vector<float>& hSa, const std::vector<float>& hRs, int M, int N, int K
+) {{
+    return cg_bench_max_rel_loop(hY, M, N, hSa, hRs, [&](int m, int n) -> int32_t {{
+        int32_t s = 0;
+        for (int k = 0; k < K; ++k) s += (int32_t)hX[(size_t)m * K + k] * (int32_t)hW[(size_t)n * K + k];
+        return s;
+    }});
+}}
+
+[[maybe_unused]] static inline void cg_bench_fill_bytes_and_scales_check(
+    std::vector<uint8_t>& hW, int N, int rb, std::vector<float>& hRs, uint64_t& rng
+) {{
+    (void)rb;
+    for (int r = 0; r < N; ++r) hRs[r] = 0.05f + 0.01f * static_cast<float>(splitmix64(rng) & 7u);
+    for (auto& b : hW) b = static_cast<uint8_t>(splitmix64(rng) & 0xFFu);
+}}
+
+[[maybe_unused]] static inline void cg_bench_trellis_parse_cli(int argc, char** argv, int& n_tiles, int& iters, bool& pf) {{
+    for (int i = 1; i < argc; ++i) {{
+        if (!std::strcmp(argv[i], "--tiles") && i + 1 < argc) n_tiles = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) iters = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--plant-fault")) pf = true;
+    }}
+}}
+
+[[maybe_unused]] static inline bool cg_bench_check_all_finite(std::vector<float>& hY, bool pf) {{
+    if (pf) hY[0] = NAN;
+    for (float v : hY) if (!std::isfinite(v)) return false;
+    return true;
+}}
+
+template <typename Fn>
+[[maybe_unused]] static inline double cg_bench_time_median_ms(int warmup, int iters, Fn launch) {{
+    cudaEvent_t ev0, ev1;
+    CG_CK(cudaEventCreate(&ev0));
+    CG_CK(cudaEventCreate(&ev1));
+    for (int w = 0; w < warmup; ++w) launch();
+    CG_CK(cudaDeviceSynchronize());
+    double med = static_cast<double>(cg_bench_time_events(ev0, ev1, iters, launch, false));
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    return med;
+}}
+
+[[maybe_unused]] static inline void cg_bench_alloc_split_kv_parts(
+    bool split_kv, int max_sp, int max_tok, int n_q, int wph,
+    float4*& dPartO, float*& dPartM, float*& dPartL
+) {{
+    if (!split_kv) return;
+    size_t p_ml = static_cast<size_t>(max_sp) * max_tok * n_q;
+    dPartO = cg_dev_alloc<float4>(p_ml * wph);
+    dPartM = cg_dev_alloc<float>(p_ml);
+    dPartL = cg_dev_alloc<float>(p_ml);
+}}
+
+[[maybe_unused]] static inline void cg_bench_mla_swa_q_bounds(
+    int t, int n_tok, int pos_end, int win_len, int seq_cap, int& qpe, int& ws
+) {{
+    qpe = (win_len > 0) ? std::max(0, pos_end + (t - (n_tok - 1))) : std::min(seq_cap, std::max(0, pos_end + (t - (n_tok - 1))));
+    ws = (win_len > 0) ? std::max(0, qpe - win_len) : 0;
+}}
+
+[[maybe_unused]] static inline double cg_bench_mla_swa_softcap_max(double raw, float softcap, double& mx) {{
+    double s = (softcap > 0.0f) ? (static_cast<double>(softcap) * std::tanh(raw / static_cast<double>(softcap))) : raw;
+    if (s > mx) mx = s;
+    return s;
+}}
+
+[[maybe_unused]] static inline void cg_bench_fill_gdn_qkv_s(
+    std::vector<float>& hQ, std::vector<float>& hK, std::vector<float>& hV, std::vector<float>& hS, uint64_t& rng
+) {{
+    cg_bench_fill_f32_sym(hQ, rng, 31u, 16.0f, 0.06f);
+    cg_bench_fill_f32_sym(hK, rng, 31u, 16.0f, 0.06f);
+    cg_bench_fill_f32_sym(hV, rng, 31u, 16.0f, 0.06f);
+    cg_bench_fill_f32_sym(hS, rng, 31u, 16.0f, 0.02f);
+}}
+
+[[maybe_unused]] static inline void cg_bench_fetch_norm_quant_out(
+    uint32_t* dY, float* dSc, std::vector<int8_t>& hY, std::vector<float>& hSc, bool pf
+) {{
+    CG_CK(cudaMemcpy(hY.data(), dY, hY.size(), cudaMemcpyDeviceToHost));
+    CG_CK(cudaMemcpy(hSc.data(), dSc, hSc.size() * 4, cudaMemcpyDeviceToHost));
+    if (pf && !hSc.empty()) hSc[0] += 3.5f;
+}}
+
+[[maybe_unused]] static inline void cg_bench_alloc_planar_e8m0(
+    int k_steps, int N, int K, int wp_mul,
+    std::vector<uint4>& hWp, std::vector<uint8_t>& hSbp, std::vector<double>& hWd
+) {{
+    hWp.resize(static_cast<size_t>(k_steps) * wp_mul * N);
+    hSbp.resize(static_cast<size_t>(k_steps) * 2 * N);
+    hWd.resize(static_cast<size_t>(N) * K);
+}}
+
+struct CgAttnPrefillDev {{
+    int8_t *dQ = nullptr, *dK = nullptr, *dV = nullptr;
+    float *dQs = nullptr, *dKs = nullptr, *dVs = nullptr, *dO = nullptr;
+}};
+
+template <typename LaunchFn>
+[[maybe_unused]] static inline CgAttnPrefillDev cg_bench_upload_and_run_attn_prefill_i8(
+    const std::vector<int8_t>& hQ, const std::vector<int8_t>& hK, const std::vector<int8_t>& hV,
+    const std::vector<float>& hQs, const std::vector<float>& hKs, const std::vector<float>& hVs,
+    std::vector<float>& hO, bool pf, LaunchFn launch
+) {{
+    CgAttnPrefillDev b;
+    b.dQ = cg_dev_upload(hQ); b.dK = cg_dev_upload(hK); b.dV = cg_dev_upload(hV);
+    b.dQs = cg_dev_upload(hQs); b.dKs = cg_dev_upload(hKs); b.dVs = cg_dev_upload(hVs);
+    b.dO = cg_dev_alloc<float>(hO.size());
+    if (pf) {{ int8_t bad = static_cast<int8_t>(-63); CG_CK(cudaMemcpy(b.dV, &bad, 1, cudaMemcpyHostToDevice)); }}
+    launch(b);
+    CG_CK(cudaGetLastError());
+    CG_CK(cudaDeviceSynchronize());
+    CG_CK(cudaMemcpy(hO.data(), b.dO, hO.size() * 4, cudaMemcpyDeviceToHost));
+    return b;
+}}
+
+[[maybe_unused]] static inline void cg_bench_free_attn_prefill_i8(const CgAttnPrefillDev& b) {{
+    cudaFree(b.dQ); cudaFree(b.dK); cudaFree(b.dV);
+    cudaFree(b.dQs); cudaFree(b.dKs); cudaFree(b.dVs); cudaFree(b.dO);
+}}
+
+[[maybe_unused]] static inline void cg_bench_alloc_mla_swa_tail(
+    bool split_kv, int max_sp, int max_tok, int n_q, int hd, int wph, const std::vector<float>& hSinks,
+    float*& dOut, float*& dSinks, float4*& dPartO, float*& dPartM, float*& dPartL
+) {{
+    dOut = cg_dev_alloc<float>(static_cast<size_t>(max_tok) * n_q * hd);
+    dSinks = cg_dev_upload(hSinks);
+    cg_bench_alloc_split_kv_parts(split_kv, max_sp, max_tok, n_q, wph, dPartO, dPartM, dPartL);
+}}
+
+template <typename LaunchFn>
+[[maybe_unused]] static inline std::vector<float> cg_bench_mla_swa_run_case(
+    float* dOut, int n_tok, int n_q, int hd, LaunchFn launch
+) {{
+    CG_CK(cudaMemset(dOut, 0x7F, static_cast<size_t>(n_tok) * n_q * hd * 4));
+    launch();
+    CG_CK(cudaGetLastError());
+    CG_CK(cudaDeviceSynchronize());
+    std::vector<float> hOut(static_cast<size_t>(n_tok) * n_q * hd);
+    CG_CK(cudaMemcpy(hOut.data(), dOut, hOut.size() * 4, cudaMemcpyDeviceToHost));
+    return hOut;
+}}
+
+template <typename VFn>
+[[maybe_unused]] static inline double cg_bench_mla_swa_softmax_accum(
+    int ws, int qpe, int win_len, const std::vector<double>& sc, double mx, bool use_sinks, float sink_h, VFn accum_v
+) {{
+    double ls = use_sinks ? std::exp(static_cast<double>(sink_h) - mx) : 0.0;
+    for (int tok = ws; tok < qpe; ++tok) {{
+        int sl = (win_len > 0) ? (tok % win_len) : tok;
+        double p = std::exp(sc[tok - ws] - mx);
+        ls += p;
+        accum_v(sl, p);
+    }}
+    return ls;
+}}
+
+[[maybe_unused]] static inline void cg_bench_upload_layers_pair(
+    int layers, const std::vector<uint8_t>& hW0, const std::vector<uint8_t>& hAux0,
+    std::vector<void*>& dW, std::vector<void*>& dAux
+) {{
+    dW.resize(layers);
+    dAux.resize(layers);
+    for (int l = 0; l < layers; ++l) {{
+        dW[l] = cg_dev_upload(hW0);
+        dAux[l] = cg_dev_upload(hAux0);
+    }}
+}}
+
+[[maybe_unused]] static inline float cg_bench_philox_u01(uint64_t seed, uint64_t offset, uint32_t stream_id) {{
+    const uint32_t kM0 = 0xD2511F53u, kM1 = 0xCD9E8D57u, kW0 = 0x9E3779B9u, kW1 = 0xBB67AE85u;
+    uint32_t c0 = static_cast<uint32_t>(offset), c1 = static_cast<uint32_t>(offset >> 32u), c2 = stream_id, c3 = 0u;
+    uint32_t k0 = static_cast<uint32_t>(seed), k1 = static_cast<uint32_t>(seed >> 32u);
+    for (int r = 0; r < 10; ++r) {{
+        uint64_t p0 = static_cast<uint64_t>(kM0) * c0, p1 = static_cast<uint64_t>(kM1) * c2;
+        c0 = static_cast<uint32_t>(p1 >> 32u) ^ c1 ^ k0; c1 = static_cast<uint32_t>(p1);
+        c2 = static_cast<uint32_t>(p0 >> 32u) ^ c3 ^ k1; c3 = static_cast<uint32_t>(p0);
+        k0 += kW0; k1 += kW1;
+    }}
+    return static_cast<float>(c0 >> 8u) * (1.0f / 16777216.0f);
+}}
+
+[[maybe_unused]] static inline void cg_bench_fill_i8_range(std::vector<int8_t>& v, uint64_t& rng, uint32_t mod, int bias) {{
+    for (auto& x : v) x = static_cast<int8_t>(static_cast<int>(splitmix64(rng) % mod) - bias);
+}}
+
+[[maybe_unused]] static inline void cg_bench_init_kv_scales(
+    std::vector<uint8_t>& buf, size_t n_rows, int sf, uint64_t& rng, float base_v, float step_v, uint8_t e8_base
+) {{
+    for (size_t r = 0; r < n_rows; ++r) {{
+        float v = base_v + step_v * static_cast<float>(splitmix64(rng) & 7u);
+        if (sf == 0) reinterpret_cast<uint16_t*>(buf.data())[r] = f32_to_f16_bits(v);
+        else if (sf == 1) reinterpret_cast<uint16_t*>(buf.data())[r] = f32_to_ue8m7_host(v);
+        else if (sf == 3) {{
+            uint32_t u; std::memcpy(&u, &v, 4);
+            uint32_t uc = u + 0xFFFFFu;
+            int e = static_cast<int>((uc >> 23) & 0xFFu) - 112;
+            buf[r] = static_cast<uint8_t>(e < 1 ? 0x08 : (e > 31 ? 0xFF : ((e << 3) | ((uc >> 20) & 7))));
+        }} else buf[r] = static_cast<uint8_t>(e8_base + (splitmix64(rng) & 3u));
+    }}
+}}
+
+[[maybe_unused]] static inline double cg_bench_read_kv_scale(const std::vector<uint8_t>& buf, size_t r, int sf) {{
+    if (sf == 0) return static_cast<double>(f16_to_f32_host(reinterpret_cast<const uint16_t*>(buf.data())[r]));
+    if (sf == 1) return static_cast<double>(ue8m7_to_f32_host(reinterpret_cast<const uint16_t*>(buf.data())[r]));
+    if (sf == 3) {{
+        uint8_t s = buf[r];
+        if (!s) return 0.0;
+        uint32_t u = (((static_cast<uint32_t>(s >> 3) & 31u) + 112u) << 23) | ((static_cast<uint32_t>(s) & 7u) << 20);
+        float f; std::memcpy(&f, &u, 4);
+        return static_cast<double>(f);
+    }}
+    return static_cast<double>(e8m0_to_f32_host(buf[r]));
+}}
+
+[[maybe_unused]] static inline float cg_bench_ptr_sc_to_f32(const void* ptr, size_t idx, int sf_id) {{
+    if (sf_id == 0) return ue8m7_to_f32_host(reinterpret_cast<const uint16_t*>(ptr)[idx]);
+    if (sf_id == 1) {{
+        uint8_t s = reinterpret_cast<const uint8_t*>(ptr)[idx];
+        if (!s) return 0.0f;
+        uint32_t u = (((static_cast<uint32_t>(s >> 3) & 31u) + 112u) << 23) | ((static_cast<uint32_t>(s) & 7u) << 20);
+        float f; std::memcpy(&f, &u, 4);
+        return f;
+    }}
+    if (sf_id == 2) {{
+        uint16_t h = reinterpret_cast<const uint16_t*>(ptr)[idx];
+        uint32_t sn = (static_cast<uint32_t>(h) & 0x8000u) << 16, ex = (h >> 10) & 31u, mt = h & 0x3FFu, u = 0;
+        if (ex == 0) {{
+            if (mt) {{ ex = 1; while (!(mt & 0x400u)) {{ mt <<= 1; --ex; }} mt &= 0x3FFu; u = sn | ((ex + 112u) << 23) | (mt << 13); }}
+            else u = sn;
+        }} else if (ex == 31) u = sn | 0x7F800000u | (mt << 13);
+        else u = sn | ((ex + 112u) << 23) | (mt << 13);
+        float f; std::memcpy(&f, &u, 4);
+        return f;
+    }}
+    return e8m0_to_f32_host(reinterpret_cast<const uint8_t*>(ptr)[idx]);
+}}
+
+[[maybe_unused]] static inline void cg_bench_quant_ue8m7_rows(
+    const std::vector<float>& src, int n_rows, int D, int io_id,
+    std::vector<float>& eff, std::vector<uint32_t>& q8v, std::vector<uint2>& q16v, std::vector<uint16_t>& scv
+) {{
+    const int WPH = D / 4;
+    for (int hi = 0; hi < n_rows; ++hi) {{
+        size_t hb = static_cast<size_t>(hi) * static_cast<size_t>(D);
+        float am = 0.0f;
+        for (int d = 0; d < D; ++d) am = std::fmax(am, std::fabs(src[hb + d]));
+        uint16_t sb = f32_to_ue8m7_host(am / (io_id == 1 ? 32767.0f : 127.0f));
+        scv[hi] = sb;
+        float sc = ue8m7_to_f32_host(sb);
+        float qlim = (io_id == 1) ? 32767.0f : 127.0f;
+        for (int i = 0; i < WPH; ++i) {{
+            uint32_t w8 = 0u;
+            uint2 w16 = make_uint2(0u, 0u);
+            for (int j = 0; j < 4; ++j) {{
+                float qf = (sc > 0.0f) ? (src[hb + i * 4 + j] / sc) : 0.0f;
+                int qv = static_cast<int>(std::lrint(std::fmin(std::fmax(qf, -qlim), qlim)));
+                if (io_id == 2) w8 |= (static_cast<uint32_t>(static_cast<uint8_t>(qv)) << (j * 8));
+                else if (j < 2) w16.x |= (static_cast<uint32_t>(static_cast<uint16_t>(qv)) << (j * 16));
+                else w16.y |= (static_cast<uint32_t>(static_cast<uint16_t>(qv)) << ((j - 2) * 16));
+                eff[hb + i * 4 + j] = (io_id == 0) ? src[hb + i * 4 + j] : (static_cast<float>(qv) * sc);
+            }}
+            q8v[static_cast<size_t>(hi) * WPH + i] = w8;
+            q16v[static_cast<size_t>(hi) * WPH + i] = w16;
+        }}
+    }}
+}}
+
+[[maybe_unused]] static inline double cg_bench_dec_kv_elem(int mode, const uint32_t* p0, const uint32_t* p1, int d) {{
+    int wi = d >> 2, bi = d & 3;
+    if (mode == 8) return static_cast<double>(static_cast<int8_t>((p0[wi] >> (bi * 8)) & 0xFFu));
+    if (mode == 4) {{
+        uint32_t w = p0[wi >> 1];
+        return static_cast<double>(static_cast<int>(((w >> (static_cast<uint32_t>(wi & 1) << 2u)) >> (bi * 8)) & 0xFu) - 8);
+    }}
+    if (mode == 14) {{
+        uint32_t w = p0[wi >> 1];
+        int hi4 = static_cast<int>(((w >> (static_cast<uint32_t>(wi & 1) << 2u)) >> (bi * 8)) & 0xFu);
+        return static_cast<double>(4 * (hi4 - 8) + 1);
+    }}
+    if (mode == 5) {{
+        uint32_t w = p0[wi >> 1];
+        int hi4 = static_cast<int>(((w >> (static_cast<uint32_t>(wi & 1) << 2u)) >> (bi * 8)) & 0xFu);
+        int lo1 = static_cast<int>((p1[wi >> 3] >> (((wi & 7) << 2) + bi)) & 1u);
+        return static_cast<double>(hi4 * 2 + lo1 - 16);
+    }}
+    if (mode == 3) {{
+        uint32_t w = p0[wi >> 2];
+        int lo2 = static_cast<int>(((w >> (static_cast<uint32_t>(wi & 3) << 1u)) >> (bi * 8)) & 3u);
+        int hi1 = static_cast<int>((p1[wi >> 3] >> (((wi & 7) << 2) + bi)) & 1u);
+        return static_cast<double>((lo2 | (hi1 << 2)) - 4);
+    }}
+    uint32_t w = p0[wi >> 2];
+    return static_cast<double>(static_cast<int>(((w >> (static_cast<uint32_t>(wi & 3) << 1u)) >> (bi * 8)) & 3u) - 2);
+}}
+
+[[maybe_unused]] static inline void cg_bench_pack_paged_kv_slot(
+    uint32_t* pg, int sl, size_t row, int off_k0, int off_k1, int off_v0, int off_v1, int off_ks, int off_vs,
+    int K0W, int K1W, int V0W, int V1W, size_t sc_b,
+    const std::vector<uint32_t>& hK0, const std::vector<uint32_t>& hK1,
+    const std::vector<uint32_t>& hV0, const std::vector<uint32_t>& hV1,
+    const std::vector<uint8_t>& hKsc, const std::vector<uint8_t>& hVsc
+) {{
+    std::memcpy(pg + off_k0 + sl * K0W, hK0.data() + row * K0W, static_cast<size_t>(K0W) * 4);
+    if (K1W > 0) std::memcpy(pg + off_k1 + sl * K1W, hK1.data() + row * K1W, static_cast<size_t>(K1W) * 4);
+    std::memcpy(pg + off_v0 + sl * V0W, hV0.data() + row * V0W, static_cast<size_t>(V0W) * 4);
+    if (V1W > 0) std::memcpy(pg + off_v1 + sl * V1W, hV1.data() + row * V1W, static_cast<size_t>(V1W) * 4);
+    std::memcpy(reinterpret_cast<uint8_t*>(pg + off_ks) + sl * sc_b, hKsc.data() + row * sc_b, sc_b);
+    std::memcpy(reinterpret_cast<uint8_t*>(pg + off_vs) + sl * sc_b, hVsc.data() + row * sc_b, sc_b);
+}}
+
+[[maybe_unused]] static inline bool cg_bench_check_mla_swa_row(
+    const std::vector<float>& hOut, size_t bh, int HD, int t, int qh, bool pf,
+    const std::vector<double>& ref, double ls, double& worst_err, double& worst_ref
+) {{
+    for (int d = 0; d < HD; ++d) {{
+        double r = (ls > 0.0) ? (ref[d] / ls) : 0.0;
+        double got = static_cast<double>(hOut[bh * HD + d]);
+        if (!std::isfinite(got)) {{
+            std::fprintf(stderr, "PARITY: FAIL non-finite got at t=%d qh=%d d=%d\n", t, qh, d);
+            return false;
+        }}
+        worst_err = std::fmax(worst_err, std::fabs(got - r));
+        worst_ref = std::fmax(worst_ref, std::fabs(r));
+    }}
+    (void)pf;
+    return true;
+}}
+
+template <typename T, typename LaunchFn>
+[[maybe_unused]] static inline void cg_bench_planar_finish(
+    LaunchFn launch, cudaEvent_t e0, cudaEvent_t e1, int warmup, int iters, float& best_ms,
+    T* dC, std::vector<float>& hOut, std::vector<double>& ref,
+    const std::vector<int8_t>& hX, const std::vector<double>& hWd, const std::vector<float>& hSa, int M, int N, int K
+) {{
+    for (int i = 0; i < warmup; ++i) launch();
+    CG_CK(cudaDeviceSynchronize());
+    best_ms = std::fmin(best_ms, cg_bench_time_events(e0, e1, iters, launch, true));
+    cg_bench_planar_ref_and_copy(dC, hOut, ref, hX, hWd, hSa, M, N, K);
+}}
+
+template <typename T, typename LaunchFn>
+[[maybe_unused]] static inline void cg_bench_planar_run_e8m0(
+    const std::vector<uint4>& hWp, const std::vector<uint8_t>& hSbp, LaunchFn launch_ptr,
+    cudaEvent_t e0, cudaEvent_t e1, int warmup, int iters, float& best_ms,
+    T* dC, std::vector<float>& hOut, std::vector<double>& ref,
+    const std::vector<int8_t>& hX, const std::vector<double>& hWd, const std::vector<float>& hSa, int M, int N, int K
+) {{
+    uint4* dW = cg_dev_upload(hWp);
+    uint8_t* dSb = cg_dev_upload(hSbp);
+    cg_bench_planar_finish([&]() {{ launch_ptr(dW, dSb); }}, e0, e1, warmup, iters, best_ms, dC, hOut, ref, hX, hWd, hSa, M, N, K);
+    CG_CK(cudaFree(dW));
+    CG_CK(cudaFree(dSb));
+}}
+
+[[maybe_unused]] static inline void cg_bench_init_e8m0_pair(
+    std::vector<uint8_t>& hSbp, int N, int st, int n, uint64_t& rng, uint8_t& sb0, uint8_t& sb1
+) {{
+    sb0 = static_cast<uint8_t>(124u + (splitmix64(rng) & 7u));
+    sb1 = static_cast<uint8_t>(124u + (splitmix64(rng) & 7u));
+    hSbp[static_cast<size_t>(st * 2 + 0) * N + n] = sb0;
+    hSbp[static_cast<size_t>(st * 2 + 1) * N + n] = sb1;
+}}
+
+template <typename LaunchFn>
+[[maybe_unused]] static inline void cg_bench_ext_gemv_run_free(
+    LaunchFn launch, cudaEvent_t e0, cudaEvent_t e1, int iters, float& best_ms,
+    float* dY, std::vector<float>& hOut, int N
+) {{
+    best_ms = std::fmin(best_ms, cg_bench_time_events(e0, e1, iters, launch, true));
+    CG_CK(cudaMemcpy(hOut.data(), dY, static_cast<size_t>(N) * 4, cudaMemcpyDeviceToHost));
+}}
+
+template <typename ScoreT, typename StepFn>
+[[maybe_unused]] static inline ScoreT cg_bench_viterbi_tile_ref(int S, int T, ScoreT init_max, StepFn emit_fn) {{
+    std::vector<ScoreT> prev(S, static_cast<ScoreT>(0)), nxt(S, static_cast<ScoreT>(0));
+    for (int step = 0; step < T; ++step) {{
+        for (int s = 0; s < S; ++s) {{
+            ScoreT emit = emit_fn(step, s);
+            ScoreT best = init_max;
+            for (int br = 0; br < 4; ++br) {{
+                int ps = ((s >> 2) + br * (S >> 2)) & (S - 1);
+                if (prev[ps] + emit < best) best = prev[ps] + emit;
+            }}
+            nxt[s] = best;
+        }}
+        prev.swap(nxt);
+    }}
+    ScoreT ref = prev[0];
+    for (int s = 1; s < S; ++s) if (prev[s] < ref) ref = prev[s];
+    return ref;
+}}
+
+template <typename LaunchFn>
+[[maybe_unused]] static inline double cg_bench_u32_gemm_parity(
+    int M, int N, int kw, uint64_t seed, bool plant_fault, bool is_s4, LaunchFn launch
+) {{
+    std::vector<uint32_t> hA(static_cast<size_t>(M) * kw), hB(static_cast<size_t>(N) * kw);
+    std::vector<float> hSa(M), hRs(N), hY(static_cast<size_t>(M) * N, 0.0f);
+    uint64_t rng = seed;
+    cg_bench_fill_u32(hA, rng);
+    cg_bench_fill_u32(hB, rng);
+    for (int i = 0; i < M; ++i) hSa[i] = 0.05f + 0.01f * (i & 7);
+    for (int j = 0; j < N; ++j) hRs[j] = 0.04f + 0.01f * (j & 7);
+    uint32_t* dA = cg_dev_upload(hA), *dB = cg_dev_upload(hB);
+    float* dSa = cg_dev_upload(hSa), *dRs = cg_dev_upload(hRs), *dY = cg_dev_alloc<float>(hY.size());
+    if (plant_fault) {{ uint32_t bad = hA[0] ^ 0xFFFFFFFFu; CG_CK(cudaMemcpy(dA, &bad, 4, cudaMemcpyHostToDevice)); }}
+    launch(dA, dB, dSa, dRs, dY);
+    CG_CK(cudaGetLastError());
+    CG_CK(cudaDeviceSynchronize());
+    CG_CK(cudaMemcpy(hY.data(), dY, hY.size() * 4, cudaMemcpyDeviceToHost));
+    double max_rel = cg_bench_max_rel_u32_gemm(hY, hA, hB, hSa, hRs, M, N, kw, is_s4);
+    cudaFree(dA); cudaFree(dB); cudaFree(dSa); cudaFree(dRs); cudaFree(dY);
+    return max_rel;
+}}

@@ -1,0 +1,52 @@
+// @tmpl:begin rung_isa_tcgen05_i8
+int main(int argc, char** argv) {
+    bool pf = false; for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], "--plant-fault")) pf = true;
+    const int M = 32, N = 128, nw = N / 4, ng = N / 128;
+    std::vector<float> hSa(M, 0.5f), hRs(N, 0.25f), hRm(M, 0.0f);
+    std::vector<uint32_t> hOq((size_t)M * nw, 0u);
+    std::vector<uint16_t> hOs((size_t)M * ng, 0u);
+    float *dSa, *dRs, *dRm; uint32_t* dOq; uint16_t* dOs;
+    CG_CK(cudaMalloc(&dSa, M * 4)); CG_CK(cudaMalloc(&dRs, N * 4)); CG_CK(cudaMalloc(&dRm, M * 4));
+    CG_CK(cudaMalloc(&dOq, hOq.size() * 4)); CG_CK(cudaMalloc(&dOs, hOs.size() * 2));
+    CG_CK(cudaMemcpy(dSa, hSa.data(), M * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dRs, hRs.data(), N * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemset(dRm, 0, M * 4)); CG_CK(cudaMemset(dOq, 0, hOq.size() * 4)); CG_CK(cudaMemset(dOs, 0, hOs.size() * 2));
+    @@P0@@<<<dim3((N + 3) / 4, (M + 31) / 32), dim3(@@P1@@)>>>(0ULL, 0ULL, 0u, 0u, 0u, dSa, dRs, dOq, dOs, dRm, M, N, 4);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    CG_CK(cudaMemcpy(hRm.data(), dRm, M * 4, cudaMemcpyDeviceToHost));
+    if (pf) hRm[0] = NAN;
+    bool ok = true; for (float v : hRm) if (!std::isfinite(v)) ok = false;
+    cudaFree(dSa); cudaFree(dRs); cudaFree(dRm); cudaFree(dOq); cudaFree(dOs);
+    std::printf("PARITY: %s rung_isa/@@P2@@:i8_ue8m7 finite=%d\n", ok ? "PASS" : "FAIL", ok ? 1 : 0);
+    return ok ? 0 : 2;
+}
+// @tmpl:end rung_isa_tcgen05_i8
+
+// @tmpl:begin rung_isa_omma_sf_i8
+int main(int argc, char** argv) {
+    bool pf = false; for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], "--plant-fault")) pf = true;
+    const int M = 16, N = 128, K = 64, kt = K / 64, nw = N / 4, ng = N / 128;
+    std::vector<uint32_t> hA(kt * 128, 0x22222222u), hB(kt * 8 * 128, 0x22222222u), hSa(kt, @@P3@@), hSb(kt * 8 * 2, @@P3@@);
+    std::vector<uint32_t> hRq((size_t)M * nw, 0u), hOq((size_t)M * nw, 0u);
+    std::vector<uint16_t> hRs((size_t)M * ng, 0x3800u), hOs((size_t)M * ng, 0u);
+    uint32_t *dA, *dB, *dSa, *dSb, *dRq, *dOq; uint16_t *dRs, *dOs;
+    CG_CK(cudaMalloc(&dA, hA.size() * 4)); CG_CK(cudaMalloc(&dB, hB.size() * 4));
+    CG_CK(cudaMalloc(&dSa, hSa.size() * 4)); CG_CK(cudaMalloc(&dSb, hSb.size() * 4));
+    CG_CK(cudaMalloc(&dRq, hRq.size() * 4)); CG_CK(cudaMalloc(&dRs, hRs.size() * 2));
+    CG_CK(cudaMalloc(&dOq, hOq.size() * 4)); CG_CK(cudaMalloc(&dOs, hOs.size() * 2));
+    CG_CK(cudaMemcpy(dA, hA.data(), hA.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dB, hB.data(), hB.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dSa, hSa.data(), hSa.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dSb, hSb.data(), hSb.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dRq, hRq.data(), hRq.size() * 4, cudaMemcpyHostToDevice));
+    CG_CK(cudaMemcpy(dRs, hRs.data(), hRs.size() * 2, cudaMemcpyHostToDevice));
+    @@P0@@<<<dim3((N + 127) / 128, (M + 15) / 16), dim3(@@P1@@)>>>(dA, dB, dSa, dSb, dRq, dRs, dOq, dOs, 0.5f, M, N, K);
+    CG_CK(cudaGetLastError()); CG_CK(cudaDeviceSynchronize());
+    CG_CK(cudaMemcpy(hOs.data(), dOs, hOs.size() * 2, cudaMemcpyDeviceToHost));
+    if (pf) hOs[0] = 0xFFFFu;
+    bool ok = true; for (uint16_t s : hOs) if (s == 0xFFFFu) ok = false;
+    cudaFree(dA); cudaFree(dB); cudaFree(dSa); cudaFree(dSb); cudaFree(dRq); cudaFree(dRs); cudaFree(dOq); cudaFree(dOs);
+    std::printf("PARITY: %s rung_isa/@@P2@@:i8_ue8m7 ok=%d\n", ok ? "PASS" : "FAIL", ok ? 1 : 0);
+    return ok ? 0 : 2;
+}
+// @tmpl:end rung_isa_omma_sf_i8
