@@ -3,29 +3,29 @@ id: x86-amd-zen1-double-pumped-avx2-bmi2-pdep-microcode-and-gather-traps
 op: gemv.quant
 technique: amd-zen1-zen2-bmi2-pdep-microcode-vpgather-cross128-and-stlf-traps
 bottleneck: compute-bound
-hardware: AMD Zen 1 / Zen+ (znver1, double-pumped 2x128b AVX2) and AMD Zen 2 (znver2) vs AMD Zen 3/4 (znver3/znver4)
-regime: C/C++ (GCC 13 / Clang 18, `-O3 -march=znver1` or generic `-march=x86-64-v3`) sub-byte weight unpack, indirect table gather, cross-lane permute, and reciprocal-division loops
+hardware: AMD Zen 1 / Zen+ (znver1, 128b-split 2x128b AVX2 execution pipes) and AMD Zen 2 (znver2)
+regime: C/C++ (GCC 13 / Clang 18, `-O3 -march=znver1` or generic `-march=x86-64-v3`) sub-byte weight unpack, indirect table gather, cross-128b shuffle, and reciprocal-division loops
 verdict: ANTI
-effect: On AMD Zen 1 / Zen+ (`znver1`), BMI2 `_pdep_u64`/`_pext_u64` is microcoded (`34.34-34.71 ns/op`, **`66.3x-125.5x` slower** than shift+mask SWAR `0.2765-0.5177 ns/op`), `vpgatherdps` is **`2.47x` slower** than scalar load+pack (`0.6058 vs 0.2455 ns/el`; still `1.61x` slower on Zen 4 GCC), cross-128b `vpermps` is **`3.08x-4.00x` slower** than in-lane shuffles (`0.1208 vs 0.0302 ns/lane`), hardware `vdivps` is **`1.59x-1.95x` slower** than `vrcpps+1 NR`, narrow-to-wide STLF (`8x32b -> 256b`) stalls **`1.52x`** (Clang), and `vmovntps` inside L1 is **`3.05x-3.35x` slower** while giving `0.98x` (`18.0 GB/s`) above L3.
+effect: On AMD Zen 1 / Zen+ (`znver1`), BMI2 `_pdep_u64`/`_pext_u64` is microcoded (`34.34-34.71 ns/op`, **`66.3x-125.5x` slower** than shift+mask SWAR `0.2765-0.5177 ns/op`), `vpgatherdps` is **`2.47x` slower** than scalar load+pack (`0.6058 vs 0.2455 ns/el`), cross-128b `vpermps` is **`3.08x-4.00x` slower** than in-lane `vshufps` (`0.1208 vs 0.0302 ns/lane`), hardware `vdivps` is **`1.59x-1.95x` slower** than `vrcpps+1 NR`, narrow-to-wide STLF (`8x32b -> 256b`) stalls **`1.52x`** (Clang), and `vmovntps` inside L1 is **`3.05x-3.35x` slower** while giving `0.98x` (`18.0 GB/s`) above L3.
 model-scope: any CPU quantized weight unpacker (Q4/Q2/bitplane), MoE/PLE table gather, softmax/RMSNorm, or generic `x86-64-v3` binary running on AMD Zen 1 / Zen+ / Zen 2
 preconditions: code emits BMI2 `pdep`/`pext`, AVX2 `vpgather*`, cross-128b-lane `vperm*`, hot `vdivps`, or narrow-to-wide stack/buffer forwarding on `znver1`/`znver2`
-failure-modes: catastrophic `66x-125x` slowdown in quantized sub-byte unpackers compiled with `-mbmi2` / `-march=x86-64-v3`, `2.5x` gather regression in token/expert lookups, and `3-4x` cross-lane shuffle bottlenecks on double-pumped 2x128b AVX2 pipes
+failure-modes: catastrophic `66x-125x` slowdown in quantized sub-byte unpackers compiled with `-mbmi2` / `-march=x86-64-v3`, `2.5x` gather regression in token/expert lookups, and `3-4x` cross-lane shuffle bottlenecks on 2x128b-split AVX2 pipes
 ---
 
 ## Hardware & Mathematical Mechanism
 
-Measured directly on AMD Zen+ (`znver1`, 6C/12T, 2×8 MiB dual-CCX L3, double-pumped 2×128b AVX2) with GCC 13.3 and Clang 18.1 (`-O3 -march=znver1`), contrasted with AMD Zen 4 (`znver4`):
+Measured directly on AMD Zen+ (`znver1`, 6C/12T, 2×8 MiB dual-CCX L3, 128-bit execution units splitting 256-bit AVX2 ops into 2 uOps) with GCC 13.3 and Clang 18.1 (`-O3 -march=znver1`):
 
-| Trap / Instruction | Zen+ (`znver1`) GCC / Clang | Zen 4 (`znver4`) GCC / Clang | Root Cause & Fix |
+| Trap / Instruction | Zen+ (`znver1`) GCC 13.3 | Zen+ (`znver1`) Clang 18.1 | Root Cause & Mitigation |
 |---|---|---|---|
-| BMI2 `_pdep_u64` vs SWAR | `34.34 vs 0.5177` (**`66.3x`**) / `34.71 vs 0.2765` (**`125.5x`**) | `0.2369 vs 0.2027` (`1.17x`) / `0.2328 vs 0.1149` (`2.03x`) | Zen 1/Zen+/Zen 2 implement `pdep`/`pext` in slow non-pipelined microcode (~18-140 cyc); Zen 3+ has 3c hardware, yet vectorized SWAR still beats scalar `pdep` `2.03x` |
-| `vpgatherdps` vs scalar load+pack | `0.6057 vs 0.2472` (**`2.45x`**) / `0.6058 vs 0.2455` (**`2.47x`**) | `0.3145 vs 0.1954` (**`1.61x`**) / `0.2545 vs 0.2610` (`0.98x`) | Microcoded gather loop underperforms explicit scalar loads + `_mm256_set_ps` / `vinsert*` |
-| Cross-128b `vpermps` vs in-lane `vshufps` | `0.1208 vs 0.0392` (**`3.08x`**) / `0.1208 vs 0.0302` (**`4.00x`**) | `0.0290 vs 0.0134` (`2.17x`) | Double-pumped 2×128b shuffle unit splits 256b cross-lane permutes across multiple uOps/cycles |
-| Peak FMA `xmm` vs `ymm` | Clang `53.1 vs 66.2 GF/s` (`1.25x`) | `69.2 vs 138.4 GF/s` (`2.00x`) | Confirms 2×128b double-pumped AVX2 pipes on `znver1` (`native_exec_pipe_bits=128`) |
-| `vdivps` vs `vrcpps` + 1 NR | `0.2717 vs 0.1710` (**`1.59x`**) / `0.2717 vs 0.1396` (**`1.95x`**) | `0.0915 vs 0.0892` (`1.03x`) / `0.0869 vs 0.0866` (`1.00x`) | Zen 1/Zen+ lacks full-width 256b divider pipe; `vrcpps+1 NR` nearly doubles throughput on Zen+ |
-| STLF `8x32b store -> 256b load` | `1.10x` (GCC) / **`1.52x`** (Clang: `4.329 vs 2.857 ns/it`) | `1.07-1.08x` | Narrow scalar stores followed by wide vector load miss fast store-to-load forwarding |
-| `u8*s8` C++ auto-vec vs `vpmaddubsw` | `0.0949 vs 0.0322` (**`2.94x`**) / `0.0461 vs 0.0324` (`1.42x`) | GCC `1.01x` / Clang `4.14x` | Use explicit `_mm256_maddubs_epi16` + `_mm256_madd_epi16` on AVX2 CPUs |
-| `vmovntps` (`>L3` vs `L1`) | `>L3`: `0.98-0.99x` (`18 GB/s`) / L1: **`3.05x-3.35x` slower** | `>L3`: `1.48x` (`52.4 GB/s`) / L1: `2.09x` slower | Single-thread memory ceiling negates NT benefit on Zen+; always catastrophic inside cache |
+| BMI2 `_pdep_u64` vs shift+mask SWAR | `34.34 vs 0.5177 ns/op` (**`66.3x`**) | `34.71 vs 0.2765 ns/op` (**`125.5x`**) | Zen 1/Zen+/Zen 2 execute `pdep`/`pext` in non-pipelined microcode (~18-140 cyc); replace with SWAR or `vpshufb` nibble LUTs |
+| `vpgatherdps` vs scalar load+pack | `0.6057 vs 0.2472 ns/el` (**`2.45x`**) | `0.6058 vs 0.2455 ns/el` (**`2.47x`**) | Microcoded gather loop loses to explicit scalar loads + `_mm256_set_ps` / `vinsert*` |
+| Cross-128b `vpermps` vs in-lane `vshufps` | `0.1208 vs 0.0392 ns/lane` (**`3.08x`**) | `0.1208 vs 0.0302 ns/lane` (**`4.00x`**) | 2×128b shuffle pipe splits 256b cross-lane permutes across multiple uOps/cycles |
+| Peak FMA `xmm` (128b) vs `ymm` (256b) | `53.1 vs 66.2 GF/s` (`1.25x`) | `53.1 vs 66.2 GF/s` (`1.25x`) | Confirms 128b physical FMA width (`native_exec_pipe_bits=128`), not 2× scaling |
+| `vdivps` vs `vrcpps` + 1 NR | `0.2717 vs 0.1710 ns/el` (**`1.59x`**) | `0.2717 vs 0.1396 ns/el` (**`1.95x`**) | Narrow divider pipe stalls on 256b `vdivps`; `vrcpps + 1 NR` nearly doubles throughput |
+| STLF `8x32b store -> 256b load` | `1.10x` penalty | **`1.52x`** (`4.329 vs 2.857 ns/it`) | Narrow scalar stores followed by wide 256b load miss fast store-to-load forwarding |
+| `u8*s8` C++ auto-vec vs `vpmaddubsw` | `0.0949 vs 0.0322 ns/el` (**`2.94x`**) | `0.0461 vs 0.0324 ns/el` (`1.42x`) | Emit explicit `_mm256_maddubs_epi16` + `_mm256_madd_epi16` on AVX2 cores |
+| `vmovntps` (`>L3` vs `L1`) | `>L3`: `0.98x` (`18.0 GB/s`) / L1: **`3.05x`** | `>L3`: `0.99x` / L1: **`3.35x` slower** | Single-thread DRAM ceiling negates NT writes on Zen+; catastrophic inside cache |
 
 ## Actionable Rule
 
