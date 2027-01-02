@@ -16,6 +16,10 @@ from .parsing import parse_locale_float
 # ---------------------------------------------------------------------------
 
 def env_check() -> dict[str, Any]:
+    if not shutil.which("nvidia-smi"):
+        from .xe_profiler import _detect_intel_card, xe_env_check
+        if _detect_intel_card() is not None:
+            return xe_env_check()
     warnings: list[str] = []
     gpus: list[dict[str, Any]] = []
     procs: list[dict[str, Any]] = []

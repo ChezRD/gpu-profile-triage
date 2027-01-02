@@ -23,10 +23,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 from .common import (
     CUDA_LEGACY_IMAGE_DEFAULT,
@@ -35,8 +36,8 @@ from .common import (
     DOCKER_REUSE_DEFAULT,
     DOCKER_TTL_DEFAULT,
     FAIAL_DOCKER_IMAGE_DEFAULT,
-    auto_build_default,
     SignalInterrupted,
+    auto_build_default,
     find_nvidia_bin_optional,
     get_work_tmp_root,
     named_lock,
@@ -63,7 +64,7 @@ MANAGED_IMAGES: dict[str, ManagedImageSpec] = {
         target="faial",
         default_tag=FAIAL_DOCKER_IMAGE_DEFAULT,
         dockerfile="Dockerfile.faial",
-        extra_hash_paths=("faial_shims", "faial_patches"),
+        extra_hash_paths=("faial_shims",),
         description="Patched Faial static DRF/BC/UA/Sync analyzer + official tree-sitter CLI (tree-sitter-cuda) with CUDA 12.x/13.x shims",
     ),
     "cuda-legacy": ManagedImageSpec(
@@ -85,6 +86,40 @@ MANAGED_IMAGES: dict[str, ManagedImageSpec] = {
 
 def current_uid_gid() -> str:
     return f"{os.getuid()}:{os.getgid()}"
+
+
+def resolve_dynamic_cpu_budget(*, default_cap: int = 4) -> int:
+    """Resolve dynamic intra-process worker budget from `GPU_TRIAGE_JOBS` or `GPU_TRIAGE_ACTIVE_WORKERS_FILE`."""
+    raw_env = os.environ.get("GPU_TRIAGE_JOBS", "").strip()
+    if raw_env:
+        try:
+            return max(1, int(raw_env))
+        except ValueError:
+            pass
+    cpus = os.cpu_count() or 1
+    active_file = os.environ.get("GPU_TRIAGE_ACTIVE_WORKERS_FILE", "").strip()
+    if active_file:
+        try:
+            active = max(1, int(Path(active_file).read_text(encoding="utf-8").strip()))
+            return max(1, min(int(default_cap), max(1, cpus // active)))
+        except (OSError, ValueError):
+            pass
+    return max(1, min(int(default_cap), cpus))
+
+
+def resolve_jobs(jobs: int | None = None, *, default_cap: int = 4) -> int:
+    """Resolve effective intra-command worker count (`--jobs` -> `GPU_TRIAGE_JOBS` -> dynamic active-worker budget)."""
+    if jobs is not None:
+        return max(1, int(jobs))
+    return resolve_dynamic_cpu_budget(default_cap=default_cap)
+
+
+def resolve_fail_fast(fail_fast: bool | None = None) -> bool:
+    """Resolve early-exit policy (`--fail-fast` -> `GPU_TRIAGE_FAIL_FAST=1|true|yes|on` -> False)."""
+    if fail_fast is not None:
+        return bool(fail_fast)
+    raw = os.environ.get("GPU_TRIAGE_FAIL_FAST", "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 
 def docker_namespace() -> str:
@@ -198,17 +233,17 @@ def compute_context_sha(target: str, *, docker_dir: Path | None = None) -> str:
     if not df.is_file():
         raise RuntimeError(f"Missing skill Dockerfile: `{df}`")
     h = hashlib.sha256()
-    h.update(f"FILE:{spec.dockerfile}\n".encode("utf-8"))
+    h.update(f"FILE:{spec.dockerfile}\n".encode())
     h.update(df.read_bytes())
     for rel in spec.extra_hash_paths:
         ep = ddir / rel
         if ep.is_file():
-            h.update(f"\nFILE:{rel}\n".encode("utf-8"))
+            h.update(f"\nFILE:{rel}\n".encode())
             h.update(ep.read_bytes())
         elif ep.is_dir():
             for child in sorted(p for p in ep.rglob("*") if p.is_file()):
                 rpath = child.relative_to(ddir).as_posix()
-                h.update(f"\nFILE:{rpath}\n".encode("utf-8"))
+                h.update(f"\nFILE:{rpath}\n".encode())
                 h.update(child.read_bytes())
         else:
             raise RuntimeError(f"Missing required Docker build asset: `{ep}`")
@@ -365,6 +400,19 @@ def reap_stale_containers(
             continue
         if c["running"] and c.get("role") == "pool" and c_tgt:
             # Avoid tearing down a pool container while another process holds LOCK_SH for active docker exec.
+            try:
+                with named_lock(_warm_lock_name(c_tgt), shared=False, nonblocking=True):
+                    if remove_container_force(c["full_id"] or c["id"]):
+                        removed.append(c["name"] or c["id"])
+                    else:
+                        remaining.append(c)
+            except BlockingIOError:
+                skipped_busy.append(c["name"] or c["id"])
+                remaining.append(c)
+        elif c.get("role") == "pool" and c_tgt:
+            if c.get("status") == "removing":
+                remaining.append(c)
+                continue
             try:
                 with named_lock(_warm_lock_name(c_tgt), shared=False, nonblocking=True):
                     if remove_container_force(c["full_id"] or c["id"]):
@@ -582,7 +630,26 @@ def _start_detached_warm_container(
         cmd.extend(["--mount", format_bind_mount(m, readonly=False)])
     for m in effective_ro:
         cmd.extend(["--mount", format_bind_mount(m, readonly=True)])
-    cmd.extend(["--entrypoint", "/bin/sleep", image, str(max(30, int(ttl_secs)))])
+    # Keep PID 1 alive for at least `ttl_secs`, and never exit mid-command while any
+    # `docker exec` tagged with `GPU_TRIAGE_EXEC_ID=` is still running inside the container.
+    keepalive_sh = (
+        'ttl="$1"; '
+        'end=$(( $(date +%s) + ttl )); '
+        'while :; do '
+        'sleep 5; '
+        'now=$(date +%s); '
+        'if [ "$now" -ge "$end" ]; then '
+        'busy=0; '
+        'for f in /proc/[0-9]*/environ; do '
+        'p=${f#/proc/}; p=${p%/environ}; '
+        '[ "$p" = "$$" ] || [ "$p" = "1" ] && continue; '
+        'if tr "\\0" "\\n" < "$f" 2>/dev/null | grep -q "^GPU_TRIAGE_EXEC_ID="; then busy=1; break; fi; '
+        'done; '
+        '[ "$busy" = "0" ] && exit 0; '
+        'fi; '
+        'done'
+    )
+    cmd.extend(["--entrypoint", "/bin/sh", image, "-c", keepalive_sh, "gpu_triage_warm", str(max(30, int(ttl_secs)))])
 
     res = run_cmd(cmd, timeout=30)
     if res.returncode != 0 or not res.stdout.strip():
@@ -626,13 +693,14 @@ class DockerExecSession:
             else (target in MANAGED_IMAGES and image == MANAGED_IMAGES[target].default_tag)
         )
         self._closed = False
+        self._recover_lock = threading.Lock()
         self._prev_int: Any = None
         self._prev_term: Any = None
         self._prev_hup: Any = None
         if self._owns_container and self.container_id:
             atexit.register(self.close)
 
-    def __enter__(self) -> DockerExecSession:
+    def __enter__(self) -> Self:
         if self._owns_container and self.container_id:
             try:
                 self._prev_int = signal.getsignal(signal.SIGINT)
@@ -693,7 +761,7 @@ class DockerExecSession:
                     pass
                 self._prev_hup = None
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: object) -> None:
         self.close()
 
     def exec_argv(
@@ -773,26 +841,140 @@ class DockerExecSession:
         timeout: int = 300,
         env: dict[str, str] | None = None,
         workdir: Path | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> subprocess.CompletedProcess[str]:
         """Run a command inside this session with in-container timeout guard and orphan-proof cancellation."""
+        if cancel_event is not None and cancel_event.is_set():
+            return subprocess.CompletedProcess([program, *args], -15, "", "CANCELLED")
         eff_env = dict(env or {})
         if self.container_id:
-            exec_id = f"gt_{os.getpid()}_{uuid.uuid4().hex[:10]}"
-            eff_env["GPU_TRIAGE_EXEC_ID"] = exec_id
-            # Bound in-container lifetime even if the host receives SIGKILL (cannot run on_terminate).
-            container_timeout = max(1, int(timeout) + 2)
-            wrap_sh = (
-                't="$1"; shift; '
-                'if command -v timeout >/dev/null 2>&1; then exec timeout -k 3 "$t" "$@"; '
-                'else exec "$@"; fi'
-            )
-            cmd = self.exec_argv(
-                "sh",
-                ["-c", wrap_sh, "gpu_triage_exec", str(container_timeout), program, *args],
-                env=eff_env,
-                workdir=workdir,
-            )
-            return run_cmd(cmd, timeout=timeout, on_terminate=lambda: self._kill_exec_id(exec_id))
+            for attempt in range(2):
+                if cancel_event is not None and cancel_event.is_set():
+                    return subprocess.CompletedProcess([program, *args], -15, "", "CANCELLED")
+                used_cid = self.container_id
+                if not used_cid:
+                    break
+                exec_id = f"gt_{os.getpid()}_{uuid.uuid4().hex[:10]}"
+                eff_env["GPU_TRIAGE_EXEC_ID"] = exec_id
+                # Bound in-container lifetime even if the host receives SIGKILL (cannot run on_terminate).
+                container_timeout = max(1, int(timeout) + 2)
+                wrap_sh = (
+                    't="$1"; shift; '
+                    'if command -v timeout >/dev/null 2>&1; then exec timeout -k 3 "$t" "$@"; '
+                    'else exec "$@"; fi'
+                )
+                cmd = self.exec_argv(
+                    "sh",
+                    ["-c", wrap_sh, "gpu_triage_exec", str(container_timeout), program, *args],
+                    env=eff_env,
+                    workdir=workdir,
+                )
+                res = run_cmd(
+                    cmd,
+                    timeout=timeout,
+                    on_terminate=lambda _eid=exec_id: self._kill_exec_id(_eid),
+                    cancel_event=cancel_event,
+                )
+                if cancel_event is not None and cancel_event.is_set():
+                    return res
+                err_txt = (res.stderr or "").lower()
+                container_dead = (
+                    ("is not running" in err_txt)
+                    or ("no such container" in err_txt)
+                    or ("marked for removal" in err_txt)
+                    or ("cannot exec in a stopped" in err_txt)
+                    or ("removal of container" in err_txt)
+                    or (res.returncode == 137 and not (res.stdout or "").strip() and not (res.stderr or "").strip())
+                )
+                if attempt == 0 and container_dead and self.role in ("pool", "session"):
+                    # Recover safely if a warm container died mid-session (e.g. TTL exit/external stop/OOM).
+                    # For shared `pool` containers, never force-remove `cname` without LOCK_EX; adopt a healthy
+                    # replacement if another worker restarted it, or fall back to a private RAII `session` container.
+                    with self._recover_lock:
+                        if self.container_id and self.container_id != used_cid:
+                            continue
+                        ctx_sha = compute_context_sha(self.target) if self.target in MANAGED_IMAGES else "custom"
+                        recovered = False
+                        if self.role == "pool":
+                            if self._lock_cm is not None:
+                                try:
+                                    self._lock_cm.__exit__(None, None, None)
+                                except Exception:
+                                    pass
+                                self._lock_cm = None
+                            cname = warm_container_name(self.target)
+                            lock_name = _warm_lock_name(self.target)
+                            try:
+                                with named_lock(lock_name, shared=False, nonblocking=True):
+                                    cinfo = inspect_single_container(cname)
+                                    cmounts = [Path(m) for m in ((cinfo or {}).get("mounts") or [])]
+                                    crw = [Path(m) for m in ((cinfo or {}).get("rw_mounts") if (cinfo or {}).get("rw_mounts") is not None else cmounts)]
+                                    can_adopt = bool(
+                                        cinfo
+                                        and cinfo.get("running")
+                                        and cinfo.get("full_id") != used_cid
+                                        and cinfo.get("image") == self.image
+                                        and paths_covered_by_roots(self.rw_roots, crw)
+                                        and paths_covered_by_roots(self.ro_roots, cmounts)
+                                    )
+                                    if not can_adopt:
+                                        if used_cid:
+                                            remove_container_force(used_cid)
+                                        remove_container_force(cname)
+                                        new_cid, new_roots = _start_detached_warm_container(
+                                            target=self.target,
+                                            image=self.image,
+                                            context_sha=ctx_sha,
+                                            role="pool",
+                                            rw_roots=self.rw_roots,
+                                            ro_roots=self.ro_roots,
+                                            ttl_secs=DOCKER_TTL_DEFAULT,
+                                            name=cname,
+                                        )
+                                        self.container_id = new_cid
+                                        self.mounted_roots = new_roots
+                                        self.container_reused = False
+                                    else:
+                                        assert cinfo is not None
+                                        self.container_id = str(cinfo["full_id"])
+                                        self.mounted_roots = cmounts
+                                        self.container_reused = True
+                                sh_lock = named_lock(lock_name, shared=True)
+                                sh_lock.__enter__()
+                                self._lock_cm = sh_lock
+                                recovered = True
+                            except (BlockingIOError, RuntimeError):
+                                recovered = False
+                        if not recovered:
+                            try:
+                                if self.role == "session" and used_cid:
+                                    remove_container_force(used_cid)
+                                new_cid, new_roots = _start_detached_warm_container(
+                                    target=self.target,
+                                    image=self.image,
+                                    context_sha=ctx_sha,
+                                    role="session",
+                                    rw_roots=self.rw_roots,
+                                    ro_roots=self.ro_roots,
+                                    ttl_secs=DOCKER_TTL_DEFAULT,
+                                    name=None,
+                                )
+                                was_owned = self._owns_container
+                                self.role = "session"
+                                self.reuse_mode = "session"
+                                self._owns_container = True
+                                self.container_id = new_cid
+                                self.mounted_roots = new_roots
+                                self.container_reused = False
+                                if not was_owned:
+                                    atexit.register(self.close)
+                                recovered = True
+                            except Exception:
+                                recovered = False
+                        if recovered:
+                            continue
+                return res
+            return res
 
         cname = f"gpu-triage-oneshot-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         cmd = self.exec_argv(program, args, env=eff_env, workdir=workdir, container_name=cname)
@@ -810,7 +992,7 @@ class DockerExecSession:
             except Exception:
                 pass
 
-        return run_cmd(cmd, timeout=timeout, on_terminate=_rm_oneshot)
+        return run_cmd(cmd, timeout=timeout, on_terminate=_rm_oneshot, cancel_event=cancel_event)
 
     def meta(self) -> dict[str, Any]:
         return {
@@ -920,9 +1102,7 @@ def acquire_docker_session(
         if rw_list and not paths_covered_by_roots(rw_list, rw_mounts):
             return False
         pure_ro = [r for r in ro_list if not paths_covered_by_roots([r], rw_list)]
-        if pure_ro and any(paths_covered_by_roots([pr], rw_mounts) for pr in pure_ro):
-            return False
-        return True
+        return not (pure_ro and any(paths_covered_by_roots([pr], rw_mounts) for pr in pure_ro))
 
     # 3. Shared warm pool (`pool`, default): at most 1 named container per (namespace, target, uid)
     if eff_mode == "pool":
@@ -959,19 +1139,29 @@ def acquire_docker_session(
             with named_lock(lock_name, shared=False, nonblocking=True):
                 cinfo2 = inspect_single_container(cname)
                 if not _matches_pool(cinfo2):
-                    if cinfo2 is not None:
-                        remove_container_force(cname)
-                    _start_detached_warm_container(
-                        target=target,
-                        image=eff_image,
-                        context_sha=eff_sha,
-                        role="pool",
-                        rw_roots=rw_list,
-                        ro_roots=ro_list,
-                        ttl_secs=eff_ttl,
-                        name=cname,
-                    )
-                replaced_ok = True
+                    if cinfo2 is not None and not remove_container_force(cname):
+                        replaced_ok = False
+                    else:
+                        try:
+                            _start_detached_warm_container(
+                                target=target,
+                                image=eff_image,
+                                context_sha=eff_sha,
+                                role="pool",
+                                rw_roots=rw_list,
+                                ro_roots=ro_list,
+                                ttl_secs=eff_ttl,
+                                name=cname,
+                            )
+                            replaced_ok = True
+                        except RuntimeError as exc:
+                            if "already in use" in str(exc).lower() or "conflict" in str(exc).lower():
+                                # Another process or daemon removal still holds `cname`; fall through to isolated RAII session.
+                                replaced_ok = False
+                            else:
+                                raise
+                else:
+                    replaced_ok = True
         except BlockingIOError:
             replaced_ok = False
 
@@ -1176,7 +1366,7 @@ def run_cuobjdump(
         if host_res.returncode == 0:
             return host_res
         combined = f"{host_res.stderr or ''}\n{host_res.stdout or ''}"
-        if re.search(r"CUDA architecture[^\n]*deprecated|SM[567]\d[^\n]*deprecated", combined, re.I):
+        if re.search(r"CUDA architecture[^\n]*deprecated|SM[567]\d[^\n]*deprecated", combined, re.IGNORECASE):
             target = "cuda-legacy"
             host_legacy_err = host_res
         else:
@@ -1230,9 +1420,19 @@ def run_in_docker_session(
     timeout: int = 300,
     env: dict[str, str] | None = None,
     workdir: Path | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Execute inside a `DockerExecSession` (using `.run` for orphan cleanup, or `.exec_argv` fallback for mocks)."""
     if hasattr(sess, "run"):
+        from .verify_cache import acquire_cpu_slot, is_heavy_exec_program
+
+        if is_heavy_exec_program(program):
+            with acquire_cpu_slot(cancel_event=cancel_event):
+                if cancel_event is not None:
+                    return sess.run(program, args, timeout=timeout, env=env, workdir=workdir, cancel_event=cancel_event)
+                return sess.run(program, args, timeout=timeout, env=env, workdir=workdir)
+        if cancel_event is not None:
+            return sess.run(program, args, timeout=timeout, env=env, workdir=workdir, cancel_event=cancel_event)
         return sess.run(program, args, timeout=timeout, env=env, workdir=workdir)
     cmd = sess.exec_argv(program, args, env=env, workdir=workdir)
-    return run_cmd(cmd, timeout=timeout)
+    return run_cmd(cmd, timeout=timeout, cancel_event=cancel_event)

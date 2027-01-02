@@ -72,6 +72,13 @@ _SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
     ("synccheck", "racecheck", "sanitize", "hazard", "cp.async"),
     ("decoupled-lookback", "forward-progress", "coop", "grid.sync", "deadlock"),
     ("gpuverify", "faial", "weft", "scord", "iguard"),
+    ("nv_mma_throughput", "mma_throughput", "cutlass", "sweepkernel", "nv_pure"),
+    ("dsa", "indexer", "sparse-attention", "topk", "mqa"),
+    ("kda", "mhc", "sinkhorn", "attn_res", "engram", "mtp", "zero-expert", "diffusion"),
+    ("xe1", "xe2", "xmx", "dpas", "dpasw", "esimd", "sycl", "acm-g10", "bmg-g21"),
+    ("slm", "grf", "xve", "simd8", "simd16", "ocloc", "ze_info", "igc"),
+    ("slpc", "bcs0", "ccs0", "unitrace", "vtune", "xpu-smi", "i915", "hangcheck", "ev_both", "fused_eu_h2d", "bias_uncached", "retrymanager", "split_work_group_barrier"),
+    ("cross-context", "cross-stream", "short-lock", "mapped-flag", "mem-06", "ctx-01", "ctx-02", "ctx-03", "ctx-04", "sync-18", "aux_stream", "raii-lease"),
 )
 
 _DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {}
@@ -119,31 +126,32 @@ _PORTABILITY_FORBIDDEN_RE = re.compile(
     r"|\b\x63inq\b"
     r"|\x63inq[-_]"
     r"|\bcargo\s+xtask\b",
-    re.I,
+    re.IGNORECASE,
 )
 _REQUIRED_BUNDLE_FILES = (
     "docker/Dockerfile.faial",
     "docker/Dockerfile.cuda-legacy",
     "docker/Dockerfile.cuda-modern",
     "docker/faial_shims/gpu_triage_cuda_shims.h",
-    "templates/cuda/arch_primitives.cuh",
-    "templates/cuda/skel_gemv_quant.cuh",
-    "templates/cuda/skel_norm_quant_epi.cuh",
-    "templates/cuda/skel_imma_gemm.cuh",
-    "templates/cuda/skel_attn_decode.cuh",
-    "templates/cuda/skel_moe_route.cuh",
-    "templates/cuda/skel_lm_head_screen.cuh",
+    "templates/backends/cuda/arch_primitives.cuh",
+    "templates/backends/cuda/skel_gemv_quant.cuh",
+    "templates/backends/cuda/skel_norm_quant_epi.cuh",
+    "templates/backends/cuda/skel_imma_gemm.cuh",
+    "templates/backends/cuda/skel_attn_decode.cuh",
+    "templates/backends/cuda/skel_moe_route.cuh",
+    "templates/backends/cuda/skel_lm_head_screen.cuh",
 )
 
 _BANNED_LEAK_RE = re.compile(
     r"\b(?:OPT_[A-Z0-9_]+|SGL_[A-Z0-9_]+|VLLM_[A-Z0-9_]+|MLX_[A-Z0-9_]+|TORCH_[A-Z0-9_]+|TRITON_[A-Z0-9_]+"
+    r"|ARC_[A-Z0-9_]+|QWEN4_[A-Z0-9_]+|inferzero|runz|serverz|qwen4-a750|pf_2k|task-\d+"
     r"|sglang|vllm|pytorch|flashinfer|deepgemm|tensorrt-llm|trt-llm|inference-engine|runs/|task/|RESULT\.md)\b",
-    re.I,
+    re.IGNORECASE,
 )
-_RECIPE_LINK_RE = re.compile(r"\]\(((?:\.\./)?(?:recipes(?:-metal)?/)?[a-z0-9][a-z0-9._-]*\.md)\)")
+_RECIPE_LINK_RE = re.compile(r"\]\(((?:\.\./)*(?:recipes(?:-metal)?/(?:[a-z0-9-]+/)?)?[a-z0-9][a-z0-9._-]*\.md)\)")
 _COUNT_DOC_RE = re.compile(
     r"(?:Total recipes:\s*\*\*(\d+)\*\*|\b(\d+)\s+(?:`?WIN`?/`?CONDITIONAL`?/`?ANTI`?\s+)?recipes\b)",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -185,7 +193,7 @@ def _best_snippet(body: str, query_terms: set[str], fallback: str) -> str:
     best_hits = 0
     for ln in body.splitlines():
         s = ln.strip()
-        if not s or s.startswith("#") or s.startswith("|---") or s.startswith("```"):
+        if not s or s.startswith(("#", "|---", "```")):
             continue
         low = s.lower()
         hits = sum(1 for t in query_terms if t in low)
@@ -200,6 +208,7 @@ def search_recipes_bm25(
     recipes: list[dict[str, str]],
     search_text: str,
     *,
+    domain: str | None = None,
     op: str | None = None,
     bottleneck: str | None = None,
     backend: str = "cuda",
@@ -214,6 +223,9 @@ def search_recipes_bm25(
     if not weighted_terms:
         return []
     v_set = {v.strip().upper() for v in verdict.split(",") if v.strip()} if verdict else None
+    dom_set = {d.strip().lower() for d in domain.split(",") if d.strip()} if domain else None
+    if dom_set and ("all" in dom_set or "*" in dom_set):
+        dom_set = None
     bn_targets = BOTTLENECK_ALIASES.get(bottleneck.lower(), {bottleneck.lower()}) if bottleneck else None
 
     docs: list[dict[str, Any]] = []
@@ -223,6 +235,8 @@ def search_recipes_bm25(
     tot_body = 0
 
     for r in recipes:
+        if dom_set and str(r.get("domain") or "").strip().lower() not in dom_set:
+            continue
         if not _backend_ok(r["backend"], backend):
             continue
         if op and op.lower() not in r["op"].lower():
@@ -369,8 +383,8 @@ def detect_kb_duplicates(
     cand_doc: dict[str, Any] | None = None
     if candidate_path is not None:
         cbody = candidate_path.read_text(encoding="utf-8", errors="replace")
-        chook_m = re.search(r"^- \*\*Hook:\*\*\s*(.+)$", cbody, re.M)
-        cop_m = re.search(r"^- \*\*Op:\*\*\s*`?([^`\n]+)`?", cbody, re.M)
+        chook_m = re.search(r"^- \*\*Hook:\*\*\s*(.+)$", cbody, re.MULTILINE)
+        cop_m = re.search(r"^- \*\*Op:\*\*\s*`?([^`\n]+)`?", cbody, re.MULTILINE)
         ctf, csh, cnh = _dupe_features(candidate_path.stem, chook_m.group(1).strip() if chook_m else "", cbody)
         for term in ctf:
             df[term] += 1
@@ -513,9 +527,14 @@ def lint_kb(
         }
 
     indexed = load_recipe_index_fn(active_index)
-    md_files = sorted(recipes_dir.glob("*.md"))
+    md_files = sorted(recipes_dir.rglob("*.md"))
     if metal_dir.is_dir():
-        md_files.extend(sorted(metal_dir.glob("*.md")))
+        md_files.extend(sorted(metal_dir.rglob("*.md")))
+    domains_cfg: dict[str, Any] | None = None
+    if (skill_dir / "config" / "kb_domains.toml").is_file():
+        from .kb_index import expected_rel_path, load_kb_domains_cfg
+        domains_cfg = load_kb_domains_cfg(skill_dir)
+    valid_domains = set(domains_cfg["domains_order"]) if domains_cfg else set()
     file_ids: set[str] = set()
     stem_paths: dict[str, list[Path]] = {}
     for p in md_files:
@@ -579,6 +598,16 @@ def lint_kb(
             errors.append(f"METAL_DIR_MISMATCH: `{rid}` lives in `recipes-metal/` but backend is `{r['backend']}`.")
         elif not is_metal_dir and is_metal_only:
             errors.append(f"METAL_DIR_MISMATCH: `{rid}` is Metal-only (`backend=metal`) but lives outside `recipes-metal/`.")
+        if domains_cfg is not None:
+            dom = str(r.get("domain") or "").strip()
+            if not dom or dom not in valid_domains:
+                errors.append(f"INVALID_DOMAIN: `{rid}` has invalid/missing domain `{dom}` (expected {sorted(valid_domains)}).")
+            else:
+                exp_rel = expected_rel_path(rid, dom, domains_cfg)
+                if rel_p != exp_rel:
+                    errors.append(
+                        f"DOMAIN_DIR_MISMATCH: `{rid}` has domain `{dom}` so expected rel_path `{exp_rel}`, got `{rel_p}`."
+                    )
         for ti, trig in enumerate(r.get("triggers") or ()):
             pat = str((trig or {}).get("pattern") or "")
             if pat:
@@ -610,11 +639,11 @@ def lint_kb(
     for md in md_files:
         txt = md.read_text(encoding="utf-8", errors="replace")
         rel_md = md.relative_to(skill_dir).as_posix()
-        has_hdr = bool(re.search(r"^#\s+\S+", txt, re.M) or re.search(r"^---\s*\n(?:[^\n]*\n)*?id:\s*\S+", txt))
+        has_hdr = bool(re.search(r"^#\s+\S+", txt, re.MULTILINE) or re.search(r"^---\s*\n(?:[^\n]*\n)*?id:\s*\S+", txt))
         if not has_hdr:
             structure_errors += 1
             errors.append(f"MISSING_TITLE: `{rel_md}` lacks `# Title` heading or YAML `id:` frontmatter.")
-        if not re.search(r"^##\s+.*(?:Mechanism|Rule|Actionable)", txt, re.M | re.I):
+        if not re.search(r"^##\s+.*(?:Mechanism|Rule|Actionable)", txt, re.MULTILINE | re.IGNORECASE):
             structure_errors += 1
             errors.append(f"MISSING_SECTIONS: `{rel_md}` lacks required `## Mechanism` / `## Actionable Rule` heading.")
 
@@ -627,7 +656,7 @@ def lint_kb(
                 errors.append(f"BROKEN_CROSS_LINK: `{rel_md}` links to nonexistent relative path `{link_rel}`.")
 
         # Check full file body prose (excluding the card's own ID header) for forbidden engine/repo/flag leaks
-        prose = re.sub(rf"^(?:id:\s*|#\s*`?){re.escape(md.stem)}`?\s*$", "", txt, flags=re.M)
+        prose = re.sub(rf"^(?:id:\s*|#\s*`?){re.escape(md.stem)}`?\s*$", "", txt, flags=re.MULTILINE)
         bm = _BANNED_LEAK_RE.search(prose)
         if bm:
             leak_hits += 1
@@ -643,8 +672,18 @@ def lint_kb(
     # Verify documented recipe counts stay in sync across skill docs
     expected_n = len(md_files)
     doc_count_mismatches = 0
+    if domains_cfg is not None:
+        dom_idx_dir = ref_dir / str(domains_cfg.get("domains_index_dir") or "kb-domains")
+        if not (dom_idx_dir / "README.md").is_file():
+            errors.append(f"MISSING_DOMAIN_INDEX: `{dom_idx_dir.relative_to(skill_dir).as_posix()}/README.md` missing (run `gpu_diag.py kb-reindex`).")
+        for dname in domains_cfg["domains_order"]:
+            if not (dom_idx_dir / f"{dname}.md").is_file():
+                errors.append(f"MISSING_DOMAIN_INDEX: `{dom_idx_dir.relative_to(skill_dir).as_posix()}/{dname}.md` missing (run `gpu_diag.py kb-reindex`).")
     if check_doc_counts:
-        for doc_rel in ("SKILL.md", "references/recipes-index.md", "references/gpu-autonomy-and-levers.md"):
+        doc_rels = ["SKILL.md", "references/recipes-index.md", "references/gpu-autonomy-and-levers.md"]
+        if domains_cfg is not None:
+            doc_rels.append(f"references/{domains_cfg.get('domains_index_dir') or 'kb-domains'}/README.md")
+        for doc_rel in doc_rels:
             dp = skill_dir / doc_rel
             if not dp.is_file():
                 continue
@@ -678,7 +717,7 @@ def lint_kb(
             for fp in sorted(sub_dir.rglob("*")):
                 if not fp.is_file() or "__pycache__" in fp.parts:
                     continue
-                if fp.parent in (recipes_dir, metal_dir):
+                if fp.is_relative_to(recipes_dir) or (metal_dir.is_dir() and fp.is_relative_to(metal_dir)):
                     continue  # Recipe bodies already scanned in single pass above
                 if fp.suffix in exts or fp.name.startswith("Dockerfile"):
                     scan_files.append(fp)

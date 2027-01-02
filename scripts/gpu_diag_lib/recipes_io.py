@@ -33,6 +33,7 @@ def _load_json_index(p: Path) -> list[dict[str, Any]]:
         full_path = (p.parent / rel_link).resolve()
         item: dict[str, Any] = {
             "id": rid,
+            "domain": str(r.get("domain") or "").strip(),
             "op": str(r.get("op") or "").strip(),
             "bottleneck": str(r.get("bottleneck") or "").strip(),
             "backend": str(r.get("backend") or "").strip(),
@@ -50,6 +51,15 @@ def _load_json_index(p: Path) -> list[dict[str, Any]]:
     return out
 
 
+def _infer_domain_from_rel_path(rel_link: str) -> str:
+    parts = Path(rel_link).parts
+    if len(parts) >= 2 and parts[0] == "recipes-metal":
+        return "metal"
+    if len(parts) >= 3 and parts[0] == "recipes":
+        return parts[1]
+    return ""
+
+
 def _load_md_index(p: Path) -> list[dict[str, Any]]:
     recipes: list[dict[str, Any]] = []
     for raw in p.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -65,6 +75,7 @@ def _load_md_index(p: Path) -> list[dict[str, Any]]:
         full_path = (p.parent / rel_link).resolve()
         recipes.append({
             "id": rid,
+            "domain": _infer_domain_from_rel_path(rel_link),
             "op": op,
             "bottleneck": bn,
             "backend": be,
@@ -111,15 +122,17 @@ def read_full_recipes(recipe_ids: list[str], recipes_dir: Path | None = None) ->
                 all_map = {}
                 for d in search_dirs:
                     if d.is_dir():
-                        for fp in sorted(d.glob("*.md")):
+                        for fp in sorted(d.rglob("*.md")):
                             all_map.setdefault(fp.stem, fp)
-            all_ids = sorted(all_map)
+            cand = all_map.get(rid)
+        if cand is None:
+            all_ids = sorted(all_map or {})
             pref = [x for x in all_ids if x.startswith(rid)] if rid else []
             if len(pref) == 1:
                 resolved = pref[0]
                 print(f"[gpu_diag] Resolved unique recipe prefix `{rid}` -> `{resolved}`", file=sys.stderr)
                 rid = resolved
-                cand = all_map[rid]
+                cand = (all_map or {})[rid]
             else:
                 close = difflib.get_close_matches(rid, all_ids, n=3, cutoff=0.45)
                 hint = f" Did you mean: {', '.join(close)}?" if close else ""
@@ -138,9 +151,57 @@ def _backend_matches(recipe_backend: str, target: str) -> bool:
     return t in parts
 
 
+def _domain_matches(recipe_domain: str, target_domain: str | None) -> bool:
+    if not target_domain:
+        return True
+    wanted = {d.strip().lower() for d in target_domain.split(",") if d.strip()}
+    if not wanted or "all" in wanted or "*" in wanted:
+        return True
+    return recipe_domain.strip().lower() in wanted
+
+
+def list_recipe_domains(recipes: list[dict[str, Any]], skill_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Summarize indexed KB recipes grouped by domain (using `config/kb_domains.toml` metadata when available)."""
+    from .kb_index import load_kb_domains_cfg
+
+    cfg: dict[str, Any] | None = None
+    try:
+        cfg = load_kb_domains_cfg(skill_dir)
+    except (OSError, ValueError):
+        cfg = None
+
+    by_dom: dict[str, list[dict[str, Any]]] = {}
+    for r in recipes:
+        d = str(r.get("domain") or _infer_domain_from_rel_path(str(r.get("rel_path") or "")) or "uncategorized")
+        by_dom.setdefault(d, []).append(r)
+
+    order = list(cfg["domains_order"]) if cfg else sorted(by_dom)
+    for extra in sorted(by_dom):
+        if extra not in order:
+            order.append(extra)
+
+    dom_dir_name = str(cfg.get("domains_index_dir") or "kb-domains") if cfg else "kb-domains"
+    out: list[dict[str, Any]] = []
+    for d in order:
+        rows = by_dom.get(d, [])
+        spec = (cfg["domains"].get(d) or {}) if cfg else {}
+        backends = sorted({b.strip() for r in rows for b in str(r.get("backend") or "").split(",") if b.strip()})
+        out.append({
+            "domain": d,
+            "count": len(rows),
+            "backends": backends,
+            "dir": str(spec.get("dir") or f"recipes/{d}"),
+            "index_rel_path": f"{dom_dir_name}/{d}.md",
+            "title": str(spec.get("title") or d),
+            "description": str(spec.get("description") or ""),
+        })
+    return out
+
+
 def query_recipes(
     recipes: list[dict[str, Any]],
     *,
+    domain: str | None = None,
     op: str | None = None,
     bottleneck: str | None = None,
     backend: str = "cuda",
@@ -149,15 +210,17 @@ def query_recipes(
     query: str | None = None,
     top: int = 30,
 ) -> list[dict[str, Any]]:
-    q_re = re.compile(query, re.I) if query else None
+    q_re = re.compile(query, re.IGNORECASE) if query else None
     v_set = {v.strip().upper() for v in verdict.split(",") if v.strip()} if verdict else None
     bn_targets: set[str] | None = None
     if bottleneck:
-        from .kb_routing import BOTTLENECK_ALIASES  # noqa: PLC0415
+        from .kb_routing import BOTTLENECK_ALIASES
         bl = bottleneck.strip().lower()
         bn_targets = BOTTLENECK_ALIASES.get(bl, {bl})
     out: list[dict[str, Any]] = []
     for r in recipes:
+        if not _domain_matches(str(r.get("domain") or ""), domain):
+            continue
         if not _backend_matches(r["backend"], backend):
             continue
         if op and op.lower() not in r["op"].lower():
@@ -168,7 +231,7 @@ def query_recipes(
             continue
         if source and source.lower() != r["source"].lower():
             continue
-        if q_re and not q_re.search(f"{r['id']} {r['op']} {r['bottleneck']} {r['hook']}"):
+        if q_re and not q_re.search(f"{r['id']} {r.get('domain', '')} {r['op']} {r['bottleneck']} {r['hook']}"):
             continue
         out.append(r)
     v_rank = {"WIN": 0, "ANTI": 1, "CONDITIONAL": 2}

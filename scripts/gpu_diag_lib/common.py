@@ -15,8 +15,10 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any
 
 SKILL_DIR = Path(__file__).resolve().parent.parent.parent
 DOCKER_DIR = SKILL_DIR / "docker"
@@ -224,6 +226,143 @@ def _collect_descendants_with_starttime(root_pid: int) -> list[tuple[int, str | 
     return [(pid, _proc_starttime(pid)) for pid in order]
 
 
+_RUN_TOKEN_ENV = "GPU_TRIAGE_RUN_TOKEN"
+_ORPHAN_GUARD_BINS = frozenset({"compute-sanitizer", "ncu", "nsys"})
+
+_REAPER_CODE = (
+    "import os, signal, sys, time\n"
+    "from pathlib import Path\n"
+    "tok = sys.argv[1]\n"
+    "try:\n"
+    "    data = os.read(0, 16)\n"
+    "except OSError:\n"
+    "    data = b''\n"
+    "if data.startswith(b'OK'):\n"
+    "    os._exit(0)\n"
+    "needle = ('GPU_TRIAGE_RUN_TOKEN=' + tok).encode('utf-8')\n"
+    "me = os.getpid()\n"
+    "for _ in range(3):\n"
+    "    found = []\n"
+    "    try:\n"
+    "        for p in Path('/proc').iterdir():\n"
+    "            if not p.name.isdigit():\n"
+    "                continue\n"
+    "            pid = int(p.name)\n"
+    "            if pid <= 1 or pid == me:\n"
+    "                continue\n"
+    "            try:\n"
+    "                env_b = (p / 'environ').read_bytes()\n"
+    "            except OSError:\n"
+    "                continue\n"
+    "            if needle in env_b.split(b'\\x00'):\n"
+    "                found.append(pid)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "    if not found:\n"
+    "        break\n"
+    "    for pid in sorted(found, reverse=True):\n"
+    "        try:\n"
+    "            pg = os.getpgid(pid)\n"
+    "            if pg == pid:\n"
+    "                os.killpg(pid, signal.SIGKILL)\n"
+    "        except OSError:\n"
+    "            pass\n"
+    "        try:\n"
+    "            os.kill(pid, signal.SIGKILL)\n"
+    "        except OSError:\n"
+    "            pass\n"
+    "    time.sleep(0.05)\n"
+    "os._exit(0)\n"
+)
+
+
+def _collect_token_pids(token: str | None) -> list[tuple[int, str | None]]:
+    """Find every Linux process carrying `GPU_TRIAGE_RUN_TOKEN=<token>` in `/proc/<pid>/environ`."""
+    if not token or not sys.platform.startswith("linux") or not Path("/proc").is_dir():
+        return []
+    needle = f"{_RUN_TOKEN_ENV}={token}".encode()
+    me = os.getpid()
+    found: list[tuple[int, str | None]] = []
+    try:
+        for p in Path("/proc").iterdir():
+            if not p.name.isdigit():
+                continue
+            pid = int(p.name)
+            if pid <= 1 or pid == me:
+                continue
+            try:
+                env_b = (p / "environ").read_bytes()
+            except OSError:
+                continue
+            if needle in env_b.split(b"\x00"):
+                found.append((pid, _proc_starttime(pid)))
+    except OSError:
+        pass
+    return found
+
+
+def _is_orphan_guard_target(argv: list[str]) -> bool:
+    """Return True if `argv` launches a GPU profiler/sanitizer known to spawn detached subreaper trees."""
+    for tok in argv[:3]:
+        base = Path(str(tok)).name.lower()
+        if base in _ORPHAN_GUARD_BINS:
+            return True
+    return False
+
+
+def _start_orphan_reaper(token: str) -> tuple[int, subprocess.Popen[bytes]] | None:
+    """Spawn a detached 0%-CPU pipe-blocked reaper that SIGKILLs `token` descendants if this process is SIGKILLed."""
+    if not sys.platform.startswith("linux") or not Path("/proc").is_dir():
+        return None
+    r_fd, w_fd = os.pipe()
+    try:
+        reaper_env = {k: v for k, v in os.environ.items() if k != _RUN_TOKEN_ENV}
+        rproc = subprocess.Popen(
+            [sys.executable, "-c", _REAPER_CODE, token],
+            stdin=r_fd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+            env=reaper_env,
+        )
+    except Exception:
+        for fd in (r_fd, w_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return None
+    try:
+        os.close(r_fd)
+    except OSError:
+        pass
+    return w_fd, rproc
+
+
+def _stop_orphan_reaper(handle: tuple[int, subprocess.Popen[bytes]] | None) -> None:
+    """Signal normal completion (`OK`) so the pipe-blocked reaper exits immediately without reaping."""
+    if handle is None:
+        return
+    w_fd, rproc = handle
+    try:
+        os.write(w_fd, b"OK")
+    except OSError:
+        pass
+    try:
+        os.close(w_fd)
+    except OSError:
+        pass
+    try:
+        rproc.wait(timeout=1.5)
+    except Exception:
+        try:
+            rproc.kill()
+            rproc.wait(timeout=0.5)
+        except Exception:
+            pass
+
+
 def _pid_still_matches(pid: int, expected_starttime: str | None) -> bool:
     """Return True if `pid` is still alive and (when starttime known) has not been recycled."""
     if expected_starttime is not None:
@@ -257,6 +396,7 @@ def _terminate_process_tree(
     on_terminate: Callable[[], None] | None = None,
     grace_secs: float = 1.5,
     drain_pipes: bool = False,
+    run_token: str | None = None,
 ) -> tuple[str, str, bool]:
     """Terminate `proc`, its process group, and every descendant (even across setsid/subreaper boundaries)."""
     out_parts: list[str] = []
@@ -271,7 +411,11 @@ def _terminate_process_tree(
         except Exception:
             pass
 
-    before = _collect_descendants_with_starttime(proc.pid)
+    before_map: dict[int, str | None] = dict(_collect_descendants_with_starttime(proc.pid))
+    for tpid, tst in _collect_token_pids(run_token):
+        if tpid != proc.pid:
+            before_map.setdefault(tpid, tst)
+    before = list(before_map.items())
 
     # Phase 1: polite SIGTERM to process group, direct child, and any detached descendants.
     if proc.poll() is None:
@@ -319,11 +463,17 @@ def _terminate_process_tree(
         except Exception:
             pass
 
-    # Phase 3: check if direct child OR any snapshotted/new descendant survived (even if reparented).
-    merged: dict[int, str | None] = {dpid: dst for dpid, dst in before}
+    # Phase 3: check if direct child OR any snapshotted/new/token-tagged descendant survived (even if reparented).
+    merged: dict[int, str | None] = dict(before)
     if proc.poll() is None:
         for dpid, dst in _collect_descendants_with_starttime(proc.pid):
             merged.setdefault(dpid, dst)
+    for dpid in list(merged):
+        for gpid, gst in _collect_descendants_with_starttime(dpid):
+            merged.setdefault(gpid, gst)
+    for tpid, tst in _collect_token_pids(run_token):
+        if tpid != proc.pid:
+            merged.setdefault(tpid, tst)
 
     survivors = [(dpid, dst) for dpid, dst in merged.items() if _pid_still_matches(dpid, dst)]
     if survivors and proc.poll() is not None:
@@ -333,7 +483,7 @@ def _terminate_process_tree(
             time.sleep(rem)
         survivors = [(dpid, dst) for dpid, dst in survivors if _pid_still_matches(dpid, dst)]
 
-    # Phase 4: escalate to SIGKILL for direct child, its PG, and any surviving descendants.
+    # Phase 4: escalate to SIGKILL for direct child, its PG, and any surviving descendants (leaves first).
     if proc.poll() is None:
         if use_pg:
             try:
@@ -349,9 +499,19 @@ def _terminate_process_tree(
         except OSError:
             pass
 
-    for dpid, dst in survivors:
+    my_pg = os.getpgrp() if hasattr(os, "getpgrp") else -1
+    for dpid, dst in reversed(survivors):
         if not _pid_still_matches(dpid, dst):
             continue
+        if use_pg:
+            try:
+                dpg = os.getpgid(dpid)
+                if dpg == dpid and dpg != my_pg:
+                    os.killpg(dpid, signal.SIGKILL)
+            except PermissionError:
+                eperm = True
+            except (ProcessLookupError, OSError):
+                pass
         try:
             os.kill(dpid, signal.SIGKILL)
         except PermissionError:
@@ -411,6 +571,7 @@ def terminate_active_children(*, grace_secs: float = 1.0) -> None:
             on_terminate=ent.get("on_terminate"),
             grace_secs=grace_secs,
             drain_pipes=False,
+            run_token=ent.get("run_token"),
         )
 
 
@@ -449,9 +610,19 @@ def run_cmd(
     env: dict[str, str] | None = None,
     input_text: str | None = None,
     on_terminate: Callable[[], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    orphan_guard: bool | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    if cancel_event is not None and cancel_event.is_set():
+        return subprocess.CompletedProcess(argv, -15, "", "CANCELLED")
     _install_termination_signal_handlers()
     use_pg = hasattr(os, "killpg")
+    use_orphan_guard = _is_orphan_guard_target(argv) if orphan_guard is None else bool(orphan_guard)
+    run_token = uuid.uuid4().hex if (use_orphan_guard or use_pg) else None
+    child_env = c_locale_env(env)
+    if run_token is not None:
+        child_env[_RUN_TOKEN_ENV] = run_token
+    reaper_handle = _start_orphan_reaper(run_token) if (use_orphan_guard and run_token is not None) else None
     preexec = _make_pdeathsig_preexec(os.getpid())
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.PIPE if input_text is not None else None,
@@ -460,40 +631,87 @@ def run_cmd(
         "text": True,
         "errors": "replace",
         "cwd": str(cwd) if cwd is not None else None,
-        "env": c_locale_env(env),
+        "env": child_env,
         "start_new_session": use_pg,
     }
     if preexec is not None:
         popen_kwargs["preexec_fn"] = preexec
-    proc = subprocess.Popen(argv, **popen_kwargs)
+    try:
+        proc = subprocess.Popen(argv, **popen_kwargs)
+    except Exception:
+        _stop_orphan_reaper(reaper_handle)
+        raise
     entry: dict[str, Any] = {
         "proc": proc,
         "use_pg": use_pg,
         "argv": list(argv),
         "on_terminate": on_terminate,
+        "run_token": run_token,
         "terminating": False,
     }
     with _ACTIVE_LOCK:
         _ACTIVE_CHILDREN[proc.pid] = entry
+    cancel_stop = threading.Event()
+    watcher: threading.Thread | None = None
+    if cancel_event is not None:
+        def _cancel_watcher() -> None:
+            while not cancel_stop.is_set():
+                if cancel_event.wait(0.05):
+                    if cancel_stop.is_set():
+                        return
+                    with _ACTIVE_LOCK:
+                        if entry["terminating"]:
+                            return
+                        entry["terminating"] = True
+                    if proc.poll() is None:
+                        _terminate_process_tree(
+                            proc,
+                            use_pg=use_pg,
+                            argv=argv,
+                            on_terminate=on_terminate,
+                            grace_secs=0.4,
+                            drain_pipes=False,
+                            run_token=run_token,
+                        )
+                    return
+
+        watcher = threading.Thread(target=_cancel_watcher, name="gpu_triage_cancel", daemon=True)
+        watcher.start()
     try:
         out, err = proc.communicate(input=input_text, timeout=timeout)
+        if use_orphan_guard and run_token is not None:
+            strays = _collect_token_pids(run_token)
+            if strays:
+                _terminate_process_tree(
+                    proc,
+                    use_pg=use_pg,
+                    argv=argv,
+                    on_terminate=on_terminate,
+                    grace_secs=0.3,
+                    drain_pipes=False,
+                    run_token=run_token,
+                )
         return subprocess.CompletedProcess(argv, proc.returncode, out, err)
     except subprocess.TimeoutExpired as exc:
         out_parts: list[str] = [_coerce_text(exc.output)]
         err_parts: list[str] = [_coerce_text(exc.stderr)]
-        entry["terminating"] = True
-        d_out, d_err, _eperm = _terminate_process_tree(
-            proc,
-            use_pg=use_pg,
-            argv=argv,
-            on_terminate=on_terminate,
-            grace_secs=1.5,
-            drain_pipes=True,
-        )
-        if d_out:
-            out_parts.append(d_out)
-        if d_err:
-            err_parts.append(d_err)
+        with _ACTIVE_LOCK:
+            already_term = bool(entry["terminating"])
+            entry["terminating"] = True
+        if not already_term:
+            d_out, d_err, _eperm = _terminate_process_tree(
+                proc,
+                use_pg=use_pg,
+                argv=argv,
+                on_terminate=on_terminate,
+                grace_secs=1.5,
+                drain_pipes=True,
+                run_token=run_token,
+            )
+            if d_out:
+                out_parts.append(d_out)
+            if d_err:
+                err_parts.append(d_err)
         raise subprocess.TimeoutExpired(
             argv,
             timeout,
@@ -501,8 +719,10 @@ def run_cmd(
             stderr="".join(p for p in err_parts if p),
         ) from None
     except BaseException:
-        if not entry["terminating"]:
+        with _ACTIVE_LOCK:
+            already_term = bool(entry["terminating"])
             entry["terminating"] = True
+        if not already_term:
             _terminate_process_tree(
                 proc,
                 use_pg=use_pg,
@@ -510,17 +730,22 @@ def run_cmd(
                 on_terminate=on_terminate,
                 grace_secs=0.8,
                 drain_pipes=False,
+                run_token=run_token,
             )
         raise
     finally:
+        cancel_stop.set()
+        if watcher is not None:
+            watcher.join(timeout=1.0)
         with _ACTIVE_LOCK:
             _ACTIVE_CHILDREN.pop(proc.pid, None)
+        _stop_orphan_reaper(reaper_handle)
 
 
 def detect_no_new_privs() -> bool:
     try:
         txt = Path("/proc/self/status").read_text(encoding="utf-8", errors="ignore")
-        m = re.search(r"^NoNewPrivs:\s*(\d+)", txt, re.M)
+        m = re.search(r"^NoNewPrivs:\s*(\d+)", txt, re.MULTILINE)
         return bool(m and int(m.group(1)) == 1)
     except OSError:
         return False
@@ -556,10 +781,17 @@ def find_nvidia_bin_optional(name: str) -> str | None:
 @contextlib.contextmanager
 def locked_gpu_clocks(clocks_mhz: int | None, *, gpu_idx: int | None = None) -> Iterator[None]:
     """Pin GPU SM clocks via `sudo -n nvidia-smi [-i G] -lgc M,M` and guarantee `-rgc` unlock on exit/signal."""
+    if clocks_mhz and clocks_mhz > 0 and not shutil.which("nvidia-smi"):
+        from .xe_profiler import _detect_intel_card, locked_xe_clocks
+        if _detect_intel_card() is not None:
+            with locked_xe_clocks(clocks_mhz):
+                yield
+            return
     if not clocks_mhz or clocks_mhz <= 0:
         yield
         return
     if detect_no_new_privs():
+
         raise RuntimeError(
             "Cannot lock GPU clocks (`NoNewPrivs=1` blocks `sudo -n nvidia-smi`). "
             "Omit `--clocks` or run outside a NoNewPrivs sandbox."

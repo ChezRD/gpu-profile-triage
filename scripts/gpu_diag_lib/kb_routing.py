@@ -35,6 +35,38 @@ SIGNAL_KB_PAIRS: dict[str, dict[str, str]] = {
         "anti": "ptxas-warpsync-shfl-trampoline-outlining-and-stl-spill-trap",
         "win": "multivalue-half-split-warp-butterfly-sum",
     },
+    "SYNC-04_NAMED_BAR_ZERO_DEFER_BLOCKING": {
+        "anti": "inline-ptx-early-clobber-and-pdl-const-restrict-acqbulk-elimination",
+        "win": "cuda-syncthreads-syncwarp-its-and-named-barriers",
+    },
+    "SYNC-13_ATOM_SHARED_SYS_DOWNGRADE": {
+        "anti": "sm89-atomic-f32-global-ftz-vs-shared-nonftz-and-sys-scope-downgrade",
+        "win": "ptx-memory-model-scopes-atomic-ref-mbarrier-and-cluster-sync",
+    },
+    "SYNC-14_SHFL_DELTA_GE_WIDTH": {
+        "anti": "ptxas-warpsync-shfl-trampoline-outlining-and-stl-spill-trap",
+        "win": "cuda-syncthreads-syncwarp-its-and-named-barriers",
+    },
+    "SYNC-15_SHFL_XOR_PARTIAL_MASK_ZERO_TRAP": {
+        "anti": "ptxas-warpsync-shfl-trampoline-outlining-and-stl-spill-trap",
+        "win": "cuda-syncthreads-syncwarp-its-and-named-barriers",
+    },
+    "SYNC-16_WARPID_INDEXING_HAZARD": {
+        "anti": "inline-ptx-early-clobber-and-pdl-const-restrict-acqbulk-elimination",
+        "win": "ptx-memory-model-scopes-atomic-ref-mbarrier-and-cluster-sync",
+    },
+    "SYNC-17_MATCH_SYNC_FLOAT_BITWISE": {
+        "anti": "sm89-atomic-f32-global-ftz-vs-shared-nonftz-and-sys-scope-downgrade",
+        "win": "cuda-syncthreads-syncwarp-its-and-named-barriers",
+    },
+    "MMA-01_MMA_SP_ILLEGAL_PSEL": {
+        "anti": "sm89-vs-sm121a-tensor-core-truncation-satfinite-and-mma-sp-traps",
+        "win": "sparse-2to4-tc-fp8-kv-convert-and-bf16x2-simd-sm89-sm120",
+    },
+    "MMA-02_M8N8K4_SW_LOWERED": {
+        "anti": "sm89-vs-sm121a-tensor-core-truncation-satfinite-and-mma-sp-traps",
+        "win": "consumer-gpu-mma-coissue-pipe-budgets-imma-bmma-hmma",
+    },
     "SPILL-01_NOINLINE_OUTPARAM_ACC_ARRAY": {
         "anti": "register-cached-radix-topk-1024t-rf-spill-and-8bank-hist",
         "win": "anti-licm-volatile-lds-and-hash-spill-barrier",
@@ -42,6 +74,58 @@ SIGNAL_KB_PAIRS: dict[str, dict[str, str]] = {
     "SMEM-01_STATIC_AND_EXTERN_SMEM_MISALIGN": {
         "anti": "sts128-fp32-tile-padding-trap-and-xor-swizzle",
         "win": "smem-bank-conflict-cookbook-scan-transpose-64b-and-byte-pack",
+    },
+    "SMEM-02_TEMPLATE_LOCAL_SHARED": {
+        "anti": "register-cached-radix-topk-1024t-rf-spill-and-8bank-hist",
+        "win": "nvcc-template-local-shared-bloat-and-byval-param-batching",
+    },
+    "SMEM-03_CVTA_BITOP_SMEM_MISALIGN": {
+        "anti": "sts128-fp32-tile-padding-trap-and-xor-swizzle",
+        "win": "smem-bank-conflict-cookbook-scan-transpose-64b-and-byte-pack",
+    },
+    "SMEM-04_UINTPTR_SHARED_DROP": {
+        "anti": "nvcc-unbraced-if-constexpr-loop-drop-smem-uintptr-and-fmaxf-nan",
+        "win": "smem-bank-conflict-cookbook-scan-transpose-64b-and-byte-pack",
+    },
+    "NVCC-01_UNBRACED_IF_CONSTEXPR_LOOP": {
+        "anti": "nvcc-unbraced-if-constexpr-loop-drop-smem-uintptr-and-fmaxf-nan",
+        "win": "nvcc-xptxas-split-compile-gencode-90a-and-nsys-graph-node",
+    },
+    "MEM-03_CUDAFREE_ON_MALLOC_ASYNC": {
+        "anti": "cuda-graph-untaken-cond-if-eager-fork-async-pool-leak-and-oob-atomic",
+        "win": "vmm-elastic-kv-expert-trading-and-incremental-eviction",
+    },
+    "MEM-04_LDG_ON_MUTABLE_BUFFER": {
+        "anti": "inline-ptx-early-clobber-and-pdl-const-restrict-acqbulk-elimination",
+        "win": "ptx-memory-model-scopes-atomic-ref-mbarrier-and-cluster-sync",
+    },
+    "MEM-05_MAX_DYN_SMEM_LOWERED_OR_UNCHECKED": {
+        "anti": "cuda-graph-untaken-cond-if-eager-fork-async-pool-leak-and-oob-atomic",
+        "win": "cp-async-stage-depth-vs-48kb-optin-and-smem-occupancy-cliff",
+    },
+    "MATH-02_FP16_INF_BITWISE_OR": {
+        "anti": "nvcc-unbraced-if-constexpr-loop-drop-smem-uintptr-and-fmaxf-nan",
+        "win": "pure-reg-rhad256-rowstats-regcache-and-paired16-shfl",
+    },
+    "GRAPH-01_EXEC_UPDATE_UNKEYED": {
+        "anti": "cuda-graph-untaken-cond-if-eager-fork-async-pool-leak-and-oob-atomic",
+        "win": "cuda-graph-conditional-while-autonomy",
+    },
+    "NSYS_GRAPH_NODE_TRACE_INFLATION": {
+        "anti": "quiet-box-and-nvtop-poller-trap",
+        "win": "nvcc-xptxas-split-compile-gencode-90a-and-nsys-graph-node",
+    },
+    "DP4A-01_SIGNED_DP4A_BIAS_EXTRACT": {
+        "anti": "unaligned-q8-byte-load-storm-and-byte-perm-bit3-anti",
+        "win": "procedural-bytesum-codebook-fused-dp4a-and-dual-limb-int8",
+    },
+    "MEM-02_INTEGRATED_ZEROCOPY_GATE": {
+        "anti": "pci-topology-device-index-skew-and-silent-ram-spill",
+        "win": "ballot-32x8-bbox-fp16-count-overflow-and-cublas-warmup",
+    },
+    "MATH-01_MAGIC_BIAS_FP32_SCALE": {
+        "anti": "unaligned-q8-byte-load-storm-and-byte-perm-bit3-anti",
+        "win": "int8-imma-magic-bias-fp32-epilogue",
     },
     "SYNC-06_RELAXED_SPIN_POLL": {
         "anti": "cuda-graph-node-priority-and-busy-spin-utilization-illusion",
@@ -55,12 +139,24 @@ SIGNAL_KB_PAIRS: dict[str, dict[str, str]] = {
         "anti": "inline-ptx-early-clobber-and-pdl-const-restrict-acqbulk-elimination",
         "win": "ptx-memory-model-scopes-atomic-ref-mbarrier-and-cluster-sync",
     },
+    "SYNC-02_LEGACY_UNSYNCED_WARP_OP": {
+        "anti": "ptxas-warpsync-shfl-trampoline-outlining-and-stl-spill-trap",
+        "win": "cuda-syncthreads-syncwarp-its-and-named-barriers",
+    },
     "SYNC-03_ACTIVEMASK_IN_COLLECTIVE": {
         "anti": "ptxas-warpsync-shfl-trampoline-outlining-and-stl-spill-trap",
         "win": "cuda-syncthreads-syncwarp-its-and-named-barriers",
     },
+    "SYNC-04_NAMED_BAR_COUNT_EXCEEDS_CTA": {
+        "anti": "inline-ptx-early-clobber-and-pdl-const-restrict-acqbulk-elimination",
+        "win": "cuda-syncthreads-syncwarp-its-and-named-barriers",
+    },
     "SYNC-05_MBARRIER_TRY_WAIT_NO_LOOP": {
         "anti": "ptxas-sm90-cp-async-cache-hint-and-tma-mispredication-traps",
+        "win": "ptx-memory-model-scopes-atomic-ref-mbarrier-and-cluster-sync",
+    },
+    "SYNC-07_GRID_SYNC_WITHOUT_COOP_CHECK": {
+        "anti": "cuda-graph-untaken-cond-if-eager-fork-async-pool-leak-and-oob-atomic",
         "win": "ptx-memory-model-scopes-atomic-ref-mbarrier-and-cluster-sync",
     },
     "AUDIT_SPILL": {
@@ -79,6 +175,10 @@ SIGNAL_KB_PAIRS: dict[str, dict[str, str]] = {
         "anti": "ptxas-warpsync-shfl-trampoline-outlining-and-stl-spill-trap",
         "win": "pragma-unroll-sra-mlp-icache-rf-and-smem-rules",
     },
+    "PTXAS_HAZARD_CODE": {
+        "anti": "ptxas-sm90-cp-async-cache-hint-and-tma-mispredication-traps",
+        "win": "sm90-wgmma-scaled0-st-async-fence-proxy-and-c7515-hazards",
+    },
     "AUDIT_SMEM_BYTE_WIDE_ACCESS": {
         "anti": "unaligned-q8-byte-load-storm-and-byte-perm-bit3-anti",
         "win": "smem-bank-conflict-cookbook-scan-transpose-64b-and-byte-pack",
@@ -92,28 +192,416 @@ SIGNAL_KB_PAIRS: dict[str, dict[str, str]] = {
         "win": "ozaki2-crt-coprime-moduli-and-fma-magic-mod-reduction",
     },
     "AUDIT_HOST_POLLING_LOOP": {
-        "anti": "cuda-host-callback-lazy-worker-affinity-starvation",
-        "win": "host-usleep-polling-trap-and-cuda-event-or-mapped-wake",
+        "anti": "host-usleep-polling-trap-and-cuda-event-or-mapped-wake",
+        "win": "cuda-graph-conditional-while-autonomy",
+    },
+    "AUDIT_CROSS_CTX_SHARED_STATE": {
+        "anti": "static-short-lock-mapped-flag-and-graph-lease-clobber",
+        "win": "per-context-owned-or-raii-leased-async-state-isolation",
+    },
+    "AUDIT_DEFAULT_STREAM_CROSS_CTX": {
+        "anti": "static-short-lock-mapped-flag-and-graph-lease-clobber",
+        "win": "per-context-owned-or-raii-leased-async-state-isolation",
+    },
+    "MEM-06_STATIC_SHARED_MUTABLE_GPU_OR_PINNED_BUF": {
+        "anti": "static-short-lock-mapped-flag-and-graph-lease-clobber",
+        "win": "per-context-owned-or-raii-leased-async-state-isolation",
+    },
+    "CTX-01_SHORT_LOCK_SHARED_ASYNC_HANDLE": {
+        "anti": "static-short-lock-mapped-flag-and-graph-lease-clobber",
+        "win": "per-context-owned-or-raii-leased-async-state-isolation",
+    },
+    "CTX-02_UNGUARDED_GLOBAL_HOST_CACHE": {
+        "anti": "static-short-lock-mapped-flag-and-graph-lease-clobber",
+        "win": "per-context-owned-or-raii-leased-async-state-isolation",
+    },
+    "CTX-03_GRAPH_CAPTURE_LEASED_PTR_ALIAS": {
+        "anti": "static-short-lock-mapped-flag-and-graph-lease-clobber",
+        "win": "per-context-owned-or-raii-leased-async-state-isolation",
+    },
+    "CTX-04_DEFAULT_STREAM_CROSS_CTX_HAZARD": {
+        "anti": "static-short-lock-mapped-flag-and-graph-lease-clobber",
+        "win": "per-context-owned-or-raii-leased-async-state-isolation",
+    },
+    "SYNC-18_MAPPED_HOST_GPU_SCOPE_ATOMIC": {
+        "anti": "static-short-lock-mapped-flag-and-graph-lease-clobber",
+        "win": "per-context-owned-or-raii-leased-async-state-isolation",
     },
     "FP_MAT_VIOLATION": {
         "anti": "prescaled-pow2-split-fp16-tc-and-nvfp4-scale-subnormal-cliff",
         "win": "inplace-i32-to-f32-imma-epilogue-and-zero-vram-q8-repack",
     },
+    "FP_BITCAST_STORAGE_SMUGGLING": {
+        "anti": "prescaled-pow2-split-fp16-tc-and-nvfp4-scale-subnormal-cliff",
+        "win": "zero-fp16-int32-smem-epilogue-fusion",
+    },
     "FAIAL_COST_BC_NONZERO": {
-        "anti": "register-cached-radix-topk-1024t-rf-spill-and-8bank-hist",
+        "anti": "sts128-fp32-tile-padding-trap-and-xor-swizzle",
         "win": "quarter-warp-flipped-sts128-and-stride40-epilogue",
     },
     "FAIAL_COST_UA_UNCOALESCED": {
         "anti": "unaligned-q8-byte-load-storm-and-byte-perm-bit3-anti",
-        "win": "linearized-atomicmax-top2-and-preshuffled-imma-lmhead-screen",
+        "win": "planar-transposed-q8-act-and-sm61-cg-bypass",
     },
     "FAIAL_DRF_RACE": {
-        "anti": "cuda-graph-node-priority-and-busy-spin-utilization-illusion",
+        "anti": "inline-ptx-early-clobber-and-pdl-const-restrict-acqbulk-elimination",
         "win": "cuda-syncthreads-syncwarp-its-and-named-barriers",
+    },
+    "FAIAL_SYNC_BARRIER_DIV": {
+        "anti": "ptxas-warpsync-shfl-trampoline-outlining-and-stl-spill-trap",
+        "win": "cuda-syncthreads-syncwarp-its-and-named-barriers",
+    },
+    "FAIAL_SYNC_NAMED_BARRIER": {
+        "anti": "inline-ptx-early-clobber-and-pdl-const-restrict-acqbulk-elimination",
+        "win": "cuda-syncthreads-syncwarp-its-and-named-barriers",
+    },
+    "SPLITK_EMPTY_SPLIT_UNINIT_RETURN": {
+        "anti": "m1-decode-mma-streamk-spinlock-vs-dp4a-warp-gemv-anti",
+        "win": "adaptive-split-k-kv-only-when-sm-starved",
+    },
+    "SPLITK_ATOMIC_REDUCTION": {
+        "anti": "m1-decode-mma-streamk-spinlock-vs-dp4a-warp-gemv-anti",
+        "win": "adaptive-split-k-kv-only-when-sm-starved",
+    },
+    "SPLITK_UNBOUNDED_SLICES_NO_SCALE_ALIGN": {
+        "anti": "m1-decode-mma-streamk-spinlock-vs-dp4a-warp-gemv-anti",
+        "win": "sub-4bit-sm-starved-tile-and-splitk-balance",
+    },
+    "SPLITK_UNCONDITIONAL_BIAS_OR_RESIDUAL": {
+        "anti": "m1-decode-mma-streamk-spinlock-vs-dp4a-warp-gemv-anti",
+        "win": "adaptive-split-k-kv-only-when-sm-starved",
     },
     "UNROLL_HAZARD": {
         "anti": "ptxas-warpsync-shfl-trampoline-outlining-and-stl-spill-trap",
         "win": "pragma-unroll-sra-mlp-icache-rf-and-smem-rules",
+    },
+    "OCCUPANCY_CLIFF": {
+        "anti": "register-cached-radix-topk-1024t-rf-spill-and-8bank-hist",
+        "win": "smsp-occupancy-staircase-1cta-vs-2cta-barrier-staggering",
+    },
+    "AUDIT_OCCUPANCY_CLIFF": {
+        "anti": "register-cached-radix-topk-1024t-rf-spill-and-8bank-hist",
+        "win": "occupancy-targets-by-kernel-class-same-tile-reg-cap-vs-tile-shrink",
+    },
+    "REG_SMEM_IMBALANCE": {
+        "anti": "small-m-cta-downshape-can-remove-latency-hiding",
+        "win": "occupancy-targets-by-kernel-class-same-tile-reg-cap-vs-tile-shrink",
+    },
+    "LAUNCH_BOUNDS_CAP_IGNORED": {
+        "anti": "register-cached-radix-topk-1024t-rf-spill-and-8bank-hist",
+        "win": "occupancy-targets-by-kernel-class-same-tile-reg-cap-vs-tile-shrink",
+    },
+    "AUDIT_ATOM_DISCARD_RED": {
+        "anti": "m1-decode-mma-streamk-spinlock-vs-dp4a-warp-gemv-anti",
+        "win": "l2-discard-cctl-rml2-fire-and-forget-red-prefetch-and-evict-hints",
+    },
+    "AUDIT_ACCIDENTAL_FP64": {
+        "anti": "imad-wide-hi-vs-ffma-int-pipe-tradeoff",
+        "win": "fp64-horner-rope-and-cody-waite-2pi-zero-spill",
+    },
+    "AUDIT_SCALAR_LDG_STG_BYTE": {
+        "anti": "looped-kv-scalar-u16-load-and-kloop-i2fp-anti",
+        "win": "planar-transposed-q8-act-and-sm61-cg-bypass",
+    },
+    "AUDIT_SCALAR_F2I_I2F": {
+        "anti": "imad-wide-hi-vs-ffma-int-pipe-tradeoff",
+        "win": "swar-subbyte-uint-to-int-and-sm80-cvt-pack-redux-quant",
+    },
+    "PERF-01_FRCP_RN_SLOWPATH": {
+        "anti": "imad-wide-hi-vs-ffma-int-pipe-tradeoff",
+        "win": "mhc-birkhoff-3d-dual-newton-warp-registers",
+    },
+    "MEM-01_PAGEABLE_MEMCPY": {
+        "anti": "pageable-staging-and-p2p-write-probe",
+        "win": "hierarchical-kv-offload-layer-first-vs-page-first-pcie-dma-coalescing",
+    },
+    "SYNC-12_SUBWARP_MAX_ZERO_INIT": {
+        "anti": "vectorized-16b-stride-alignment-and-subwarp-shfl-mask-trap",
+        "win": "cuda-syncthreads-syncwarp-its-and-named-barriers",
+    },
+    "REPEATED_UNDERFILLED_LAUNCH": {
+        "anti": "small-m-cta-downshape-can-remove-latency-hiding",
+        "win": "batch-independent-rows-to-fill-the-grid",
+    },
+    "UNFUSED_GEMM_ACTIVATION_PAIR": {
+        "anti": "geglu-frontend-fusion-sm87-compute-floor",
+        "win": "gemm-swiglu-epilogue-fusion",
+    },
+    "UNFUSED_NORM_QUANT_CHAIN": {
+        "anti": "native-fragment-reachability-gates-fuse",
+        "win": "rmsnorm-fwht-quant-one-pass-smem",
+    },
+    "MMA_THROUGHPUT_PRAGMA_OPPORTUNITY": {
+        "anti": "imad-wide-hi-vs-ffma-int-pipe-tradeoff",
+        "win": "nv-mma-throughput-pragma-and-compiler-name-heuristics",
+    },
+    "COMPILER_NAME_HEURISTIC_HACK": {
+        "anti": "imad-wide-hi-vs-ffma-int-pipe-tradeoff",
+        "win": "nv-mma-throughput-pragma-and-compiler-name-heuristics",
+    },
+    "AUDIT_XE_HOST_USM_2U_POISON": {
+        "anti": "xe1-host-usm-2u-sticky-ccs0-poison-and-ev-both-handoff",
+        "win": "xe1-xe-kmd-bcs0-choke-by-cpu-48k-cliff-and-fused-eu-h2d",
+    },
+    "AUDIT_XE_SPLIT_BARRIER_RETURN": {
+        "anti": "xe1-igc2644-split-work-group-barrier-early-return-miscompile",
+        "win": "xe1-igc-retrymanager-unroll-spills-and-persistent-grid-moe",
+    },
+    "AUDIT_XE_HOST_ATOMIC_RMW": {
+        "anti": "xe1-host-usm-2u-sticky-ccs0-poison-and-ev-both-handoff",
+        "win": "xe1-resident-mailbox-volatile-fence-ccs0-bcs0-and-hangcheck",
+    },
+    "AUDIT_XE_IMM_CL_DISABLED": {
+        "anti": "xe1-host-usm-2u-sticky-ccs0-poison-and-ev-both-handoff",
+        "win": "xe1-resident-mailbox-volatile-fence-ccs0-bcs0-and-hangcheck",
+    },
+    "AUDIT_XE_XMX_D32X8T_SLM": {
+        "anti": "xe1-igc2644-split-work-group-barrier-early-return-miscompile",
+        "win": "xe1-slm-32bank-uint4-and-grf128-vs-256-simd8",
+    },
+    "AUDIT_XE_STORE_UGM_WT_UC": {
+        "anti": "xe1-host-usm-2u-sticky-ccs0-poison-and-ev-both-handoff",
+        "win": "xe1-slm-32bank-uint4-and-grf128-vs-256-simd8",
+    },
+    "AUDIT_XE_FENCE_UGM_EVICT": {
+        "anti": "xe1-host-usm-2u-sticky-ccs0-poison-and-ev-both-handoff",
+        "win": "xe1-tile-major-moe-l3-dedup-256grf-gdn-state-and-wy-bininv",
+    },
+    "AUDIT_XE_SLM_NARROW_D16": {
+        "anti": "xe1-igc2644-split-work-group-barrier-early-return-miscompile",
+        "win": "xe1-slm-32bank-uint4-and-grf128-vs-256-simd8",
+    },
+    "AUDIT_XE_PRIVATE_MEM": {
+        "anti": "xe1-igc2644-split-work-group-barrier-early-return-miscompile",
+        "win": "xe1-igc-retrymanager-unroll-spills-and-persistent-grid-moe",
+    },
+    "AUDIT_XE_INT32_MUL_EMUL": {
+        "anti": "xe1-igc2644-split-work-group-barrier-early-return-miscompile",
+        "win": "xe1-pipe-cycle-budget-xmx-int8-int4-and-xve-traps",
+    },
+    "AUDIT_XE_DP4A_TRAP": {
+        "anti": "xe1-igc2644-split-work-group-barrier-early-return-miscompile",
+        "win": "xe1-pipe-cycle-budget-xmx-int8-int4-and-xve-traps",
+    },
+    "XE_SINGLE_BCS0_CONTENTION": {
+        "anti": "xe1-non-xe-offload-tmu-media-rtu-bcs0-ccs-l3",
+        "win": "xe1-xe-kmd-bcs0-choke-by-cpu-48k-cliff-and-fused-eu-h2d",
+    },
+    "AUDIT_XE_IEEE_DIV_SLOWPATH": {
+        "anti": "xe1-ftz-subnormal-ieee-div-slowpath-and-sfu-nr-offload",
+        "win": "xe1-pipe-cycle-budget-xmx-int8-int4-and-xve-traps",
+    },
+    "AUDIT_XE_ATOMIC_CAS_LOOP": {
+        "anti": "xe1-host-usm-2u-sticky-ccs0-poison-and-ev-both-handoff",
+        "win": "xe1-atomic-fadd-nonftz-slm-cas-emul-noret-and-sg-moe-agg",
+    },
+    "AUDIT_XE_SCALAR_UGM_BYTE_D16": {
+        "anti": "xe1-igc2644-split-work-group-barrier-early-return-miscompile",
+        "win": "xe1-ugm-vectorization-alignment-cliff-and-2mib-alloc-slab",
+    },
+    "AUDIT_XE_SLM_POW2_CLIFF": {
+        "anti": "xe1-igc2644-split-work-group-barrier-early-return-miscompile",
+        "win": "xe1-pow2-slm-occupancy-staircase-and-grf128-256-crossover",
+    },
+    "AUDIT_XE_UNORDERED_CL": {
+        "anti": "xe1-non-xe-offload-tmu-media-rtu-bcs0-ccs-l3",
+        "win": "xe1-vram-ring-ev-free-race-hybrid-eu-pct-and-qsa-drain-spikes",
+    },
+    "NSYS_XE_SINGLE_BCS0_CONTENTION": {
+        "anti": "xe1-non-xe-offload-tmu-media-rtu-bcs0-ccs-l3",
+        "win": "xe1-xe-kmd-bcs0-choke-by-cpu-48k-cliff-and-fused-eu-h2d",
+    },
+    "NSYS_XE_BCS0_CCS0_OVERLAP_CHOKE": {
+        "anti": "xe1-non-xe-offload-tmu-media-rtu-bcs0-ccs-l3",
+        "win": "xe1-d2h-bcs0-choke-no-bycpu-import-and-fused-eu-d2h",
+    },
+    "NSYS_XE_EVENT_RESET_STORM": {
+        "anti": "xe1-host-usm-2u-sticky-ccs0-poison-and-ev-both-handoff",
+        "win": "xe1-mailbox-32b-direct-0u-blocking-sync-usleep-and-cl-reset-trap",
+    },
+    "NSYS_XE_HOT_ALLOC_CHURN": {
+        "anti": "xe1-host-usm-2u-sticky-ccs0-poison-and-ev-both-handoff",
+        "win": "xe1-ugm-vectorization-alignment-cliff-and-2mib-alloc-slab",
+    },
+    "AUDIT_XE_INDIRECT_GRF_ARRAY": {
+        "anti": "xe1-igc2644-split-work-group-barrier-early-return-miscompile",
+        "win": "xe1-pragma-unroll-sra-indirect-grf-and-runtime-branch-bloat",
+    },
+    "AUDIT_XE_STATIC_SHARED_USM": {
+        "anti": "xe1-cross-queue-static-usm-clobber-and-28xc-coresidency-deadlock",
+        "win": "xe1-mailbox-32b-direct-0u-blocking-sync-usleep-and-cl-reset-trap",
+    },
+    "AUDIT_XE_ROPE_NATIVE_TRIG": {
+        "anti": "xe1-ftz-subnormal-ieee-div-slowpath-and-sfu-nr-offload",
+        "win": "xe1-rope-native-trig-1e6-overflow-cw-2pi-fmax-nan-and-welford",
+    },
+    "AUDIT_XE_LOW_RCOUNT_DPAS": {
+        "anti": "xe1-igc2644-split-work-group-barrier-early-return-miscompile",
+        "win": "xe1-opencl-xmx-dpas-dpasw-a-type-trap-block-io-and-xe2-simd16",
+    },
+    "AUDIT_XE_XMX_SCALAR_SLM": {
+        "anti": "xe1-igc2644-split-work-group-barrier-early-return-miscompile",
+        "win": "xe1-slm-32bank-uint4-and-grf128-vs-256-simd8",
+    },
+    "AUDIT_XE_OPENCL_XMX_REQD_SG": {
+        "anti": "xe1-igc2644-split-work-group-barrier-early-return-miscompile",
+        "win": "xe1-pipe-cycle-budget-xmx-int8-int4-and-xve-traps",
+    },
+    "AUDIT_XE_OPENCL_XMX_A_TYPE": {
+        "anti": "xe1-xmx-asymmetric-dpas-phantom-null-src0-bloat-and-transpose-win",
+        "win": "xe1-opencl-xmx-dpas-dpasw-a-type-trap-block-io-and-xe2-simd16",
+    },
+    "AUDIT_XE_OPENCL_BLOCK_READ_UC_MISALIGN": {
+        "anti": "xe1-igc2644-split-work-group-barrier-early-return-miscompile",
+        "win": "xe1-subgroup-ballot-igc-atomic-coalescing-and-block-read-uc-align-trap",
+    },
+    "AUDIT_XE_DPAS_SPILL_TRY_DPASW": {
+        "anti": "xe1-xmx-asymmetric-dpas-phantom-null-src0-bloat-and-transpose-win",
+        "win": "xe1-opencl-dpasw-4x2-grf128-spill-cliff-and-xve-coissue-knee",
+    },
+    "AUDIT_XE_EVENT_POOL_IN_LOOP": {
+        "anti": "xe1-l0-event-pool-churn-kernel-timestamp-and-counter-based-events",
+        "win": "xe1-ugm-vectorization-alignment-cliff-and-2mib-alloc-slab",
+    },
+    "NSYS_XE_EVENT_POOL_CHURN": {
+        "anti": "xe1-l0-event-pool-churn-kernel-timestamp-and-counter-based-events",
+        "win": "xe1-mailbox-32b-direct-0u-blocking-sync-usleep-and-cl-reset-trap",
+    },
+    "AUDIT_XE_DUMMY_DPAS_BLOAT": {
+        "anti": "xe1-xmx-asymmetric-dpas-phantom-null-src0-bloat-and-transpose-win",
+        "win": "xe1-opencl-dpasw-4x2-grf128-spill-cliff-and-xve-coissue-knee",
+    },
+    "AUDIT_XE_ASYMMETRIC_WIDE_A_DPAS": {
+        "anti": "xe1-xmx-asymmetric-dpas-phantom-null-src0-bloat-and-transpose-win",
+        "win": "xe1-xmx-dtype-matrix-vnni-layouts-sign-ftz-and-xe2-parity",
+    },
+    "AUDIT_XE_OPENCL_XMX_ARCH_OP": {
+        "anti": "xe1-igc2644-split-work-group-barrier-early-return-miscompile",
+        "win": "xe1-xmx-dtype-matrix-vnni-layouts-sign-ftz-and-xe2-parity",
+    },
+    "AUDIT_XE_OPENCL_XMX_UNSIGNED_ACC": {
+        "anti": "xe1-xmx-asymmetric-dpas-phantom-null-src0-bloat-and-transpose-win",
+        "win": "xe1-xmx-dtype-matrix-vnni-layouts-sign-ftz-and-xe2-parity",
+    },
+    "AUDIT_XE_XMX_SFU_COISSUE_CLASH": {
+        "anti": "xe1-xmx-asymmetric-dpas-phantom-null-src0-bloat-and-transpose-win",
+        "win": "xe1-hidden-xve-bitops-bfe-bfn-sfu-xmx-clash-and-tmu-snorm8-dequant",
+    },
+    "AUDIT_XE_ABS_DIFF_UCHAR4": {
+        "anti": "xe1-igc2644-split-work-group-barrier-early-return-miscompile",
+        "win": "xe1-hidden-xve-bitops-bfe-bfn-sfu-xmx-clash-and-tmu-snorm8-dequant",
+    },
+    "AUDIT_XE_CACHE_CONFIG_NOOP": {
+        "anti": "xe1-l0-event-pool-churn-kernel-timestamp-and-counter-based-events",
+        "win": "xe1-hidden-cs-wait-on-memory-host-function-and-mutable-cl-autonomy",
+    },
+    "AUDIT_XE_CCS_NOOP_DG2": {
+        "anti": "xe1-non-xe-offload-tmu-media-rtu-bcs0-ccs-l3",
+        "win": "xe1-hidden-cs-wait-on-memory-host-function-and-mutable-cl-autonomy",
+    },
+    "AUDIT_XE_GRAPH_CREATE_UNSUPPORTED": {
+        "anti": "xe1-cross-queue-static-usm-clobber-and-28xc-coresidency-deadlock",
+        "win": "xe1-hidden-cs-wait-on-memory-host-function-and-mutable-cl-autonomy",
+    },
+    "AUDIT_XE_EVENT_POOL_KERNEL_TIMESTAMP": {
+        "anti": "xe1-l0-event-pool-churn-kernel-timestamp-and-counter-based-events",
+        "win": "xe1-hidden-cs-wait-on-memory-host-function-and-mutable-cl-autonomy",
+    },
+    "AUDIT_XE_ZEX_MEM_MISSING_HOST_SCOPE": {
+        "anti": "xe1-host-usm-2u-sticky-ccs0-poison-and-ev-both-handoff",
+        "win": "xe1-hidden-cs-wait-on-memory-host-function-and-mutable-cl-autonomy",
+    },
+    "NSYS_XE_SLPC_600MHZ_STUCK": {
+        "anti": "xe1-dg2-power-reset-08-00-0-xe-dmesg-and-microbench-methodology",
+        "win": "xe1-slpc-600mhz-pl1-2000mhz-and-dg2-pcie-bridge-quirks",
+    },
+    "AUDIT_XE_USM_SHARED": {
+        "anti": "xe1-host-usm-2u-sticky-ccs0-poison-and-ev-both-handoff",
+        "win": "xe1-d2h-bcs0-choke-no-bycpu-import-and-fused-eu-d2h",
+    },
+    "AUDIT_XE_SWSB_STALL": {
+        "anti": "xe1-igc2644-split-work-group-barrier-early-return-miscompile",
+        "win": "xe1-28xc-wave-quantization-l3-group-m-and-halfsplit-butterfly",
+    },
+    "AUDIT_XE_DPAS_INT_SCALE_MACH": {
+        "anti": "xe1-tanh-silu-7x-trap-generic-slm-shfl-lut-and-xor-transpose",
+        "win": "xe1-dpasw-i16-scale-mach-cliff-ozaki-fma-mod-and-u64-atomic",
+    },
+    "AUDIT_XE_TANH_SILU_SLOWPATH": {
+        "anti": "xe1-tanh-silu-7x-trap-generic-slm-shfl-lut-and-xor-transpose",
+        "win": "xe1-pipe-cycle-budget-xmx-int8-int4-and-xve-traps",
+    },
+    "AUDIT_XE_GENERIC_PTR_SLM": {
+        "anti": "xe1-tanh-silu-7x-trap-generic-slm-shfl-lut-and-xor-transpose",
+        "win": "xe1-slm-32bank-uint4-and-grf128-vs-256-simd8",
+    },
+    "AUDIT_XE_SHFL_LUT_INDIRECT": {
+        "anti": "xe1-tanh-silu-7x-trap-generic-slm-shfl-lut-and-xor-transpose",
+        "win": "xe1-pragma-unroll-sra-indirect-grf-and-runtime-branch-bloat",
+    },
+    "AUDIT_XE_MEM_ADVISE_NOOP": {
+        "anti": "xe1-spv-cache-ctrl-noop-zeximport-hugepage-eu-zero-and-ccsmode",
+        "win": "xe1-ugm-vectorization-alignment-cliff-and-2mib-alloc-slab",
+    },
+    "AUDIT_XE_ZEX_IMPORT_EU_HAZARD": {
+        "anti": "xe1-spv-cache-ctrl-noop-zeximport-hugepage-eu-zero-and-ccsmode",
+        "win": "xe1-d2h-bcs0-choke-no-bycpu-import-and-fused-eu-d2h",
+    },
+    "AUDIT_XE_ODIRECT_HOST_USM_EFAULT": {
+        "anti": "xe1-madvise-replacements-odirect-efault-zeximport-zerocopy-and-ple-amp",
+        "win": "xe1-zero-d2h-vring-moe-and-3tier-ple-io-uring-mlock",
+    },
+    "AUDIT_XE_ZEX_IMPORT_MAP_SHARED_RO": {
+        "anti": "xe1-madvise-replacements-odirect-efault-zeximport-zerocopy-and-ple-amp",
+        "win": "xe1-zero-d2h-vring-moe-and-3tier-ple-io-uring-mlock",
+    },
+    "AUDIT_XE_MMAP_MADV_NORMAL_AMP": {
+        "anti": "xe1-madvise-replacements-odirect-efault-zeximport-zerocopy-and-ple-amp",
+        "win": "xe1-zero-d2h-vring-moe-and-3tier-ple-io-uring-mlock",
+    },
+    "AUDIT_XE_VRAM_OVERCOMMIT_UNPINNED": {
+        "anti": "xe1-8gib-vram-ttm-eviction-cliff-and-make-memory-resident",
+        "win": "xe1-zero-d2h-vring-moe-and-3tier-ple-io-uring-mlock",
+    },
+    "AUDIT_XE_ESIMD_L3UC_REUSE_CLIFF": {
+        "anti": "xe1-spv-cache-ctrl-noop-zeximport-hugepage-eu-zero-and-ccsmode",
+        "win": "xe1-fused-lmhead-w4w8-esimd-prefetch-iq4nl-lut-and-vk-l0-interop",
+    },
+    "AUDIT_XE_LMHEAD_LOGITS_D2H": {
+        "anti": "xe1-madvise-replacements-odirect-efault-zeximport-zerocopy-and-ple-amp",
+        "win": "xe1-fused-lmhead-w4w8-esimd-prefetch-iq4nl-lut-and-vk-l0-interop",
+    },
+    "AUDIT_XE_DG2_BLOCK2D_HANG": {
+        "anti": "xe1-paged-kv-2mib-slab-vs-perpage-cliff-and-dg2-block2d-hang",
+        "win": "xe1-fused-lmhead-w4w8-esimd-prefetch-iq4nl-lut-and-vk-l0-interop",
+    },
+    "AUDIT_XE_PAGED_KV_PER_PAGE_ALLOC": {
+        "anti": "xe1-paged-kv-2mib-slab-vs-perpage-cliff-and-dg2-block2d-hang",
+        "win": "xe1-ugm-vectorization-alignment-cliff-and-2mib-alloc-slab",
+    },
+    "AUDIT_XE_TOPK_D2H_CPU_SORT": {
+        "anti": "xe1-madvise-replacements-odirect-efault-zeximport-zerocopy-and-ple-amp",
+        "win": "xe1-ongpu-radix1024-bitonic512-topk-and-fp8-mxfp4-slm-lut",
+    },
+    "NCU_XE_XMX_ZERO_IN_GEMM": {
+        "anti": "xe1-igc2644-split-work-group-barrier-early-return-miscompile",
+        "win": "xe1-dflash-dspine-single-cycle-xmx-swapab-slm-verify-and-moe-union",
+    },
+    "NCU_XE_XMX_UNDERUTILIZED": {
+        "anti": "xe1-igc2644-split-work-group-barrier-early-return-miscompile",
+        "win": "xe1-opencl-xmx-dpas-dpasw-a-type-trap-block-io-and-xe2-simd16",
+    },
+    "NCU_XE_XMX_GRF256_OCC_DROP": {
+        "anti": "xe1-igc2644-split-work-group-barrier-early-return-miscompile",
+        "win": "xe1-opencl-xmx-dpas-dpasw-a-type-trap-block-io-and-xe2-simd16",
+    },
+    "NCU_XE_SEND_BOUND": {
+        "anti": "xe1-igc2644-split-work-group-barrier-early-return-miscompile",
+        "win": "xe1-slm-32bank-uint4-and-grf128-vs-256-simd8",
+    },
+    "NCU_XE_EU_STALLED_BOUND": {
+        "anti": "xe1-igc2644-split-work-group-barrier-early-return-miscompile",
+        "win": "xe1-pipe-cycle-budget-xmx-int8-int4-and-xve-traps",
     },
 }
 
@@ -139,20 +627,32 @@ def surface_kb_pairs_for_signals(
             continue
         spec = SIGNAL_KB_PAIRS.get(sig)
         if spec is None:
-            if sig.startswith("FP_MAT_") or sig.startswith("AUDIT_FP_MAT_"):
+            if sig.startswith(("FP_BITCAST_", "AUDIT_FP_BITCAST_")):
+                spec = SIGNAL_KB_PAIRS.get("FP_BITCAST_STORAGE_SMUGGLING")
+            elif sig.startswith(("FP_MAT_", "AUDIT_FP_MAT_")):
                 spec = SIGNAL_KB_PAIRS.get("FP_MAT_VIOLATION")
             elif sig.startswith("UNROLL-"):
                 spec = SIGNAL_KB_PAIRS.get("UNROLL_HAZARD")
+            elif "LAUNCH_BOUNDS_CAP_IGNORED" in sig:
+                spec = SIGNAL_KB_PAIRS.get("LAUNCH_BOUNDS_CAP_IGNORED")
+            elif "REG_SMEM_IMBALANCE" in sig:
+                spec = SIGNAL_KB_PAIRS.get("REG_SMEM_IMBALANCE")
             elif "SPILL" in sig or "STACK(" in sig or "REG_CAP" in sig:
                 spec = SIGNAL_KB_PAIRS.get("PTXAS_SPILL")
             elif "SHFL_TRAMPOLINE" in sig:
                 spec = SIGNAL_KB_PAIRS.get("PTXAS_SHFL_TRAMPOLINE")
             elif "ICACHE" in sig:
                 spec = SIGNAL_KB_PAIRS.get("PTXAS_ICACHE_BLOAT")
+            elif "PTXAS_HAZARD" in sig or "WGMMA_HAZARD" in sig or re.search(r"\bC75(?:12|15|18|19|20)\b", sig):
+                spec = SIGNAL_KB_PAIRS.get("PTXAS_HAZARD_CODE")
             elif "SMEM_BANK" in sig or "BC_NONZERO" in sig:
                 spec = SIGNAL_KB_PAIRS.get("FAIAL_COST_BC_NONZERO")
             elif "UA_UNCOALESCED" in sig:
                 spec = SIGNAL_KB_PAIRS.get("FAIAL_COST_UA_UNCOALESCED")
+            elif "FAIAL_SYNC_BARRIER_DIV" in sig:
+                spec = SIGNAL_KB_PAIRS.get("FAIAL_SYNC_BARRIER_DIV")
+            elif "FAIAL_SYNC_NAMED_BARRIER" in sig:
+                spec = SIGNAL_KB_PAIRS.get("FAIAL_SYNC_NAMED_BARRIER")
             elif "DRF_RACE" in sig:
                 spec = SIGNAL_KB_PAIRS.get("FAIAL_DRF_RACE")
         if not spec:
@@ -170,11 +670,11 @@ def surface_kb_pairs_for_signals(
         out.append({
             "signal": sig,
             "anti": (
-                {"id": anti_r["id"], "verdict": anti_r["verdict"], "hook": anti_r["hook"][:190]}
+                {"id": anti_r["id"], "verdict": anti_r["verdict"], "hook": anti_r["hook"][:360]}
                 if anti_r else None
             ),
             "win": (
-                {"id": win_r["id"], "verdict": win_r["verdict"], "hook": win_r["hook"][:190]}
+                {"id": win_r["id"], "verdict": win_r["verdict"], "hook": win_r["hook"][:360]}
                 if win_r else None
             ),
         })
@@ -210,7 +710,7 @@ BOTTLENECK_ALIASES["shared-mem-limit"].add("occupancy")
 
 PYTORCH_ONLY_RE = re.compile(
     r"\b(?:torch\.inference_mode|inductor|autocast|torch\.equal|torch\.ops|tvm_ffi|triton|named_parameters|nn\.linear|__dict__|py-spy|asyncio_q|gil-bound)\b",
-    re.I,
+    re.IGNORECASE,
 )
 _KW_TOK_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
 
@@ -281,6 +781,14 @@ def infer_finding_targets(finding: dict[str, Any]) -> tuple[set[str], set[str], 
     elif cat.startswith("NSYS_GRAPH_KERNELS_HIDDEN"):
         ops.add("e2e.pipeline")
         bns.update({"measurement", "host-sync"})
+    elif cat == "NSYS_GRAPH_NODE_TRACE_INFLATION":
+        ops.update({"campaign.method", "e2e.pipeline"})
+        bns.add("measurement")
+        kws.update({"graph", "node", "trace", "nsys", "inflation", "launch"})
+    elif cat.startswith("PTXAS_HAZARD") or re.search(r"\bc75(?:12|15|18|19|20)\b|\bwgmma\b", blob):
+        ops.update({"gemm.projection", "cuda.kernel"})
+        bns.add("coherence-and-sync")
+        kws.update({"wgmma", "c7515", "c7520", "sm90", "hazard", "fence", "proxy"})
     elif cat in ("NSYS_BIMODAL_REGIME_DETECTED", "NSYS_CV_GATE_FAILED", "NSYS_BIMODAL_CAPTURE"):
         ops.add("e2e.pipeline")
         bns.add("measurement")
@@ -498,9 +1006,8 @@ def _collect_op_checklists(recipes: list[dict[str, Any]], *, backend: str, frame
     for r in recipes:
         if not _backend_matches(r["backend"], backend):
             continue
-        if fw == "native" and r["source"] != "core":
-            if PYTORCH_ONLY_RE.search(f"{r['id']} {r['hook']}".lower()):
-                continue
+        if fw == "native" and r["source"] != "core" and PYTORCH_ONLY_RE.search(f"{r['id']} {r['hook']}".lower()):
+            continue
         for chk in (r.get("checklists") or ()):
             op = str(chk.get("op") or "").strip()
             role = str(chk.get("role") or "").strip().lower()
@@ -582,10 +1089,10 @@ def _declarative_trigger_bonus(recipe: dict[str, Any], cat_u: str, blob: str) ->
     return best
 
 
-_SPECULATIVE_FINDING_RE = re.compile(r"(?:^|[\W_])(?:speculat|draft)", re.I)
+_SPECULATIVE_FINDING_RE = re.compile(r"(?:^|[\W_])(?:speculat|draft)", re.IGNORECASE)
 _MOE_OFFLOAD_FINDING_RE = re.compile(
     r"(?:^|[\W_])(?:moe|expert|(?<!mufu_)(?<!sfu_)offload|pcie|numa|h2d|d2h|nvme)(?:$|[\W_])",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -616,6 +1123,9 @@ def recommend_for_finding(
     scored_try: list[tuple[int, int, dict[str, Any]]] = []
     scored_anti: list[tuple[int, int, dict[str, Any]]] = []
     fw = framework.strip().lower()
+    sig_pair = (SIGNAL_KB_PAIRS.get(cat_u) or {}) if "XE_" in cat_u else {}
+    pin_win = str(sig_pair.get("win") or "")
+    pin_anti = str(sig_pair.get("anti") or "")
 
     for r in recipes:
         if not _backend_matches(r["backend"], backend):
@@ -629,6 +1139,8 @@ def recommend_for_finding(
         if is_kernel_microarch and not mentions_moe_offload and r_op == "moe.offload":
             continue
         score = 0
+        if r["id"] == pin_win or r["id"] == pin_anti:
+            score += 20
         r_bn = r["bottleneck"].lower()
         if r_bn in expanded_bns:
             score += 4
