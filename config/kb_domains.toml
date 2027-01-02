@@ -1,0 +1,85 @@
+# Canonical SSoT for Knowledge Base (KB) recipe domains, directory layout, and reindex classification.
+# Used by `gpu_diag.py kb-reindex`, `gpu_diag.py kb-lint`, `gpu_diag.py recipes --domain ...`,
+# and `scripts/gpu_diag_lib/kb_index.py`.
+
+schema_version = 2
+domains_index_dir = "kb-domains"
+
+# Ordered domain catalog (matched top-to-bottom during `kb-reindex` classification).
+domains_order = [
+    "metal",
+    "intel-xe",
+    "attention-kv",
+    "ssm-recurrent",
+    "moe-distributed",
+    "speculative-decode",
+    "gemm-quant",
+    "epilogue-norm-math",
+    "cuda-microarch",
+    "pipeline-autonomy",
+]
+
+[domains.metal]
+dir = "recipes-metal"
+title = "Apple Metal & ANE"
+description = "Apple Silicon Metal GPU, unified memory, SIMDgroup, and ANE/NPU recipes."
+backends_only = ["metal"]
+
+[domains.intel-xe]
+dir = "recipes/intel-xe"
+title = "Intel Arc / Xe (SYCL & Vulkan)"
+description = "Intel Arc Alchemist/Battlemage XMX (dpas/dpasw), XVE ALU, SLM, GRF, SLPC clocks, CCS0/BCS0, and unitrace/VTune recipes."
+id_prefixes = ["xe1-", "xe2-"]
+backends_any_without_cuda = ["sycl", "vulkan"]
+
+[domains.attention-kv]
+dir = "recipes/attention-kv"
+title = "Attention & KV Cache"
+description = "FlashAttention prefill, decode/verify attention, Split-KV, MLA, SWA, sparse attention, KV quantization, paging, and KV offload."
+op_prefixes = ["attention", "kv-cache", "kv_cache"]
+
+[domains.ssm-recurrent]
+dir = "recipes/ssm-recurrent"
+title = "SSM, GDN & Recurrent Linear Attention"
+description = "Gated DeltaNet (GDN), WY triangular solves, Mamba/SSM, Conv1D fusion, and Ozaki recurrent state compression."
+op_prefixes = ["gdn", "linear_attention"]
+
+[domains.moe-distributed]
+dir = "recipes/moe-distributed"
+title = "MoE Routing, Offload & Multi-GPU"
+description = "MoE expert routing/grouped-GEMM, PCIe/CPU/NVMe expert streaming, expert budgeting, and multi-GPU TP/EP/PP/P2P collectives."
+op_prefixes = ["moe", "multi-gpu", "storage."]
+
+[domains.speculative-decode]
+dir = "recipes/speculative-decode"
+title = "Speculative Decoding & MTP"
+description = "Multi-Token Prediction (MTP), speculative draft/verify trees, rollback parity, acceptance ceilings, and block-diffusion drafting."
+op_prefixes = ["decode.speculative", "speculative."]
+
+[domains.gemm-quant]
+dir = "recipes/gemm-quant"
+title = "GEMM, GEMV, Tensor Cores & Weight Quantization"
+description = "IMMA/HMMA/QMMA/OMMA/WGMMA/TCGen05/BMMA/dp4a projections, Ozaki-2/3 CRT, NVFP4/MXFP4/FP8/INT4/GGUF/EXL3/FITQ2/VQ/Trellis kernels."
+op_prefixes = ["gemm", "gemv"]
+
+[domains.epilogue-norm-math]
+dir = "recipes/epilogue-norm-math"
+title = "Epilogues, Norms, Rotations & SFU Math"
+description = "RMSNorm/LayerNorm, FWHT/Kronecker rotations, RoPE, SwiGLU/SiLU/GeGLU fusion, SFU/MUFU transcendental offloading, embeddings, and pointwise ops."
+op_prefixes = [
+    "rmsnorm", "norm.", "rope", "elementwise", "epilogue",
+    "sfu-math", "mlp.", "embedding", "residual.", "indexing",
+    "convolution", "vae.",
+]
+
+[domains.cuda-microarch]
+dir = "recipes/cuda-microarch"
+title = "CUDA Microarchitecture, SASS, SMEM & Sync"
+description = "SMEM bank conflicts & XOR swizzle, register spills, occupancy staircases, PTX memory model & barriers, warp specialization, unroll, and SM80-SM120 ISA traps."
+op_prefixes = ["cuda.", "sass-opt", "kernel.hygiene"]
+
+[domains.pipeline-autonomy]
+dir = "recipes/pipeline-autonomy"
+title = "Pipeline Autonomy, CUDA Graphs & Measurement"
+description = "CUDA Graph Conditional WHILE/IF autonomy, persistent rings, host-sync/DMA overlap, quiet-box measurement methodology, parity gates, and VLM streaming."
+op_prefixes = ["e2e.", "campaign.", "profiling.", "correctness.", "multimodal."]

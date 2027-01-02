@@ -1,0 +1,421 @@
+# Canonical SSoT for the codec-opaque C11/C++20/Rust/Python ABI (`CG_CODEC_ABI_VERSION = 1`).
+# Zero enum, bool, size_t, CUDA runtime types, or arch-conditional guards in public structs.
+
+abi_version = 1
+
+struct_order = [
+    "CgWeightDesc",
+    "CgActDesc",
+    "CgCodecInfo",
+    "CgWeightLayoutBytes",
+    "CgLinearOpts",
+    "CgRequantEdgeInfo",
+    "CgRequantDesc",
+    "CgRequantWorkspaceReq",
+    "CgRequantStats",
+    "CgHessianView",
+    "CgTensorCodecCost",
+    "CgTensorSensitivity",
+    "CgPlanBudget",
+    "CgTensorCodecChoice",
+]
+
+[constants.dtype]
+INVALID = 0
+I8_UE8M7 = 1
+I8_ROW_F32 = 2
+I16_UE8M7 = 3
+FP4_E2M1_UE4M3 = 4
+FP8_E4M3 = 5
+FP32 = 6
+S4_ROW_F32 = 7
+
+[constants.basis]
+NONE = 0
+FWHT_128 = 1
+KRON_FWHT = 2
+RHAD_256 = 3
+FLATQUANT_KRON = 4
+PERM_K_SORT = 5
+
+[constants.layout]
+DEFAULT = 0
+ROW_MAJOR = 1
+FLAT_K16B = 2
+PLANAR_U4 = 3
+TILE_16X16 = 4
+PAGE_4K = 5
+OMMA_SF_KMAJOR = 6
+SPLIT_PLANE_PEEL = 7
+TCA_TBE = 8
+
+[constants.scale_fmt]
+NONE = 0
+UE8M7 = 1
+E8M0 = 2
+UE4M3 = 3
+F16 = 4
+F32 = 5
+INT8_QDW = 6
+
+[constants.codec_flag]
+NONE = 0
+ASYMMETRIC = 1
+ENTROPY_LOSSLESS = 2
+PEELABLE = 4
+MULTI_PLANE = 8
+HAS_LUT = 16
+HAS_BASIS = 32
+KSPLIT = 64
+BMMA = 128
+
+[constants.edge]
+LOSSLESS_REPACK = 1
+ZERO_REPACK_PEEL = 2
+NEAR_LOSSLESS_REPACK = 3
+SAFE_DOWNQUANT = 4
+LOSSY_TRANSCODE = 5
+REDUNDANT_UPQUANT = 6
+ENTROPY_LOSSLESS = 7
+
+[constants.edge_flag]
+DOUBLE_QUANT_FP8 = 1
+GROUP_COARSEN_LOSSY = 2
+IDEMPOTENT_COPY = 4
+ASYM_PREFERRED = 8
+
+[constants.requant_flag]
+ALLOW_LOSSY = 1
+AUTO_ESCALATE = 2
+INLINE_STATS = 4
+TAIL_BITING = 8
+ALLOW_UPQUANT = 16
+DATA_FREE_NO_HESSIAN = 32
+USE_4OVER6 = 64
+USE_SHQ = 128
+USE_GSQ = 256
+BIT_EXACT_INT8 = 512
+USE_FOEM_PULL = 1024
+PRESERVE_SCALE_ZP = 2048
+ROUTED_EXPERT = 4096
+OLS_ROW_SCALE = 8192
+
+[constants.holdout_flag]
+ENABLE_HOLDOUT_GATE = 1
+AUTO_DAMP_ON_RANK_DEF = 2
+AUTO_PRESET_ALPHA_BETA = 4
+
+[constants.hessian_flag]
+INPLACE_CHOL = 1
+PACKED_TRI = 2
+HAS_PULL = 4
+HAS_ROW_TR = 8
+HAS_IMATRIX_DIAG = 16
+HAS_DXXT = 32
+HAS_HOUT = 64
+FP64_CHOL = 128
+
+[constants.plan_flag]
+OPTIMIZE_EAR = 1
+USE_SHAPLEY_INTERACTION = 2
+PREFER_ASYMMETRIC = 4
+ENFORCE_TOPS_FLOOR = 8
+
+[constants.err]
+OK = 0
+INVALID_ARG = -1
+ABI_MISMATCH = -2
+INVALID_CODEC = -3
+UNSUPPORTED_SM = -4
+BASIS_MISMATCH = -5
+DTYPE_MISMATCH = -6
+SCRATCH_TOO_SMALL = -7
+OVERFLOW = -8
+LOSSY_REQUANT_FORBIDDEN = -9
+UPQUANT_FORBIDDEN = -10
+HESSIAN_REQUIRED = -11
+QUALITY_GATE_FAILED = -12
+BUDGET_INFEASIBLE = -13
+NOT_IMPLEMENTED = -14
+CUDA_ERROR = -15
+
+[structs.CgWeightDesc]
+header = "codec"
+size_bytes = 192
+fields = [
+    { name = "struct_size", type = "uint32_t" },
+    { name = "abi_version", type = "uint32_t" },
+    { name = "codec_id", type = "uint32_t" },
+    { name = "layout_id", type = "uint32_t" },
+    { name = "basis_id", type = "uint32_t" },
+    { name = "scale_fmt", type = "uint32_t" },
+    { name = "n_rows", type = "int32_t" },
+    { name = "k_cols", type = "int32_t" },
+    { name = "group_size", type = "int32_t" },
+    { name = "svd_rank", type = "int32_t" },
+    { name = "keeper_cols", type = "int32_t" },
+    { name = "k_split", type = "int32_t" },
+    { name = "bmf_rank", type = "int32_t" },
+    { name = "p_l_dim", type = "int32_t" },
+    { name = "p_r_dim", type = "int32_t" },
+    { name = "cb_entries", type = "int32_t" },
+    { name = "alpha_f32", type = "float" },
+    { name = "flags", type = "uint32_t" },
+    { name = "cb_vec_dim", type = "int32_t" },
+    { name = "_pad0", type = "uint32_t" },
+    { name = "data_ptr", type = "uint64_t" },
+    { name = "scales_ptr", type = "uint64_t" },
+    { name = "aux_ptr", type = "uint64_t" },
+    { name = "lut_ptr", type = "uint64_t" },
+    { name = "basis_ptr", type = "uint64_t" },
+    { name = "svd_u_ptr", type = "uint64_t" },
+    { name = "svd_v_ptr", type = "uint64_t" },
+    { name = "svd_u_scales_ptr", type = "uint64_t" },
+    { name = "svd_v_scales_ptr", type = "uint64_t" },
+    { name = "keeper_w_ptr", type = "uint64_t" },
+    { name = "keeper_idx_ptr", type = "uint64_t" },
+    { name = "keeper_scales_ptr", type = "uint64_t" },
+    { name = "perm_idx_ptr", type = "uint64_t" },
+    { name = "reserved_ptr", type = "uint64_t" },
+]
+
+[structs.CgActDesc]
+header = "codec"
+size_bytes = 80
+fields = [
+    { name = "struct_size", type = "uint32_t" },
+    { name = "abi_version", type = "uint32_t" },
+    { name = "dtype_id", type = "uint32_t" },
+    { name = "basis_id", type = "uint32_t" },
+    { name = "aux_dtype_id", type = "uint32_t" },
+    { name = "flags", type = "uint32_t" },
+    { name = "m_tokens", type = "int32_t" },
+    { name = "dim", type = "int32_t" },
+    { name = "data_ptr", type = "uint64_t" },
+    { name = "scales_ptr", type = "uint64_t" },
+    { name = "row_sum_ptr", type = "uint64_t" },
+    { name = "aux_data_ptr", type = "uint64_t" },
+    { name = "aux_scales_ptr", type = "uint64_t" },
+    { name = "perm_idx_ptr", type = "uint64_t" },
+]
+
+[structs.CgCodecInfo]
+header = "codec"
+size_bytes = 64
+fields = [
+    { name = "struct_size", type = "uint32_t" },
+    { name = "abi_version", type = "uint32_t" },
+    { name = "codec_id", type = "uint32_t" },
+    { name = "bpw_x1000", type = "uint32_t" },
+    { name = "block_elems", type = "int32_t" },
+    { name = "block_bytes", type = "int32_t" },
+    { name = "slab_row_align", type = "int32_t" },
+    { name = "k_align", type = "int32_t" },
+    { name = "align_bytes", type = "int32_t" },
+    { name = "required_basis", type = "uint32_t" },
+    { name = "default_layout", type = "uint32_t" },
+    { name = "supported_layouts_mask", type = "uint32_t" },
+    { name = "aux_streams_mask", type = "uint32_t" },
+    { name = "min_sm", type = "int32_t" },
+    { name = "flags", type = "uint32_t" },
+    { name = "_pad0", type = "uint32_t" },
+]
+
+[structs.CgWeightLayoutBytes]
+header = "codec"
+size_bytes = 104
+fields = [
+    { name = "struct_size", type = "uint32_t" },
+    { name = "abi_version", type = "uint32_t" },
+    { name = "data_bytes", type = "uint64_t" },
+    { name = "scales_bytes", type = "uint64_t" },
+    { name = "aux_bytes", type = "uint64_t" },
+    { name = "lut_bytes", type = "uint64_t" },
+    { name = "basis_bytes", type = "uint64_t" },
+    { name = "svd_u_bytes", type = "uint64_t" },
+    { name = "svd_v_bytes", type = "uint64_t" },
+    { name = "svd_u_scales_bytes", type = "uint64_t" },
+    { name = "svd_v_scales_bytes", type = "uint64_t" },
+    { name = "keeper_w_bytes", type = "uint64_t" },
+    { name = "keeper_idx_bytes", type = "uint64_t" },
+    { name = "keeper_scales_bytes", type = "uint64_t" },
+]
+
+[structs.CgLinearOpts]
+header = "codec"
+size_bytes = 32
+fields = [
+    { name = "struct_size", type = "uint32_t" },
+    { name = "abi_version", type = "uint32_t" },
+    { name = "mix_scale", type = "float" },
+    { name = "tensor_scale", type = "float" },
+    { name = "split_k", type = "int32_t" },
+    { name = "backend_hint", type = "uint32_t" },
+    { name = "flags", type = "uint32_t" },
+    { name = "_pad0", type = "uint32_t" },
+]
+
+[structs.CgRequantEdgeInfo]
+header = "requant"
+size_bytes = 40
+fields = [
+    { name = "struct_size", type = "uint32_t" },
+    { name = "abi_version", type = "uint32_t" },
+    { name = "edge_kind", type = "uint32_t" },
+    { name = "needs_inv_basis", type = "uint32_t" },
+    { name = "needs_fwd_basis", type = "uint32_t" },
+    { name = "needs_hessian", type = "uint32_t" },
+    { name = "needs_two_pass_stats", type = "uint32_t" },
+    { name = "fast_path_available", type = "uint32_t" },
+    { name = "edge_flags", type = "uint32_t" },
+    { name = "_pad0", type = "uint32_t" },
+]
+
+[structs.CgRequantDesc]
+header = "requant"
+size_bytes = 120
+fields = [
+    { name = "struct_size", type = "uint32_t" },
+    { name = "abi_version", type = "uint32_t" },
+    { name = "src_codec_id", type = "uint32_t" },
+    { name = "dst_codec_id", type = "uint32_t" },
+    { name = "src_basis_id", type = "uint32_t" },
+    { name = "dst_layout_id", type = "uint32_t" },
+    { name = "dst_basis_id", type = "uint32_t" },
+    { name = "flags", type = "uint32_t" },
+    { name = "n_rows", type = "int32_t" },
+    { name = "k_cols", type = "int32_t" },
+    { name = "slab_rows", type = "int32_t" },
+    { name = "svd_rank", type = "int32_t" },
+    { name = "keeper_cols", type = "int32_t" },
+    { name = "k_split", type = "int32_t" },
+    { name = "beam_width", type = "int32_t" },
+    { name = "trellis_l", type = "int32_t" },
+    { name = "bcjr_iters", type = "int32_t" },
+    { name = "escalate_codec_id", type = "uint32_t" },
+    { name = "max_mse", type = "float" },
+    { name = "min_cos_sim", type = "float" },
+    { name = "min_sqnr_db", type = "float" },
+    { name = "hessian_damp", type = "float" },
+    { name = "max_tail_p999", type = "float" },
+    { name = "max_frac_broken", type = "float" },
+    { name = "max_saddle_j", type = "float" },
+    { name = "min_cos_margin", type = "float" },
+    { name = "gptaq_alpha", type = "float" },
+    { name = "foem_beta", type = "float" },
+    { name = "cal_tokens", type = "uint32_t" },
+    { name = "holdout_flags", type = "uint32_t" },
+]
+
+[structs.CgRequantWorkspaceReq]
+header = "requant"
+size_bytes = 48
+fields = [
+    { name = "struct_size", type = "uint32_t" },
+    { name = "abi_version", type = "uint32_t" },
+    { name = "scratch_bytes", type = "uint64_t" },
+    { name = "stats_scratch_bytes", type = "uint64_t" },
+    { name = "hessian_bytes", type = "uint64_t" },
+    { name = "alignment_bytes", type = "uint64_t" },
+    { name = "min_slab_rows", type = "int32_t" },
+    { name = "max_slab_rows", type = "int32_t" },
+]
+
+[structs.CgRequantStats]
+header = "requant"
+size_bytes = 64
+fields = [
+    { name = "struct_size", type = "uint32_t" },
+    { name = "abi_version", type = "uint32_t" },
+    { name = "mse", type = "double" },
+    { name = "hessian_err", type = "double" },
+    { name = "sqnr_db", type = "float" },
+    { name = "cos_sim", type = "float" },
+    { name = "max_abs_err", type = "float" },
+    { name = "tail_p999_ratio", type = "float" },
+    { name = "frac_broken_gt1", type = "float" },
+    { name = "saddle_j", type = "float" },
+    { name = "cos_noise_floor", type = "float" },
+    { name = "escalated_codec_id", type = "uint32_t" },
+    { name = "passed_gate", type = "uint32_t" },
+    { name = "_pad0", type = "uint32_t" },
+]
+
+[structs.CgHessianView]
+header = "requant"
+size_bytes = 88
+fields = [
+    { name = "struct_size", type = "uint32_t" },
+    { name = "abi_version", type = "uint32_t" },
+    { name = "k_cols", type = "int32_t" },
+    { name = "block_size", type = "int32_t" },
+    { name = "flags", type = "uint32_t" },
+    { name = "_pad0", type = "uint32_t" },
+    { name = "h_ptr", type = "uint64_t" },
+    { name = "chol_l_ptr", type = "uint64_t" },
+    { name = "diag_inv_ptr", type = "uint64_t" },
+    { name = "pull_ptr", type = "uint64_t" },
+    { name = "row_tr_ptr", type = "uint64_t" },
+    { name = "imatrix_diag_ptr", type = "uint64_t" },
+    { name = "dxxt_ptr", type = "uint64_t" },
+    { name = "h_out_ptr", type = "uint64_t" },
+]
+
+[structs.CgTensorCodecCost]
+header = "requant"
+size_bytes = 40
+fields = [
+    { name = "struct_size", type = "uint32_t" },
+    { name = "abi_version", type = "uint32_t" },
+    { name = "tensor_id", type = "uint32_t" },
+    { name = "codec_id", type = "uint32_t" },
+    { name = "svd_rank", type = "int32_t" },
+    { name = "_pad0", type = "uint32_t" },
+    { name = "delta_ear", type = "float" },
+    { name = "delta_kl", type = "float" },
+    { name = "delta_cvar10_tv", type = "float" },
+    { name = "interaction_adj", type = "float" },
+]
+
+[structs.CgTensorSensitivity]
+header = "requant"
+size_bytes = 48
+fields = [
+    { name = "struct_size", type = "uint32_t" },
+    { name = "abi_version", type = "uint32_t" },
+    { name = "tensor_id", type = "uint32_t" },
+    { name = "role_class", type = "uint32_t" },
+    { name = "n_rows", type = "int32_t" },
+    { name = "k_cols", type = "int32_t" },
+    { name = "min_codec_id", type = "uint32_t" },
+    { name = "max_codec_id", type = "uint32_t" },
+    { name = "cost_offset", type = "uint32_t" },
+    { name = "cost_count", type = "uint32_t" },
+    { name = "sensitivity_kl_per_bit", type = "double" },
+]
+
+[structs.CgPlanBudget]
+header = "requant"
+size_bytes = 32
+fields = [
+    { name = "struct_size", type = "uint32_t" },
+    { name = "abi_version", type = "uint32_t" },
+    { name = "target_bytes", type = "uint64_t" },
+    { name = "target_ear_floor", type = "float" },
+    { name = "max_cvar10_tv", type = "float" },
+    { name = "flags", type = "uint32_t" },
+    { name = "_pad0", type = "uint32_t" },
+]
+
+[structs.CgTensorCodecChoice]
+header = "requant"
+size_bytes = 32
+fields = [
+    { name = "struct_size", type = "uint32_t" },
+    { name = "abi_version", type = "uint32_t" },
+    { name = "tensor_id", type = "uint32_t" },
+    { name = "chosen_codec_id", type = "uint32_t" },
+    { name = "svd_rank", type = "int32_t" },
+    { name = "est_delta_ear", type = "float" },
+    { name = "est_bytes", type = "uint64_t" },
+]

@@ -1,0 +1,305 @@
+# Canonical SSoT for NVIDIA GPU hardware SASS pipeline physics, opcode wavefront weights,
+# analytical roofline model parameters, and `codegen-perf-gate` / NCU / ledger thresholds.
+#
+# Sources:
+#   - `nvidia-sass-document` (`sm_{89,90,100,120}_latencies.txt`, `notes/sm89/scalar_math_pipelines.md`,
+#     `notes/sm120/{mio_lsu_xu_topology,gb202_compute_pipelines}.md`, `article/tensor_core_analysis.md`)
+#   - `cinq-rs/isa_ladder.toml` (silicon-measured per-rung cycles/warp/SMSP)
+#   - Direct silicon calibration on RTX 4060 Ti (sm_89 @ 2535 MHz):
+#     SMEM=122.7/128 B/clk/SM, LSU/SHFL=8.07/8.00 cyc/SMSP, XU/MUFU=8.26/8.00 cyc/SMSP,
+#     FXU=2.08/2.00 cyc/SMSP, DP4A=2.05/2.00 cyc/SMSP, DRAM_RO=271.93/288 GB/s.
+
+[opcode_weights]
+# `mma_equiv_x2` weights per Tensor Core SASS instruction (units of 0.5 * mma_cyc).
+wgmma_tcgen05_x2 = 8
+imma_16832_16864_omma_x2 = 2
+default_mma_x2 = 1
+# 128-byte SMEM/LSU wavefront counts per warp instruction (smem_bw = 128 B/clk/SM -> 4 cyc/SMSP per 128B wf).
+lsu_wf_128b = 4.0
+lsu_wf_64b = 2.0
+lsu_wf_32b = 1.0
+# Async Tensor Core native SMEM operand wavefronts in per-SMSP 128B-wf units
+# (`article/tensor_core_analysis.md` eq. 221: W_SS = 16 + 2*(N/8) = 32 SM-wide wf / 4 SMSP = 8.0 per-SMSP wf).
+wgmma_ss_wf = 8.0
+tcgen05_smem_wf = 8.0
+# Shared SM-wide LSU instruction arbitration floor (0.5 warp-inst/clk/SM -> 8.0 cyc/warp/SMSP at 4 active subcores).
+lsu_sm_shared_inst_cyc = 8.0
+
+[roofline_model]
+compute_classes = ["imma", "imma_s4", "wgmma", "tcgen05", "omma_sf", "hmma", "dp4a", "attn_prefill", "moe_gemm"]
+tc_floor_classes = ["imma", "imma_s4", "hmma", "wgmma", "tcgen05", "omma_sf"]
+tc_equiv_floor_classes = ["wgmma", "tcgen05", "omma_sf"]
+dp4a_classes = ["dp4a"]
+async_required_min_sm = 80
+occ_compute_min_pct = 25.0
+occ_memory_min_pct = 37.5
+# Little's Law memory-latency hiding: warps/SMSP needed to saturate DRAM bus (~350 cyc / ~16B req -> ~6-8 warps/SMSP).
+mem_latency_hide_occ_pct = 62.5
+mem_occ_floor_factor = 0.72
+mem_occ_gain_factor = 0.25
+mem_occ_unknown_factor = 0.82
+mem_vec_floor_factor = 0.93
+mem_vec_gain_factor = 0.07
+mem_vec_sat_share = 0.025
+mem_no_ef_penalty_factor = 0.98
+mem_peak_sol_cap_pct = 97.0
+mem_penalty_cap_pct = 65.0
+dp4a_missing_floor_eta = 0.05
+dp4a_baseline_cyc = 2.0
+dp4a_throttle_penalty_per_cyc = 6.0
+# Pipeline overlap factors (no async copy = serialized load+compute; 2-stage = partial overlap).
+no_async_overlap_factor = 0.72
+two_stage_pipeline_factor = 0.90
+# Weight for conditional non-TC basic blocks inside a multi-block natural K-loop (e.g., periodic group-scale flush).
+cold_loop_branch_weight = 0.50
+# Structural penalties & ceilings.
+icache_soft_limit_insts = 220
+icache_soft_slope_per_inst = 0.012
+icache_hard_limit_insts = 4000
+icache_cliff_penalty_pct = 15.0
+spill_penalty_pct = 35.0
+max_est_sol_pct = 95.0
+min_est_sol_pct = 1.0
+# Per-bad-op penalties on memory-bound streaming kernels.
+mem_bad_imad_wide_penalty = 6.0
+mem_bad_scalar_conv_penalty = 6.0
+mem_bad_mufu_penalty = 4.0
+mem_bad_byte_wide_penalty = 8.0
+mem_bad_bar_sync_penalty = 5.0
+mem_alu_free_window = 6.0
+mem_alu_drag_slope = 0.6
+# Fallback weights when only synthetic summary metrics (without per-block pipe counts) are supplied.
+fallback_base_cap_pct = 92.0
+fallback_penalty_cap_pct = 40.0
+fallback_bar_free_count = 2
+fallback_tc_share_scale = 240.0
+fallback_reuse_cap = 64.0
+fallback_reuse_bonus = 24.0
+fallback_alu_penalty_scale = 3.5
+fallback_bar_penalty_scale = 2.5
+fallback_occ_bonus_cap = 12.0
+fallback_occ_bonus_scale = 0.15
+
+[perf_gate_thresholds]
+min_tc_share = 0.04
+max_icache_insts = 4000
+proven_floor_min_proof_chars = 20
+# NCU hardware cleanliness thresholds (aligned with `ncu_analyzer.py` and RTX 4060 Ti silicon probe).
+ncu_zero_smem_bc_max = 64
+ncu_zero_smem_wf_pct_max = 0.1
+ncu_interwarp_bc_wf_pct_max = 2.0
+ncu_mio_stall_max_pct = 8.0
+ncu_min_ld_bps = 24.0
+ncu_max_excessive_gl_pct = 5.0
+ncu_max_warp_idle_ratio = 0.50
+ncu_max_barrier_stall_pct = 50.0
+# Anti-inflation BENCH_JSON vs NCU L2-cold / Tensor Pipe honesty guard.
+honesty_min_ncu_us = 50.0
+honesty_min_bench_to_ncu_ratio = 0.85
+honesty_min_tensor_pct = 5.0
+honesty_max_sol_over_tensor_pp = 10.0
+# Predictor validation & baseline ledger thresholds.
+predictor_max_median_abs_err_pct = 15.0
+predictor_max_top1_regret_pct = 5.0
+predictor_alt_variant_max_regs = 80
+baseline_max_regress_pct = 3.0
+baseline_sub2_bc_delta_max_pct = 0.5
+
+# Per-rung hardware pipe cycle costs (cycles per warp instruction per SMSP).
+[pipes.r0_dp4a]
+sm_num = 61
+confidence = "MEDIUM (+/-15-20%)"
+subcores_per_sm = 4
+max_warps_per_sm = 64
+mma_cyc = 0.0
+dp4a_cyc = 1.27
+imad_cyc = 3.15
+alu_cyc = 2.05
+fma_cyc = 1.19
+sfu_cyc = 4.0
+fp64_cyc = 32.0
+lsu_wf_cyc = 4.0
+bar_sync_cyc = 28.0
+issue_cyc = 0.5
+fp_int_shared = 1.0
+imma_fp32_shared = false
+smem_bytes_per_sm_clk = 128.0
+tc_macs_per_sm_clk_s8 = 512.0
+tc_macs_per_sm_clk_s4 = 512.0
+tc_macs_per_sm_clk_fp4 = 0.0
+
+[pipes.r0b_volta]
+sm_num = 70
+confidence = "MEDIUM (+/-15-20%)"
+subcores_per_sm = 4
+max_warps_per_sm = 64
+mma_cyc = 8.7
+dp4a_cyc = 2.0
+imad_cyc = 2.0
+alu_cyc = 2.07
+fma_cyc = 2.0
+sfu_cyc = 8.0
+fp64_cyc = 4.0
+lsu_wf_cyc = 4.0
+bar_sync_cyc = 38.0
+issue_cyc = 1.0
+fp_int_shared = 1.0
+imma_fp32_shared = false
+smem_bytes_per_sm_clk = 128.0
+tc_macs_per_sm_clk_s8 = 256.0
+tc_macs_per_sm_clk_s4 = 256.0
+tc_macs_per_sm_clk_fp4 = 0.0
+
+[pipes.r1_turing]
+sm_num = 75
+confidence = "MEDIUM (+/-15-20%)"
+subcores_per_sm = 4
+max_warps_per_sm = 32
+mma_cyc = 8.0
+dp4a_cyc = 2.0
+imad_cyc = 2.0
+alu_cyc = 2.07
+fma_cyc = 2.0
+sfu_cyc = 8.0
+fp64_cyc = 32.0
+lsu_wf_cyc = 4.0
+bar_sync_cyc = 24.0
+issue_cyc = 1.0
+fp_int_shared = 0.0
+imma_fp32_shared = false
+smem_bytes_per_sm_clk = 128.0
+tc_macs_per_sm_clk_s8 = 1024.0
+tc_macs_per_sm_clk_s4 = 2048.0
+tc_macs_per_sm_clk_fp4 = 0.0
+
+[pipes.r2_ampere_dc]
+sm_num = 80
+confidence = "HIGH (+/-10%)"
+subcores_per_sm = 4
+max_warps_per_sm = 64
+mma_cyc = 8.0
+dp4a_cyc = 2.0
+imad_cyc = 2.0
+alu_cyc = 2.0
+fma_cyc = 2.0
+sfu_cyc = 8.0
+fp64_cyc = 4.0
+lsu_wf_cyc = 4.0
+bar_sync_cyc = 20.0
+issue_cyc = 1.0
+fp_int_shared = 0.0
+imma_fp32_shared = false
+smem_bytes_per_sm_clk = 128.0
+tc_macs_per_sm_clk_s8 = 2048.0
+tc_macs_per_sm_clk_s4 = 4096.0
+tc_macs_per_sm_clk_fp4 = 0.0
+
+[pipes.r2_ampere]
+sm_num = 86
+confidence = "HIGH (+/-10%)"
+subcores_per_sm = 4
+max_warps_per_sm = 48
+mma_cyc = 16.0
+dp4a_cyc = 2.0
+imad_cyc = 2.0
+alu_cyc = 2.07
+fma_cyc = 1.11
+sfu_cyc = 8.0
+fp64_cyc = 64.0
+lsu_wf_cyc = 4.0
+bar_sync_cyc = 20.0
+issue_cyc = 1.0
+fp_int_shared = 0.5
+imma_fp32_shared = true
+smem_bytes_per_sm_clk = 128.0
+tc_macs_per_sm_clk_s8 = 1024.0
+tc_macs_per_sm_clk_s4 = 2048.0
+tc_macs_per_sm_clk_fp4 = 0.0
+
+[pipes.r2b_ada]
+sm_num = 89
+confidence = "HIGH (+/-10%)"
+subcores_per_sm = 4
+max_warps_per_sm = 48
+mma_cyc = 16.0
+dp4a_cyc = 2.0
+imad_cyc = 2.0
+alu_cyc = 2.08
+fma_cyc = 1.11
+sfu_cyc = 8.0
+fp64_cyc = 64.0
+lsu_wf_cyc = 4.0
+bar_sync_cyc = 20.0
+issue_cyc = 1.0
+fp_int_shared = 0.5
+imma_fp32_shared = true
+smem_bytes_per_sm_clk = 128.0
+tc_macs_per_sm_clk_s8 = 1024.0
+tc_macs_per_sm_clk_s4 = 2048.0
+tc_macs_per_sm_clk_fp4 = 0.0
+
+[pipes.r3_hopper]
+sm_num = 90
+confidence = "BOUNDED_PARETO"
+subcores_per_sm = 4
+max_warps_per_sm = 64
+mma_cyc = 8.0
+dp4a_cyc = 2.0
+imad_cyc = 2.0
+alu_cyc = 2.0
+fma_cyc = 1.0
+sfu_cyc = 8.0
+fp64_cyc = 4.0
+lsu_wf_cyc = 4.0
+bar_sync_cyc = 20.0
+issue_cyc = 1.0
+fp_int_shared = 0.0
+imma_fp32_shared = false
+smem_bytes_per_sm_clk = 128.0
+tc_macs_per_sm_clk_s8 = 4096.0
+tc_macs_per_sm_clk_s4 = 4096.0
+tc_macs_per_sm_clk_fp4 = 0.0
+
+[pipes.r4_bw_dc]
+sm_num = 100
+confidence = "BOUNDED_PARETO"
+subcores_per_sm = 4
+max_warps_per_sm = 64
+mma_cyc = 8.0
+dp4a_cyc = 2.0
+imad_cyc = 2.0
+alu_cyc = 2.0
+fma_cyc = 1.0
+sfu_cyc = 8.0
+fp64_cyc = 4.0
+lsu_wf_cyc = 2.0
+bar_sync_cyc = 20.0
+issue_cyc = 1.0
+fp_int_shared = 0.0
+imma_fp32_shared = false
+smem_bytes_per_sm_clk = 256.0
+tc_macs_per_sm_clk_s8 = 8192.0
+tc_macs_per_sm_clk_s4 = 8192.0
+tc_macs_per_sm_clk_fp4 = 16384.0
+
+[pipes.r5_bw_rtx]
+sm_num = 120
+confidence = "BOUNDED_PARETO"
+subcores_per_sm = 4
+max_warps_per_sm = 48
+mma_cyc = 16.0
+dp4a_cyc = 4.0
+imad_cyc = 2.0
+alu_cyc = 1.0
+fma_cyc = 1.0
+sfu_cyc = 8.0
+fp64_cyc = 64.0
+lsu_wf_cyc = 4.0
+bar_sync_cyc = 20.0
+issue_cyc = 1.0
+fp_int_shared = 1.0
+imma_fp32_shared = true
+smem_bytes_per_sm_clk = 128.0
+tc_macs_per_sm_clk_s8 = 1024.0
+tc_macs_per_sm_clk_s4 = 2048.0
+tc_macs_per_sm_clk_fp4 = 2048.0

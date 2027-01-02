@@ -1,0 +1,328 @@
+# Canonical SSoT for all 13 Intel Xe hardware rungs (Xe1 DG2, Xe-LPG, Xe-LPG+, Xe2, Xe3, Xe-HPC),
+# profile presets, target aliases, and GRF/SLM occupancy & spill predictor parameters.
+# Calibrated against live Intel IGC 26.44 `.ze_info` (`grf_count`, `eu_thread_count`, `simd_size`, `spill_size`).
+
+schema_version = 1
+default_profile = "all"
+fallback_arch = "acm-g10"
+disasm_probe_order = ["dg2", "bmg-g21", "lnl-m", "ptl-h", "pvc"]
+
+[predictor_defaults]
+wg_threads = 256
+simd_size = 16
+headroom_grfs = 16
+slm_align_bytes = 4096
+slm_pow2_min_tier = 4096
+slm_pow2_max_tier = 65536
+slm_cliff_ranges = [[8192, 12288], [16384, 24576]]
+slm_cliff_over_bytes = 32768
+
+[aliases]
+dg2 = "acm-g10"
+dg2-g10 = "acm-g10"
+dg2-g11 = "acm-g11"
+dg2-g12 = "acm-g12"
+xe1 = "acm-g10"
+mtl = "mtl-h"
+arl = "arl-h"
+lnl = "lnl-m"
+bmg = "bmg-g21"
+xe2 = "bmg-g21"
+ptl = "ptl-h"
+xe3 = "ptl-h"
+
+[profiles]
+all = ["acm-g10", "mtl-h", "arl-h", "lnl-m", "bmg-g21", "ptl-h"]
+dgpu = ["acm-g10", "acm-g11", "bmg-g21", "bmg-g31"]
+igpu = ["mtl-h", "arl-h", "lnl-m", "ptl-h"]
+full = [
+    "acm-g10",
+    "acm-g11",
+    "mtl-u",
+    "mtl-h",
+    "arl-s",
+    "arl-h",
+    "lnl-m",
+    "bmg-g21",
+    "bmg-g31",
+    "ptl-h",
+    "ptl-u",
+    "pvc",
+]
+
+[rungs.acm-g10]
+family = "xe1_hpg"
+form_factor = "dgpu"
+xves_per_xc = 16
+grf_bytes = 32
+total_grf_per_xve = 1024
+max_threads_per_xve = 8
+grf_tiers = [128, 256]
+default_grf = 128
+native_simd = 8
+xmx_lanes = 8
+slm_max_bytes = 131072
+l1_slm_bytes = 131072
+slm_pow2_rounding = true
+has_fp64 = false
+has_block2d = false
+has_vrt = false
+
+[rungs.acm-g11]
+family = "xe1_hpg"
+form_factor = "dgpu"
+xves_per_xc = 16
+grf_bytes = 32
+total_grf_per_xve = 1024
+max_threads_per_xve = 8
+grf_tiers = [128, 256]
+default_grf = 128
+native_simd = 8
+xmx_lanes = 8
+slm_max_bytes = 131072
+l1_slm_bytes = 131072
+slm_pow2_rounding = true
+has_fp64 = false
+has_block2d = false
+has_vrt = false
+
+[rungs.acm-g12]
+family = "xe1_hpg"
+form_factor = "dgpu"
+xves_per_xc = 16
+grf_bytes = 32
+total_grf_per_xve = 1024
+max_threads_per_xve = 8
+grf_tiers = [128, 256]
+default_grf = 128
+native_simd = 8
+xmx_lanes = 8
+slm_max_bytes = 131072
+l1_slm_bytes = 131072
+slm_pow2_rounding = true
+has_fp64 = false
+has_block2d = false
+has_vrt = false
+
+[rungs.mtl-u]
+family = "xe1_lpg"
+form_factor = "igpu"
+xves_per_xc = 16
+grf_bytes = 32
+total_grf_per_xve = 1024
+max_threads_per_xve = 8
+grf_tiers = [128, 256]
+default_grf = 128
+native_simd = 8
+xmx_lanes = 0
+slm_max_bytes = 131072
+l1_slm_bytes = 131072
+slm_pow2_rounding = true
+has_fp64 = true
+has_block2d = false
+has_vrt = false
+
+[rungs.mtl-h]
+family = "xe1_lpg"
+form_factor = "igpu"
+xves_per_xc = 16
+grf_bytes = 32
+total_grf_per_xve = 1024
+max_threads_per_xve = 8
+grf_tiers = [128, 256]
+default_grf = 128
+native_simd = 8
+xmx_lanes = 0
+slm_max_bytes = 131072
+l1_slm_bytes = 131072
+slm_pow2_rounding = true
+has_fp64 = true
+has_block2d = false
+has_vrt = false
+
+[rungs.arl-s]
+family = "xe1_lpg"
+form_factor = "igpu"
+xves_per_xc = 16
+grf_bytes = 32
+total_grf_per_xve = 1024
+max_threads_per_xve = 8
+grf_tiers = [128, 256]
+default_grf = 128
+native_simd = 8
+xmx_lanes = 0
+slm_max_bytes = 131072
+l1_slm_bytes = 131072
+slm_pow2_rounding = true
+has_fp64 = true
+has_block2d = false
+has_vrt = false
+
+[rungs.arl-h]
+family = "xe1_lpg_plus"
+form_factor = "igpu"
+xves_per_xc = 16
+grf_bytes = 32
+total_grf_per_xve = 1024
+max_threads_per_xve = 8
+grf_tiers = [128, 256]
+default_grf = 128
+native_simd = 8
+xmx_lanes = 8
+slm_max_bytes = 131072
+l1_slm_bytes = 131072
+slm_pow2_rounding = true
+has_fp64 = true
+has_block2d = false
+has_vrt = false
+
+[rungs.lnl-m]
+family = "xe2_lpg"
+form_factor = "igpu"
+xves_per_xc = 8
+grf_bytes = 64
+total_grf_per_xve = 1024
+max_threads_per_xve = 8
+grf_tiers = [128, 256]
+default_grf = 128
+native_simd = 16
+xmx_lanes = 16
+slm_max_bytes = 131072
+l1_slm_bytes = 196608
+slm_pow2_rounding = false
+has_fp64 = true
+has_block2d = true
+has_vrt = false
+
+[rungs.bmg-g21]
+family = "xe2_hpg"
+form_factor = "dgpu"
+xves_per_xc = 8
+grf_bytes = 64
+total_grf_per_xve = 1024
+max_threads_per_xve = 8
+grf_tiers = [128, 256]
+default_grf = 128
+native_simd = 16
+xmx_lanes = 16
+slm_max_bytes = 131072
+l1_slm_bytes = 262144
+slm_pow2_rounding = false
+has_fp64 = true
+has_block2d = true
+has_vrt = false
+
+[rungs.bmg-g31]
+family = "xe2_hpg"
+form_factor = "dgpu"
+xves_per_xc = 8
+grf_bytes = 64
+total_grf_per_xve = 1024
+max_threads_per_xve = 8
+grf_tiers = [128, 256]
+default_grf = 128
+native_simd = 16
+xmx_lanes = 16
+slm_max_bytes = 131072
+l1_slm_bytes = 262144
+slm_pow2_rounding = false
+has_fp64 = true
+has_block2d = true
+has_vrt = false
+
+[rungs.ptl-h]
+family = "xe3"
+form_factor = "igpu"
+xves_per_xc = 8
+grf_bytes = 64
+total_grf_per_xve = 1024
+max_threads_per_xve = 10
+grf_tiers = [32, 64, 96, 128, 160, 192, 256]
+default_grf = 96
+native_simd = 16
+xmx_lanes = 16
+slm_max_bytes = 131072
+l1_slm_bytes = 262144
+slm_pow2_rounding = false
+has_fp64 = true
+has_block2d = true
+has_vrt = true
+
+[rungs.ptl-u]
+family = "xe3"
+form_factor = "igpu"
+xves_per_xc = 8
+grf_bytes = 64
+total_grf_per_xve = 1024
+max_threads_per_xve = 10
+grf_tiers = [32, 64, 96, 128, 160, 192, 256]
+default_grf = 96
+native_simd = 16
+xmx_lanes = 16
+slm_max_bytes = 131072
+l1_slm_bytes = 262144
+slm_pow2_rounding = false
+has_fp64 = true
+has_block2d = true
+has_vrt = true
+
+[rungs.pvc]
+family = "xe_hpc"
+form_factor = "dc"
+xves_per_xc = 8
+grf_bytes = 64
+total_grf_per_xve = 1024
+max_threads_per_xve = 8
+grf_tiers = [128, 256]
+default_grf = 128
+native_simd = 16
+xmx_lanes = 16
+slm_max_bytes = 131072
+l1_slm_bytes = 524288
+slm_pow2_rounding = false
+has_fp64 = true
+has_block2d = true
+has_vrt = false
+
+# Known Intel Arc PCI device IDs (fallback when xpu-smi doesn't report BW/VRAM, linked to canonical rung arch)
+[pci_devices."0x56a0"]
+name = "Intel Arc A770"
+arch = "acm-g10"
+xe_cores = 32
+bw_gb_s = 560.0
+vram_gb = 16.0
+
+[pci_devices."0x56a1"]
+name = "Intel Arc A750"
+arch = "acm-g10"
+xe_cores = 28
+bw_gb_s = 512.0
+vram_gb = 8.0
+
+[pci_devices."0x56a2"]
+name = "Intel Arc A580"
+arch = "acm-g10"
+xe_cores = 24
+bw_gb_s = 512.0
+vram_gb = 8.0
+
+[pci_devices."0x56a5"]
+name = "Intel Arc A380"
+arch = "acm-g11"
+xe_cores = 8
+bw_gb_s = 186.0
+vram_gb = 6.0
+
+[pci_devices."0xe20b"]
+name = "Intel Arc B580"
+arch = "bmg-g21"
+xe_cores = 20
+bw_gb_s = 456.0
+vram_gb = 12.0
+
+[pci_devices."0xe20c"]
+name = "Intel Arc B570"
+arch = "bmg-g21"
+xe_cores = 18
+bw_gb_s = 380.0
+vram_gb = 10.0

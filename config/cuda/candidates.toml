@@ -1,0 +1,1119 @@
+# Canonical declarative SSoT for all codegen policy candidate presets
+# (tiles, threads, register caps, min_ctas, static SMEM formulas, barriers, and regime-basis triggers).
+# Consumed by `scripts/gpu_diag_lib/codegen_policy_parts/{candidates_imma,candidates_ops}.py`.
+
+[imma.imma_s4_defaults]
+bn = 128
+bk = 128
+threads = 256
+max_regs = 128
+min_ctas = 2
+default_group_m = 8
+wide_max_regs = 255
+wide_min_ctas = 1
+wide_keeper_bm = 128
+wide_keeper_wm = 2
+wide_keeper_wn = 4
+mid_bm = 64
+mid_wm = 1
+mid_wn = 8
+mid_quants = ["w4a4", "w2a4", "w158a4"]
+compact_bn = 64
+compact_wm = 2
+compact_wn = 4
+compact_tight_regs = 80
+compact_tight_ctas = 3
+compact_quants = ["w4a4", "w2a4", "w158a4", "w158a8_dual", "w4a4_keeper"]
+
+[[imma.imma_s4_sm75]]
+name = "imma_s4_sm75_8832_32x64_256t"
+engine = "imma_s4_sm75"
+out_epilogue = "plain"
+io_dtype = "fp32"
+anti_licm = false
+group_m = 1
+bm = 32
+bn = 64
+bk = 64
+stages = 1
+warps_m = 2
+warps_n = 4
+threads = 256
+max_regs = 64
+min_ctas = 2
+static_smem_bytes = 4608
+barriers = 2
+swizzle_shift = 0
+swizzle_mask = 0
+forbid_evict_first = true
+require_evict_first = false
+
+[[imma.dp4a_tiled_gemm]]
+name = "dp4a_tiled_64x64x32_256t"
+engine = "dp4a_tiled"
+out_epilogue = "plain"
+io_dtype = "fp32"
+anti_licm = false
+group_m = 1
+bm = 64
+bn = 64
+bk = 32
+stages = 1
+warps_m = 4
+warps_n = 2
+threads = 256
+max_regs = 64
+min_ctas = 2
+static_smem_bytes = 4096
+barriers = 2
+swizzle_shift = 2
+swizzle_mask = 0
+forbid_evict_first = false
+require_evict_first = false
+
+[[imma.dp4a_tiled_gemm]]
+name = "dp4a_tiled_32x64x32_256t_48r"
+engine = "dp4a_tiled"
+out_epilogue = "plain"
+io_dtype = "fp32"
+anti_licm = false
+group_m = 1
+bm = 32
+bn = 64
+bk = 32
+stages = 1
+warps_m = 4
+warps_n = 2
+threads = 256
+max_regs = 48
+min_ctas = 4
+static_smem_bytes = 3072
+barriers = 2
+swizzle_shift = 2
+swizzle_mask = 0
+forbid_evict_first = false
+require_evict_first = false
+
+[imma.planar_defaults]
+bk = 64
+stages = 2
+swizzle_shift = 1
+swizzle_mask = 3
+barriers = 2
+
+[imma.planar_sp_2to4_s8]
+w_row_bytes = 40
+presets = [
+    { name = "planar_sp_128x128_2x4_s2", bm = 128, bn = 128, warps_m = 2, warps_n = 4, threads = 256, max_regs = 128, min_ctas = 2, use_alt_gm = false },
+    { name = "planar_sp_128x128_2x4_s2_alt", bm = 128, bn = 128, warps_m = 2, warps_n = 4, threads = 256, max_regs = 128, min_ctas = 2, use_alt_gm = true },
+    { name = "planar_sp_64x128_2x4_s2", bm = 64, bn = 128, warps_m = 2, warps_n = 4, threads = 256, max_regs = 128, min_ctas = 2, use_alt_gm = false },
+    { name = "planar_sp_64x64_2x2_s2", bm = 64, bn = 64, warps_m = 2, warps_n = 2, threads = 128, max_regs = 128, min_ctas = 2, use_alt_gm = false },
+]
+
+[imma.planar_mxfp6_e2m3]
+w_row_bytes = 56
+lut2_extra_bytes = 256
+lut0_extra_bytes = 4
+presets = [
+    { name = "planar_mxfp6_128x64_swar", bm = 128, bn = 64, warps_m = 2, warps_n = 4, threads = 256, max_regs = 128, min_ctas = 2, lut_mode = 0 },
+    { name = "planar_mxfp6_64x64_swar", bm = 64, bn = 64, warps_m = 2, warps_n = 4, threads = 256, max_regs = 128, min_ctas = 2, lut_mode = 0 },
+    { name = "planar_mxfp6_128x64_lut64", bm = 128, bn = 64, warps_m = 2, warps_n = 4, threads = 256, max_regs = 128, min_ctas = 2, lut_mode = 2 },
+]
+
+[imma.planar_simple.mxint8_planar]
+w_row_bytes = 72
+presets = [
+    { name = "planar_mxint8_64x128_s2", bm = 64, bn = 128, warps_m = 2, warps_n = 4, threads = 256, max_regs = 128, min_ctas = 2 },
+    { name = "planar_mxint8_128x128_s2_1c", bm = 128, bn = 128, warps_m = 2, warps_n = 4, threads = 256, max_regs = 240, min_ctas = 1 },
+]
+
+[imma.planar_simple.q4_1_planar]
+w_row_bytes = 40
+presets = [
+    { name = "planar_q4_1_64x128_s2", bm = 64, bn = 128, warps_m = 2, warps_n = 4, threads = 256, max_regs = 128, min_ctas = 2 },
+    { name = "planar_q4_1_128x128_s2_1c", bm = 128, bn = 128, warps_m = 2, warps_n = 4, threads = 256, max_regs = 240, min_ctas = 1 },
+]
+
+[imma.planar_simple.q2_0_planar]
+w_row_bytes = 20
+presets = [
+    { name = "planar_q2_0_64x128_s2", bm = 64, bn = 128, warps_m = 2, warps_n = 4, threads = 256, max_regs = 128, min_ctas = 2 },
+    { name = "planar_q2_0_128x128_s2_1c", bm = 128, bn = 128, warps_m = 2, warps_n = 4, threads = 256, max_regs = 240, min_ctas = 1 },
+]
+
+[imma.planar_simple.nf4_planar]
+w_row_bytes = 36
+presets = [
+    { name = "planar_nf4_128x128_s2_1c", bm = 128, bn = 128, warps_m = 2, warps_n = 4, threads = 256, max_regs = 240, min_ctas = 1 },
+    { name = "planar_nf4_64x128_s2", bm = 64, bn = 128, warps_m = 2, warps_n = 4, threads = 256, max_regs = 128, min_ctas = 2 },
+]
+
+[imma.pareto_r9]
+int67_peel = { engine = "pareto_r9", out_epilogue = "plain", io_dtype = "i8_ue8m7", bm = 128, bn = 128, bk = 64, stages = 3, group_m = 4, warps_m = 4, warps_n = 2, threads = 256, max_regs = 240, min_ctas = 1, use_1arg_launch_bounds = true, swizzle_shift = 1, swizzle_mask = 3, static_smem_bytes = 0, dyn_smem_bytes = 56320, barriers = 2, forbid_evict_first = true, require_evict_first = false }
+w8_w4_ksplit = { engine = "pareto_r9", out_epilogue = "plain", io_dtype = "i8_ue8m7", bm = 64, bn = 128, bk = 64, stages = 1, group_m = 1, warps_m = 2, warps_n = 4, threads = 256, max_regs = 128, min_ctas = 2, swizzle_shift = 1, swizzle_mask = 3, static_smem_bytes = 19712, dyn_smem_bytes = 0, barriers = 3, forbid_evict_first = true, require_evict_first = false }
+leech24 = { engine = "pareto_r9", out_epilogue = "plain", io_dtype = "i8_ue8m7", bm = 32, bn = 128, bk = 96, stages = 1, group_m = 1, warps_m = 1, warps_n = 8, threads = 256, max_regs = 128, min_ctas = 2, swizzle_shift = 0, swizzle_mask = 7, static_smem_bytes = 15888, dyn_smem_bytes = 0, barriers = 2, forbid_evict_first = true, require_evict_first = false }
+e8_exl3 = { engine = "pareto_r9", out_epilogue = "plain", io_dtype = "i8_ue8m7", bm = 128, bn = 128, bk = 64, stages = 2, group_m = 1, warps_m = 1, warps_n = 8, threads = 256, max_regs = 128, min_ctas = 2, swizzle_shift = 1, swizzle_mask = 3, static_smem_bytes = 25600, dyn_smem_bytes = 0, barriers = 2, forbid_evict_first = true, require_evict_first = false }
+aqlm_vptq = { engine = "pareto_r9", out_epilogue = "plain", io_dtype = "i8_ue8m7", bm = 128, bn = 128, bk = 64, stages = 2, group_m = 1, warps_m = 1, warps_n = 8, threads = 256, max_regs = 128, min_ctas = 2, swizzle_shift = 1, swizzle_mask = 3, static_smem_bytes = 27648, dyn_smem_bytes = 0, barriers = 2, forbid_evict_first = true, require_evict_first = false }
+ik_trellis = { engine = "pareto_r9", out_epilogue = "plain", io_dtype = "i8_ue8m7", bm = 64, bn = 128, bk = 64, stages = 2, group_m = 1, warps_m = 1, warps_n = 8, threads = 256, max_regs = 128, min_ctas = 2, swizzle_shift = 1, swizzle_mask = 3, static_smem_bytes = 44032, dyn_smem_bytes = 0, barriers = 2, forbid_evict_first = true, require_evict_first = false }
+qtip_trellis = { engine = "pareto_r9", out_epilogue = "plain", io_dtype = "i8_ue8m7", bm = 128, bn = 128, bk = 64, stages = 2, group_m = 1, warps_m = 1, warps_n = 8, threads = 256, max_regs = 128, min_ctas = 2, swizzle_shift = 1, swizzle_mask = 3, static_smem_bytes = 16384, dyn_smem_bytes = 0, barriers = 2, forbid_evict_first = true, require_evict_first = false }
+
+[imma.pareto_r9_regime_alt]
+int67_peel = { engine = "pareto_r9", out_epilogue = "plain", io_dtype = "i8_ue8m7", bm = 64, bn = 128, bk = 64, stages = 2, group_m = 4, warps_m = 2, warps_n = 4, threads = 256, max_regs = 128, min_ctas = 2, use_1arg_launch_bounds = true, swizzle_shift = 1, swizzle_mask = 3, static_smem_bytes = 0, dyn_smem_bytes = 32768, barriers = 2, forbid_evict_first = true, require_evict_first = false }
+w8_w4_ksplit = { engine = "pareto_r9", out_epilogue = "plain", io_dtype = "i8_ue8m7", bm = 32, bn = 128, bk = 64, stages = 1, group_m = 1, warps_m = 1, warps_n = 4, threads = 256, max_regs = 80, min_ctas = 3, swizzle_shift = 1, swizzle_mask = 3, static_smem_bytes = 16128, dyn_smem_bytes = 0, barriers = 3, forbid_evict_first = true, require_evict_first = false }
+leech24 = { engine = "pareto_r9", out_epilogue = "plain", io_dtype = "i8_ue8m7", bm = 8, bn = 128, bk = 96, stages = 1, group_m = 1, warps_m = 1, warps_n = 4, threads = 128, max_regs = 64, min_ctas = 2, swizzle_shift = 0, swizzle_mask = 7, static_smem_bytes = 7440, dyn_smem_bytes = 0, barriers = 2, forbid_evict_first = true, require_evict_first = false }
+e8_exl3 = { engine = "pareto_r9", out_epilogue = "plain", io_dtype = "i8_ue8m7", bm = 16, bn = 128, bk = 64, stages = 2, group_m = 1, warps_m = 1, warps_n = 4, threads = 128, max_regs = 128, min_ctas = 4, swizzle_shift = 1, swizzle_mask = 3, static_smem_bytes = 13312, dyn_smem_bytes = 0, barriers = 2, forbid_evict_first = true, require_evict_first = false }
+aqlm_vptq = { engine = "pareto_r9", out_epilogue = "plain", io_dtype = "i8_ue8m7", bm = 16, bn = 128, bk = 128, stages = 2, group_m = 1, warps_m = 1, warps_n = 8, threads = 256, max_regs = 64, min_ctas = 4, swizzle_shift = 0, swizzle_mask = 7, static_smem_bytes = 12816, dyn_smem_bytes = 0, barriers = 2, forbid_evict_first = true, require_evict_first = false }
+ik_trellis = { engine = "pareto_r9", out_epilogue = "plain", io_dtype = "i8_ue8m7", bm = 16, bn = 128, bk = 32, stages = 2, group_m = 1, warps_m = 1, warps_n = 8, threads = 256, max_regs = 64, min_ctas = 4, swizzle_shift = 0, swizzle_mask = 7, static_smem_bytes = 21536, dyn_smem_bytes = 0, barriers = 2, forbid_evict_first = true, require_evict_first = false }
+qtip_trellis = { engine = "pareto_r9", out_epilogue = "plain", io_dtype = "i8_ue8m7", bm = 16, bn = 128, bk = 64, stages = 2, group_m = 1, warps_m = 1, warps_n = 8, threads = 256, max_regs = 64, min_ctas = 4, swizzle_shift = 1, swizzle_mask = 3, static_smem_bytes = 4096, dyn_smem_bytes = 0, barriers = 2, forbid_evict_first = true, require_evict_first = false }
+
+[imma.modern_specs.nvfp4_k16]
+engine = "modern_nvfp4_k16"
+tiled = true
+bm = 64
+bn = 64
+bk = 64
+warps_m = 2
+warps_n = 4
+threads = 256
+barriers = 2
+swizzle_shift = 0
+swizzle_mask = 0
+rc_list = [64, 80, 128]
+smem_kind = "row20"
+regime_alt_bm = 32
+regime_alt_rc = 64
+regime_add_128 = false
+
+[imma.modern_specs.nvfp4_2limb_f16]
+engine = "modern_nvfp4_2limb_f16"
+tiled = false
+bm = 8
+bn = 16
+bk = 16
+warps_m = 1
+warps_n = 8
+threads = 256
+barriers = 2
+swizzle_shift = 0
+swizzle_mask = 0
+rc_list = [64, 96, 128]
+smem_kind = "fixed_512"
+regime_alt_bm = 0
+regime_alt_rc = 0
+regime_add_128 = false
+
+[imma.modern_specs.nvfp4_macro128]
+engine = "modern_nvfp4_macro128"
+tiled = true
+bm = 32
+bn = 64
+bk = 128
+warps_m = 2
+warps_n = 4
+threads = 256
+barriers = 2
+swizzle_shift = 0
+swizzle_mask = 0
+rc_list = [80, 128]
+smem_kind = "row36"
+regime_alt_bm = 64
+regime_alt_rc = 128
+regime_add_128 = false
+
+[imma.modern_specs.nvfp4_qmma]
+engine = "modern_qmma"
+tiled = true
+bm = 128
+bn = 64
+bk = 64
+warps_m = 2
+warps_n = 4
+threads = 256
+barriers = 2
+swizzle_shift = 1
+swizzle_mask = 3
+rc_list = [80, 128]
+smem_kind = "nvfp4_qmma"
+regime_alt_bm = 64
+regime_alt_rc = 80
+regime_add_128 = false
+
+[imma.modern_specs.mxfp8]
+engine = "modern_qmma"
+tiled = true
+bm = 32
+bn = 64
+bk = 64
+warps_m = 2
+warps_n = 4
+threads = 256
+barriers = 2
+swizzle_shift = 0
+swizzle_mask = 0
+rc_list = [96, 128]
+smem_kind = "fp8_sum20"
+regime_alt_bm = 64
+regime_alt_rc = 128
+regime_add_128 = true
+
+[imma.modern_specs.fp8_e4m3_b128]
+engine = "modern_qmma"
+tiled = true
+bm = 32
+bn = 64
+bk = 64
+warps_m = 2
+warps_n = 4
+threads = 256
+barriers = 2
+swizzle_shift = 0
+swizzle_mask = 0
+rc_list = [96, 128]
+smem_kind = "fp8_sum20"
+regime_alt_bm = 64
+regime_alt_rc = 128
+regime_add_128 = true
+
+[imma.modern_specs.fp8_e5m2_b128]
+engine = "modern_qmma"
+tiled = true
+bm = 32
+bn = 64
+bk = 64
+warps_m = 2
+warps_n = 4
+threads = 256
+barriers = 2
+swizzle_shift = 0
+swizzle_mask = 0
+rc_list = [96, 128]
+smem_kind = "fp8_sum20"
+regime_alt_bm = 64
+regime_alt_rc = 128
+regime_add_128 = true
+
+[imma.gguf_defaults]
+engine = "gguf_imma"
+bk = 64
+stages = 2
+threads = 256
+barriers = 2
+swizzle_shift = 1
+swizzle_mask = 3
+default_rc_list = [80, 128]
+q3_k_rc_list = [128]
+wide_regime_quants = ["q4_k", "q5_k", "q6_k"]
+direct_stager_quants = ["iq4_nl", "iq4_xs", "tq1_0", "q1_0_g128"]
+compact_q3_bm = 64
+compact_q3_bn = 64
+compact_q3_tight_rc = 80
+compact_q3_default_rc = 128
+
+[imma.swapab_defaults]
+bn = 128
+bk = 64
+threads = 256
+max_regs = 128
+min_ctas = 2
+default_group_m = 8
+stages_order = [3, 2]
+compact_bn = 64
+compact_wm = 2
+compact_wn = 4
+compact_tight_regs = 80
+compact_tight_ctas = 3
+compact_quants = ["int8", "int8_g64", "int4_g128", "lut16", "vq2d_dup8", "sym64_16b", "mxfp4_s3", "fq5", "trellis_2b"]
+wide_fq5 = { max_regs = 240, min_ctas = 1 }
+wide_int4_large = { bm = 128, bn = 128, warps_m = 2, warps_n = 4, max_regs = 255, min_ctas = 1 }
+wide_int4_mid = { max_regs = 255, min_ctas = 1 }
+wide_trellis_2b = { max_regs = 255, min_ctas = 1 }
+int8_tight80 = { max_regs = 80, min_ctas = 3 }
+
+[[imma.mxfp4_swapab]]
+name = "mxfp4_swapab_64x128x128_1x4_s2_128t"
+engine = "mxfp4_swapab"
+out_epilogue = "plain"
+group_m = 8
+bm = 64
+bn = 128
+bk = 128
+stages = 2
+warps_m = 1
+warps_n = 4
+threads = 128
+max_regs = 255
+min_ctas = 2
+exact_min_ctas = true
+swizzle_shift = 0
+swizzle_mask = 7
+static_smem_bytes = 38912
+barriers = 2
+forbid_evict_first = true
+require_evict_first = false
+
+[[imma.mxfp4_swapab]]
+name = "mxfp4_swapab_64x64x128_1x4_s2_128t_168r"
+engine = "mxfp4_swapab"
+out_epilogue = "plain"
+group_m = 8
+bm = 64
+bn = 64
+bk = 128
+stages = 2
+warps_m = 1
+warps_n = 4
+threads = 128
+max_regs = 168
+min_ctas = 3
+exact_min_ctas = true
+swizzle_shift = 0
+swizzle_mask = 7
+static_smem_bytes = 28672
+barriers = 2
+forbid_evict_first = true
+require_evict_first = false
+
+[[imma.mxfp4_swapab]]
+name = "mxfp4_swapab_64x128x128_2x4_s2_256t_128r"
+engine = "mxfp4_swapab"
+out_epilogue = "plain"
+group_m = 8
+bm = 64
+bn = 128
+bk = 128
+stages = 2
+warps_m = 2
+warps_n = 4
+threads = 256
+max_regs = 128
+min_ctas = 2
+exact_min_ctas = true
+swizzle_shift = 0
+swizzle_mask = 7
+static_smem_bytes = 38912
+barriers = 2
+forbid_evict_first = true
+require_evict_first = false
+
+[[imma.mxfp4_swapab]]
+name = "mxfp4_swapab_64x64x128_2x4_s2_256t_80r"
+engine = "mxfp4_swapab"
+out_epilogue = "plain"
+group_m = 8
+bm = 64
+bn = 64
+bk = 128
+stages = 2
+warps_m = 2
+warps_n = 4
+threads = 256
+max_regs = 80
+min_ctas = 3
+swizzle_shift = 0
+swizzle_mask = 7
+static_smem_bytes = 28672
+barriers = 2
+forbid_evict_first = true
+require_evict_first = false
+
+[[imma.classic_sm80]]
+name = "imma_128x128x64_s3_256t"
+engine = "classic"
+out_epilogue = "plain"
+group_m = 8
+bm = 128
+bn = 128
+bk = 64
+stages = 3
+warps_m = 2
+warps_n = 4
+threads = 256
+max_regs = 128
+min_ctas = 2
+
+[[imma.classic_sm80]]
+name = "imma_128x128x64_s2_256t"
+engine = "classic"
+out_epilogue = "plain"
+group_m = 8
+bm = 128
+bn = 128
+bk = 64
+stages = 2
+warps_m = 2
+warps_n = 4
+threads = 256
+max_regs = 128
+min_ctas = 2
+
+[[imma.classic_sm80]]
+name = "imma_64x64x64_s3_256t"
+engine = "classic"
+out_epilogue = "plain"
+bm = 64
+bn = 64
+bk = 64
+stages = 3
+warps_m = 4
+warps_n = 2
+threads = 256
+max_regs = 128
+min_ctas = 2
+
+[[imma.classic_sm80]]
+name = "imma_64x64x64_s2_256t_lean"
+engine = "classic"
+out_epilogue = "plain"
+bm = 64
+bn = 64
+bk = 64
+stages = 2
+warps_m = 4
+warps_n = 2
+threads = 256
+max_regs = 80
+min_ctas = 3
+
+[[imma.classic_sm80]]
+name = "imma_64x64x64_s3_128t"
+engine = "classic"
+out_epilogue = "plain"
+bm = 64
+bn = 64
+bk = 64
+stages = 3
+warps_m = 2
+warps_n = 2
+threads = 128
+max_regs = 128
+min_ctas = 4
+
+[[imma.classic_sm80]]
+name = "imma_128x64x64_s2_256t"
+engine = "classic"
+out_epilogue = "plain"
+bm = 128
+bn = 64
+bk = 64
+stages = 2
+warps_m = 4
+warps_n = 2
+threads = 256
+max_regs = 128
+min_ctas = 2
+
+[[imma.classic_sm80]]
+name = "imma_128x128x64_s2_256t_wide"
+engine = "classic"
+out_epilogue = "plain"
+bm = 128
+bn = 128
+bk = 64
+stages = 2
+warps_m = 4
+warps_n = 2
+threads = 256
+max_regs = 240
+min_ctas = 1
+
+[[imma.classic_sm75]]
+name = "imma75_64x64x32_s2_128t"
+engine = "classic"
+out_epilogue = "plain"
+bm = 64
+bn = 64
+bk = 32
+stages = 2
+warps_m = 2
+warps_n = 2
+threads = 128
+max_regs = 80
+min_ctas = 2
+
+[[imma.classic_sm75]]
+name = "imma75_64x32x32_s2_128t"
+engine = "classic"
+out_epilogue = "plain"
+bm = 64
+bn = 32
+bk = 32
+stages = 2
+warps_m = 2
+warps_n = 2
+threads = 128
+max_regs = 80
+min_ctas = 2
+
+[[imma.classic_sm75]]
+name = "imma75_32x32x32_s2_128t"
+engine = "classic"
+out_epilogue = "plain"
+bm = 32
+bn = 32
+bk = 32
+stages = 2
+warps_m = 2
+warps_n = 2
+threads = 128
+max_regs = 64
+min_ctas = 2
+
+# ==============================================================================
+# Non-IMMA ops candidate presets (19 ops)
+# ==============================================================================
+
+[non_imma.gemv]
+ext_user = [
+    { name = "ext_gemv_user_r1", rows_per_warp = 1, max_regs = 64, min_ctas = 2 },
+    { name = "ext_gemv_user_r2", rows_per_warp = 2, max_regs = 64, min_ctas = 2 },
+]
+ext_default = [
+    { name = "ext_gemv_256t_8w1r", threads = 256, rows_per_warp = 1, max_regs = 64, min_ctas = 2 },
+    { name = "ext_gemv_256t_8w2r", threads = 256, rows_per_warp = 2, max_regs = 64, min_ctas = 2 },
+    { name = "ext_gemv_128t_4w2r", threads = 128, rows_per_warp = 2, max_regs = 64, min_ctas = 3 },
+]
+user = [
+    { name = "user_rows2", rows_per_warp = 2, max_regs = 64, min_ctas = 2, phase2_rows = 1, gguf_regs = 80 },
+    { name = "user_rows1", rows_per_warp = 1, max_regs = 64, min_ctas = 2 },
+    { name = "user_lowreg", rows_per_warp = 1, max_regs = 48, min_ctas = 3 },
+]
+phase2 = [
+    { name = "mod_gemv_128t_4w", threads = 128, rows_per_warp = 1, use_def_regs = true, min_ctas = 3 },
+    { name = "mod_gemv_256t_8w", threads = 256, rows_per_warp = 1, use_def_regs = true, min_ctas = 2 },
+    { name = "mod_gemv_128t_96r", threads = 128, rows_per_warp = 1, max_regs = 96, min_ctas = 2 },
+]
+int8_g64_user = [
+    { name = "streaming_g64_user_r8", rows_per_warp = 8, max_regs = 64, min_ctas = 2 },
+    { name = "streaming_g64_user_lean", rows_per_warp = 8, max_regs = 48, min_ctas = 3 },
+]
+int8_g64_default = [
+    { name = "streaming_g64_r8_128t", threads = 128, rows_per_warp = 8, max_regs = 64, min_ctas = 3 },
+    { name = "streaming_g64_r8_256t", threads = 256, rows_per_warp = 8, max_regs = 64, min_ctas = 2 },
+    { name = "streaming_g64_r8_128t_lean", threads = 128, rows_per_warp = 8, max_regs = 48, min_ctas = 4 },
+]
+trellis = [
+    { name = "trellis_128t_4w", threads = 128, rows_per_warp = 4, max_regs = 64, min_ctas = 4 },
+    { name = "trellis_256t_8w", threads = 256, rows_per_warp = 2, max_regs = 64, min_ctas = 2 },
+    { name = "trellis_128t_lean", threads = 128, rows_per_warp = 4, max_regs = 48, min_ctas = 6 },
+]
+sm61 = [
+    { name = "streaming_r4_128t", threads = 128, rows_per_warp = 4, max_regs = 64, min_ctas = 3 },
+    { name = "streaming_r2_128t", threads = 128, rows_per_warp = 2, max_regs = 64, min_ctas = 3 },
+    { name = "streaming_r1_128t_lean", threads = 128, rows_per_warp = 1, max_regs = 48, min_ctas = 4 },
+]
+default = [
+    { name = "streaming_r2_128t", threads = 128, rows_per_warp = 2, max_regs = 64, min_ctas = 3 },
+    { name = "streaming_r1_256t", threads = 256, rows_per_warp = 1, max_regs = 64, min_ctas = 2 },
+    { name = "streaming_r1_128t_lean", threads = 128, rows_per_warp = 1, max_regs = 48, min_ctas = 4 },
+]
+cta128_mxfp4_prmt = [
+    { name = "cta128_r4_512t", threads = 512, rows_per_warp = 4, max_regs = 64, min_ctas = 2 },
+]
+cta128_i8_hi_occ = [
+    { name = "cta128_r4_512t", threads = 512, rows_per_warp = 4, max_regs = 64, min_ctas = 2 },
+    { name = "cta128_r4_256t", threads = 256, rows_per_warp = 4, max_regs = 64, min_ctas = 4 },
+    { name = "cta128_r4_128t", threads = 128, rows_per_warp = 4, max_regs = 64, min_ctas = 6 },
+]
+trellis_quants = ["trellis_2b", "trellis_4b", "trellis_8b_pair"]
+
+[non_imma.gemv.smem_barriers]
+vq2d_dup4 = { base = 2048, per_warp = 0, barriers = 1 }
+sym64_12b = { base = 256, per_warp = 0, barriers = 1 }
+sym64_16b = { base = 4096, per_warp = 0, barriers = 1 }
+trellis_2b = { base = 4, per_warp = 64, barriers = 1 }
+trellis_4b = { base = 4, per_warp = 64, barriers = 1 }
+trellis_8b_pair = { base = 0, per_warp = 128, barriers = 1 }
+lut16 = { base = 4, per_warp = 0, barriers = 0 }
+mxfp4_s3 = { base = 4, per_warp = 0, barriers = 0 }
+exl3_fp32 = { base = 2048, per_warp = 4, barriers = 2 }
+int4_g128_i8 = { base = 512, per_warp = 0, barriers = 1 }
+default = { base = 0, per_warp = 0, barriers = 0 }
+
+[non_imma.repack]
+flat_k16b = [
+    { name = "repack_flat_256t", threads = 256, max_regs = 64, min_ctas = 4, static_smem_bytes = 4352, barriers = 1 },
+    { name = "repack_flat_256t_128r", threads = 256, max_regs = 128, min_ctas = 2, static_smem_bytes = 4352, barriers = 1 },
+]
+q8_inplace_xpose = [
+    { name = "repack_xpose_256t", threads = 256, max_regs = 64, min_ctas = 4, static_smem_bytes = 2048, barriers = 1 },
+    { name = "repack_xpose_256t_128r", threads = 256, max_regs = 128, min_ctas = 2, static_smem_bytes = 2048, barriers = 1 },
+]
+ext = [
+    { name = "repack_ext_256t", threads = 256, max_regs = 64, min_ctas = 2, static_smem_bytes = 0, barriers = 0 },
+    { name = "repack_ext_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 0 },
+]
+default = [
+    { name = "repack_128t_4w", threads = 128, max_regs = 64, min_ctas = 3, static_smem_bytes = 0, barriers = 0 },
+    { name = "repack_256t_8w", threads = 256, max_regs = 64, min_ctas = 2, static_smem_bytes = 0, barriers = 0 },
+]
+
+[non_imma.rung_isa]
+hmma_884 = [
+    { name = "r0_hmma884_256t", threads = 256, max_regs = 128, min_ctas = 2, static_smem_bytes = 10240, barriers = 1 },
+    { name = "r0_hmma884_256t_80r", threads = 256, max_regs = 80, min_ctas = 3, static_smem_bytes = 10240, barriers = 1 },
+]
+wgmma_fp8_ws = [
+    { name = "r3_wgmma_ws_256t", threads = 256, max_regs = 240, min_ctas = 1, static_smem_bytes = 8224, barriers = 1 },
+    { name = "r3_wgmma_ws_256t_128r", threads = 256, max_regs = 128, min_ctas = 2, static_smem_bytes = 8224, barriers = 1 },
+]
+wgmma_s8_tma = [
+    { name = "r3_wgmma_ws_256t", threads = 256, max_regs = 240, min_ctas = 1, static_smem_bytes = 8224, barriers = 1 },
+    { name = "r3_wgmma_ws_256t_128r", threads = 256, max_regs = 128, min_ctas = 2, static_smem_bytes = 8224, barriers = 1 },
+]
+tcgen05_utcimma = [
+    { name = "r4_tcgen05_128t", threads = 128, max_regs = 128, min_ctas = 4, static_smem_bytes = 48, barriers = 2 },
+    { name = "r4_tcgen05_128t_240r", threads = 128, max_regs = 240, min_ctas = 2, static_smem_bytes = 48, barriers = 2 },
+]
+tcgen05_utcomma_fp4 = [
+    { name = "r4_tcgen05_128t", threads = 128, max_regs = 128, min_ctas = 4, static_smem_bytes = 48, barriers = 2 },
+    { name = "r4_tcgen05_128t_240r", threads = 128, max_regs = 240, min_ctas = 2, static_smem_bytes = 48, barriers = 2 },
+]
+tcgen05_s8_tma = [
+    { name = "r4_tcgen05_s8_128t", threads = 128, max_regs = 128, min_ctas = 4, static_smem_bytes = 8240, barriers = 2 },
+    { name = "r4_tcgen05_s8_128t_240r", threads = 128, max_regs = 240, min_ctas = 2, static_smem_bytes = 8240, barriers = 2 },
+]
+omma_sf_nvfp4 = [
+    { name = "r5_ommasf_32t_168r", threads = 32, max_regs = 168, min_ctas = 12, static_smem_bytes = 1024, barriers = 2 },
+    { name = "r5_ommasf_32t_255r", threads = 32, max_regs = 255, min_ctas = 8, static_smem_bytes = 1024, barriers = 2 },
+]
+omma_sf_mxfp4 = [
+    { name = "r5_ommasf_32t_168r", threads = 32, max_regs = 168, min_ctas = 12, static_smem_bytes = 1024, barriers = 2 },
+    { name = "r5_ommasf_32t_255r", threads = 32, max_regs = 255, min_ctas = 8, static_smem_bytes = 1024, barriers = 2 },
+]
+dp4a_4row = [
+    { name = "r0_dp4a_128t_4w", threads = 128, max_regs = 64, min_ctas = 3, static_smem_bytes = 0, barriers = 0 },
+    { name = "r0_dp4a_256t_8w", threads = 256, max_regs = 64, min_ctas = 2, static_smem_bytes = 0, barriers = 0 },
+]
+transposed_imma_s8 = [
+    { name = "r5_timma_32x64_256t", threads = 256, max_regs = 80, min_ctas = 3, static_smem_bytes = 6144, barriers = 2 },
+    { name = "r5_timma_32x64_256t_128r", threads = 256, max_regs = 128, min_ctas = 2, static_smem_bytes = 6144, barriers = 2 },
+]
+default = [
+    { name = "rung_tiled_32x64_256t", threads = 256, max_regs = 64, min_ctas = 4, static_smem_bytes = 3072, barriers = 2 },
+    { name = "rung_tiled_32x64_256t_80r", threads = 256, max_regs = 80, min_ctas = 3, static_smem_bytes = 3072, barriers = 2 },
+    { name = "rung_tiled_32x64_256t_128r", threads = 256, max_regs = 128, min_ctas = 2, static_smem_bytes = 3072, barriers = 2 },
+]
+
+[non_imma.attn_prefill]
+dp4a_flash_prefill = [
+    { suffix = "128t", threads = 128, max_regs = 64, min_ctas = 3, barriers = 2 },
+    { suffix = "256t", threads = 256, max_regs = 64, min_ctas = 2, barriers = 2 },
+    { suffix = "128t_80r", threads = 128, max_regs = 80, min_ctas = 3, barriers = 2 },
+]
+bidir = [
+    { suffix = "128t", threads = 128, regs_hi = 240, regs_lo = 128, ctas_hi = 1, ctas_lo = 2, barriers = 2 },
+    { suffix = "128t_alt", threads = 128, regs_hi = 168, regs_lo = 80, ctas_hi = 2, ctas_lo = 3, barriers = 2 },
+]
+bidir_legacy = [
+    { suffix = "128t", threads = 128, regs_hi = 240, regs_lo = 128, ctas_hi = 1, ctas_lo = 2, barriers = 2 },
+    { suffix = "256t", threads = 256, regs_hi = 240, regs_lo = 128, ctas_hi = 1, ctas_lo = 1, barriers = 2 },
+]
+flash_d64_topk = [
+    { suffix = "128t_kv64", threads = 128, max_regs = 240, min_ctas = 2, tile_kv = 64, static_smem_bytes = 17408, barriers = 2 },
+    { suffix = "128t_kv32", threads = 128, max_regs = 128, min_ctas = 4, tile_kv = 32, static_smem_bytes = 8704, barriers = 2 },
+    { suffix = "256t_kv64", threads = 256, max_regs = 240, min_ctas = 1, tile_kv = 64, static_smem_bytes = 17408, barriers = 2 },
+]
+flash_primary = { suffix = "128t", threads = 128, regs_hi = 240, regs_lo = 128, ctas_hi = 1, ctas_lo = 2, barriers = 2 }
+flash_alt_ge128 = { suffix = "256t_240r", threads = 256, max_regs = 240, min_ctas = 1, barriers = 2 }
+flash_alt_lt128 = { suffix = "128t_255r", threads = 128, max_regs = 255, min_ctas = 1, barriers = 2 }
+flash_alt_quants = ["flash_i8", "mla_i8", "swa_i8"]
+
+[non_imma.attn_verify]
+imma_verify = [
+    { suffix = "128t", threads = 128, regs_le256 = 128, regs_gt256 = 240, ctas_le256 = 2, ctas_gt256 = 1, static_smem_bytes = 3840, barriers = 4 },
+    { suffix = "128t_alt", threads = 128, regs_le256 = 80, regs_gt256 = 168, ctas_le256 = 3, ctas_gt256 = 2, static_smem_bytes = 3840, barriers = 4 },
+    { suffix = "128t_168r", threads = 128, regs_le256 = 168, regs_gt256 = 255, ctas_le256 = 2, ctas_gt256 = 1, static_smem_bytes = 3840, barriers = 4 },
+]
+parity_primary = { suffix = "256t", threads = 256, regs_le256 = 128, regs_gt256 = 240, ctas_le256 = 2, ctas_gt256 = 1, static_smem_bytes = 18432, barriers = 4 }
+parity_le128_extras = [
+    { suffix = "256t_255r", threads = 256, max_regs = 255, min_ctas = 1, static_smem_bytes = 18432, barriers = 4 },
+    { suffix = "128t_128r", threads = 128, max_regs = 128, min_ctas = 4, static_smem_bytes = 5888, barriers = 1 },
+    { suffix = "128t_80r", threads = 128, max_regs = 80, min_ctas = 6, static_smem_bytes = 5888, barriers = 1 },
+]
+mla_swa = [
+    { suffix = "", mla_regs = 128, other_regs = 96, min_ctas = 2, static_smem_bytes = 768, barriers = 2 },
+    { suffix = "_lean", mla_regs = 80, other_regs = 64, min_ctas = 3, static_smem_bytes = 768, barriers = 2 },
+]
+mla_imma = [
+    { suffix = "", threads = 256, max_regs = 255, min_ctas = 1, exact_min_ctas = true, static_smem_bytes = 7808, dyn_smem_bytes = 92160, barriers = 5 },
+    { suffix = "_m16_2cta", threads = 128, max_regs = 255, min_ctas = 2, exact_min_ctas = true, static_smem_bytes = 2624, dyn_smem_bytes = 46080, barriers = 5 },
+]
+retrieve_2stage = [
+    { name = "retrieve_2stage_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 9356, barriers = 3 },
+    { name = "retrieve_2stage_256t_64r", threads = 256, max_regs = 64, min_ctas = 2, static_smem_bytes = 9356, barriers = 3 },
+    { name = "retrieve_2stage_128t_80r", threads = 128, max_regs = 80, min_ctas = 3, static_smem_bytes = 9356, barriers = 3 },
+]
+dsa_indexer = [
+    { name = "dsa_idx_128t", threads = 128, max_regs = 64, min_ctas = 4, page_tokens = 64, static_smem_bytes = 256, barriers = 2 },
+    { name = "dsa_idx_256t", threads = 256, max_regs = 64, min_ctas = 2, page_tokens = 64, static_smem_bytes = 256, barriers = 2 },
+    { name = "dsa_idx_128t_80r", threads = 128, max_regs = 80, min_ctas = 3, page_tokens = 64, static_smem_bytes = 256, barriers = 2 },
+]
+dsa_indexer_imma = [
+    { name = "dsa_idx_imma_128t_bk128", threads = 128, max_regs = 128, min_ctas = 3, page_tokens = 128, static_smem_bytes = 21760, barriers = 2 },
+    { name = "dsa_idx_imma_256t_bk128", threads = 256, max_regs = 128, min_ctas = 2, page_tokens = 128, static_smem_bytes = 38144, barriers = 2 },
+    { name = "dsa_idx_imma_128t_bk64", threads = 128, max_regs = 96, min_ctas = 4, page_tokens = 64, static_smem_bytes = 11520, barriers = 2 },
+]
+q8_verify = [
+    { name = "verify_q8_128t", threads = 128, max_regs = 64, min_ctas = 8, static_smem_bytes = 0, barriers = 0 },
+    { name = "verify_q8_256t", threads = 256, max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 0 },
+]
+default = [
+    { name = "verify_k5v5_128t", threads = 128, max_regs = 128, min_ctas = 4, static_smem_bytes = 0, barriers = 0 },
+    { name = "verify_k5v5_256t", threads = 256, max_regs = 128, min_ctas = 2, static_smem_bytes = 0, barriers = 0 },
+]
+
+[non_imma.gdn_ssm]
+wy_chunk = [
+    { name = "gdn_wy_64t", threads = 64, max_regs = 64, min_ctas = 4, static_smem_bytes = 2048, barriers = 1 },
+    { name = "gdn_wy_128t_64r", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 2048, barriers = 1 },
+]
+wy_chunk_ozaki2 = [
+    { name = "gdn_wy_oz2_64t", threads = 64, max_regs = 64, min_ctas = 4, static_smem_bytes = 3200, barriers = 2 },
+    { name = "gdn_wy_oz2_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 3200, barriers = 2 },
+]
+mamba2_ssd_chunk_scan = [
+    { name = "mamba2_ssd_128t", threads = 128, max_regs = 64, min_ctas = 4, dk_group = 1, slots_per_thr = 4, static_smem_bytes = 0, barriers = 0 },
+    { name = "mamba2_ssd_256t", threads = 256, max_regs = 64, min_ctas = 2, dk_group = 1, slots_per_thr = 4, static_smem_bytes = 0, barriers = 0 },
+    { name = "mamba2_ssd_64t", threads = 64, max_regs = 64, min_ctas = 6, dk_group = 1, slots_per_thr = 4, static_smem_bytes = 0, barriers = 0 },
+]
+kda_decode = [
+    { name = "kda_dec_64t", threads = 64, max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 0 },
+    { name = "kda_dec_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 0 },
+    { name = "kda_dec_256t", threads = 256, max_regs = 64, min_ctas = 2, static_smem_bytes = 0, barriers = 0 },
+]
+deferred_rollback_le64 = { dk_group = 1, slots_per_thr = 64, max_regs = 128, min_ctas = 2, use_gdn_th = true }
+deferred_rollback_le128_sm100 = { dk_group = 8, slots_per_thr = 16, max_regs = 160, min_ctas = 1, threads = 64 }
+deferred_rollback_le128_default = { dk_group = 8, slots_per_thr = 16, max_regs = 80, min_ctas = 3, threads = 64 }
+deferred_rollback_gt128 = { dk_group = 8, slots_per_thr = 32, max_regs = 160, min_ctas = 1, threads = 64 }
+delta_decode_default = { max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 0 }
+delta_decode_extras = [
+    { name = "gdn_dec_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 0 },
+    { name = "gdn_dec_256t", threads = 256, max_regs = 64, min_ctas = 2, static_smem_bytes = 0, barriers = 0 },
+]
+
+[non_imma.moe_gemm]
+router_plan_last_cta = [
+    { name = "moe_rplan_128t", threads = 128, max_regs = 80, min_ctas = 3, use_imma = 0, static_smem_bytes = 16, barriers = 1 },
+    { name = "moe_rplan_32t_64r", threads = 32, max_regs = 64, min_ctas = 8, use_imma = 0, static_smem_bytes = 16, barriers = 1 },
+    { name = "moe_rplan_64t_64r", threads = 64, max_regs = 64, min_ctas = 6, use_imma = 0, static_smem_bytes = 16, barriers = 1 },
+]
+bucket_slots = [
+    { name = "moe_bkt_32t", threads = 32, max_regs = 64, min_ctas = 8, use_imma = 0, static_smem_bytes = 0, barriers = 0 },
+    { name = "moe_bkt_64t", threads = 64, max_regs = 64, min_ctas = 6, use_imma = 0, static_smem_bytes = 0, barriers = 0 },
+]
+gather_basis_quant = [
+    { name = "moe_gath_128t", threads = 128, max_regs = 64, min_ctas = 4, use_imma = 0, static_smem_bytes = 68, barriers = 3 },
+    { name = "moe_gath_256t", threads = 256, max_regs = 64, min_ctas = 2, use_imma = 0, static_smem_bytes = 68, barriers = 3 },
+]
+scatter_weighted = [
+    { name = "moe_scat_128t", threads = 128, max_regs = 64, min_ctas = 4, use_imma = 0, static_smem_bytes = 0, barriers = 0 },
+    { name = "moe_scat_256t", threads = 256, max_regs = 64, min_ctas = 2, use_imma = 0, static_smem_bytes = 0, barriers = 0 },
+]
+moe_vram_ring_stream = [
+    { name = "moe_vram_ring_128t", threads = 128, max_regs = 64, min_ctas = 3, use_imma = 0, static_smem_bytes = 8844, barriers = 1 },
+    { name = "moe_vram_ring_256t", threads = 256, max_regs = 64, min_ctas = 2, use_imma = 0, static_smem_bytes = 8844, barriers = 1 },
+    { name = "moe_vram_ring_64t_80r", threads = 64, max_regs = 80, min_ctas = 4, use_imma = 0, static_smem_bytes = 8844, barriers = 1 },
+]
+resident_grouped_sm80 = [
+    { name = "moe_imma_128t", threads = 128, max_regs = 80, min_ctas = 3, use_imma = 1, static_smem_bytes = 14468, barriers = 4 },
+    { name = "moe_imma_128t_128r", threads = 128, max_regs = 128, min_ctas = 2, use_imma = 1, static_smem_bytes = 14468, barriers = 4 },
+    { name = "moe_imma_128t_64r", threads = 128, max_regs = 64, min_ctas = 4, use_imma = 1, static_smem_bytes = 14468, barriers = 4 },
+    { name = "moe_imma_128t_255r", threads = 128, max_regs = 255, min_ctas = 1, use_imma = 1, static_smem_bytes = 14468, barriers = 4 },
+]
+default = [
+    { name = "moe_dp4a_128t", threads = 128, max_regs = 64, min_ctas = 3, use_imma = 0, static_smem_bytes = 0, barriers = 0 },
+    { name = "moe_dp4a_256t", threads = 256, max_regs = 64, min_ctas = 2, use_imma = 0, static_smem_bytes = 0, barriers = 0 },
+    { name = "moe_dp4a_64t_80r", threads = 64, max_regs = 80, min_ctas = 4, use_imma = 0, static_smem_bytes = 0, barriers = 0 },
+]
+
+[non_imma.train_bwd]
+ozaki2_crt_gemm = [
+    { name = "oz2_crt_128t", threads = 128, max_regs = 128, min_ctas = 2, static_smem_bytes = 6144, barriers = 2 },
+    { name = "oz2_crt_128t_168r", threads = 128, max_regs = 168, min_ctas = 2, static_smem_bytes = 6144, barriers = 2 },
+]
+ozaki3_gemm = [
+    { name = "oz3_128t", threads = 128, max_regs = 128, min_ctas = 2, static_smem_bytes = 6192, barriers = 2 },
+    { name = "oz3_128t_168r", threads = 128, max_regs = 168, min_ctas = 2, static_smem_bytes = 6192, barriers = 2 },
+]
+fp8_bwd_2lvl = [
+    { name = "fp8bwd_32x64_256t", threads = 256, max_regs = 64, min_ctas = 4, static_smem_bytes = 3072, barriers = 2 },
+    { name = "fp8bwd_32x64_256t_80r", threads = 256, max_regs = 80, min_ctas = 3, static_smem_bytes = 3072, barriers = 2 },
+]
+cross_entropy_bwd = [
+    { name = "ce_bwd_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 16400, barriers = 2 },
+    { name = "ce_bwd_256t", threads = 256, max_regs = 64, min_ctas = 2, static_smem_bytes = 16400, barriers = 2 },
+]
+flash_attn_bwd = [
+    { name = "fa2_oz2_bwd_256t_128r", threads = 256, max_regs = 128, min_ctas = 2, static_smem_bytes = 37192, barriers = 5 },
+    { name = "fa2_oz2_bwd_128t_255r", threads = 128, max_regs = 255, min_ctas = 2, static_smem_bytes = 26920, barriers = 5 },
+    { name = "fa2_oz2_bwd_256t_255r", threads = 256, max_regs = 255, min_ctas = 1, static_smem_bytes = 37192, barriers = 5 },
+]
+gdn_bwd = [
+    { name = "gdn_oz2_bwd_128t", threads = 128, max_regs = 128, min_ctas = 2, static_smem_bytes = 6424, barriers = 4 },
+    { name = "gdn_oz2_bwd_128t_168r", threads = 128, max_regs = 168, min_ctas = 2, static_smem_bytes = 6424, barriers = 4 },
+]
+lora_fused_gemm = [
+    { name = "lora_imma_128t", threads = 128, max_regs = 128, min_ctas = 2, static_smem_bytes = 2576, barriers = 4 },
+    { name = "lora_imma_128t_80r", threads = 128, max_regs = 80, min_ctas = 3, static_smem_bytes = 2576, barriers = 4 },
+    { name = "lora_imma_128t_168r", threads = 128, max_regs = 168, min_ctas = 2, static_smem_bytes = 2576, barriers = 4 },
+]
+trit5_bwd_dx = [
+    { name = "trit5_bwd_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 512, barriers = 0 },
+    { name = "trit5_bwd_256t", threads = 256, max_regs = 64, min_ctas = 2, static_smem_bytes = 512, barriers = 0 },
+]
+conv1d_bwd = [
+    { name = "conv1d_bwd_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 32, barriers = 2 },
+    { name = "conv1d_bwd_256t", threads = 256, max_regs = 64, min_ctas = 2, static_smem_bytes = 32, barriers = 2 },
+]
+default = [
+    { name = "train_bwd_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 0 },
+    { name = "train_bwd_256t", threads = 256, max_regs = 64, min_ctas = 2, static_smem_bytes = 0, barriers = 0 },
+]
+
+[non_imma.train_opt]
+grad_norm_clip = [
+    { name = "opt_gnc_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 256, barriers = 1 },
+    { name = "opt_gnc_256t", threads = 256, max_regs = 64, min_ctas = 2, static_smem_bytes = 256, barriers = 1 },
+]
+default = [
+    { name = "opt_adamw_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 0 },
+    { name = "opt_adamw_256t", threads = 256, max_regs = 64, min_ctas = 2, static_smem_bytes = 0, barriers = 0 },
+]
+
+[non_imma.sublayer_l2]
+cuda_graph_while = [
+    { name = "l2_while_32t", threads = 32, max_regs = 32, min_ctas = 1, static_smem_bytes = 0, barriers = 0 },
+]
+ring_poll_ctrl = [
+    { name = "l2_ring_poll_ctrl_32t", threads = 32, max_regs = 48, min_ctas = 1, static_smem_bytes = 0, barriers = 0 },
+]
+ring_commit_ctrl = [
+    { name = "l2_ring_commit_ctrl_32t", threads = 32, max_regs = 48, min_ctas = 1, static_smem_bytes = 0, barriers = 0 },
+]
+svd_residual_vx = [
+    { name = "svd_res_vx_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 0 },
+]
+svd_residual_uz_add = [
+    { name = "svd_res_uz_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 1 },
+]
+bmf_bitpack_x = [
+    { name = "bmf_bitpack_128t", threads = 128, max_regs = 64, min_ctas = 2, static_smem_bytes = 0, barriers = 0 },
+]
+bmf_bmma_gemm = [
+    { name = "bmf_gemm_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 0 },
+]
+bmf_epi_ue8m7 = [
+    { name = "bmf_epi_128t", threads = 128, max_regs = 64, min_ctas = 2, static_smem_bytes = 132, barriers = 2 },
+]
+req_rt_dequant_tile = [{ name = "req_rt_dequant_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 0 }]
+req_rt_basis_xform = [{ name = "req_rt_basis_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 0 }]
+req_rt_svd_sketch_slab = [{ name = "req_rt_svd_sk_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 0 }]
+req_rt_svd_finalize_v = [{ name = "req_rt_svd_fin_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 0 }]
+req_rt_svd_subtract_slab = [{ name = "req_rt_svd_sub_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 1 }]
+req_rt_block_ldlq = [{ name = "req_rt_ldlq_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 256, barriers = 3 }]
+req_rt_quant_encode = [{ name = "req_rt_qenc_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 128, barriers = 1 }]
+req_rt_trellis_dp = [{ name = "req_rt_trdp_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 1536, barriers = 4 }]
+req_rt_repack = [{ name = "req_rt_rpk_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 128, barriers = 1 }]
+req_rt_stats_pass1_amax = [{ name = "req_rt_p1amax_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 0 }]
+req_rt_finalize_stats = [{ name = "req_rt_finst_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 0 }]
+req_rt_stats_slab = [{ name = "req_rt_stslab_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 0 }]
+gate_up_act_i8out = [
+    { name = "l2_gu_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 1040, barriers = 2 },
+    { name = "l2_gu_128t_80r", threads = 128, max_regs = 80, min_ctas = 6, static_smem_bytes = 1040, barriers = 2 },
+]
+default = [
+    { name = "l2_dn_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 1056, barriers = 2 },
+    { name = "l2_dn_128t_80r", threads = 128, max_regs = 80, min_ctas = 6, static_smem_bytes = 1056, barriers = 2 },
+]
+
+[non_imma.embed]
+default_threads = 128
+max_regs = 64
+ctas_le128 = 4
+ctas_gt128 = 2
+extra_default = { name = "embed_256t", threads = 256, max_regs = 64, min_ctas = 2, static_smem_bytes = 0, barriers = 0 }
+engram_lookup_gate = [
+    { name = "engram_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 80, barriers = 2 },
+    { name = "engram_256t", threads = 256, max_regs = 64, min_ctas = 2, static_smem_bytes = 96, barriers = 2 },
+    { name = "engram_128t_80r", threads = 128, max_regs = 80, min_ctas = 3, static_smem_bytes = 80, barriers = 2 },
+]
+
+[non_imma.sample]
+default_threads = 256
+max_regs = 64
+ctas_ge256 = 2
+ctas_lt256 = 3
+smem_fixed_words = 4616
+smem_per_warp_words = 2
+barriers = 2
+extra_default = [
+    { name = "sample_128t", threads = 128, max_regs = 64, min_ctas = 3 },
+    { name = "sample_256t_80r", threads = 256, max_regs = 80, min_ctas = 2 },
+]
+diffusion_unmask_step = [
+    { name = "diff_unmask_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 1296, barriers = 3 },
+    { name = "diff_unmask_256t", threads = 256, max_regs = 64, min_ctas = 2, static_smem_bytes = 1312, barriers = 3 },
+    { name = "diff_unmask_128t_80r", threads = 128, max_regs = 80, min_ctas = 3, static_smem_bytes = 1296, barriers = 3 },
+]
+
+[non_imma.spec_ctrl]
+default = [
+    { name = "spec_ctrl_32t", threads = 32, max_regs = 48, min_ctas = 4, static_smem_bytes = 0, barriers = 0 },
+]
+
+[non_imma.vision]
+default_threads = 128
+patch_embed_conv = { max_regs = 80, static_smem_bytes = 0, barriers = 0, ctas_le128 = 3, ctas_gt128 = 2 }
+extra_patch_embed = { name = "vision_128t_128r", threads = 128, max_regs = 128, min_ctas = 2, static_smem_bytes = 0, barriers = 0 }
+default = { max_regs = 64, static_smem_bytes = 0, barriers = 0, ctas_le128 = 4, ctas_gt128 = 2 }
+extra_default = { name = "vision_256t", threads = 256, max_regs = 64, min_ctas = 2, static_smem_bytes = 0, barriers = 0 }
+
+[non_imma.collective]
+default_threads = 128
+max_regs = 64
+ctas_le128 = 4
+ctas_gt128 = 2
+allreduce_1shot_2shot = { static_smem_bytes = 4, barriers = 1 }
+default = { static_smem_bytes = 0, barriers = 0 }
+extra_default = { name = "coll_256t", threads = 256, max_regs = 64, min_ctas = 2 }
+
+[non_imma.norm_quant]
+qknorm_ladder = [
+    { name = "norm_qkr_32t_r80", threads = 32, max_regs = 80, min_ctas = 8 },
+    { name = "norm_qkr_64t_r64", threads = 64, max_regs = 64, min_ctas = 8 },
+]
+qknorm_plain = [
+    { name = "norm_qkr_32t_r80", threads = 32, max_regs = 80, min_ctas = 16 },
+    { name = "norm_qkr_32t_r255", threads = 32, max_regs = 255, min_ctas = 8 },
+]
+conv1d_silu_quant = [
+    { name = "norm_conv_128t", threads = 128, max_regs = 64, min_ctas = 4 },
+    { name = "norm_conv_256t", threads = 256, max_regs = 64, min_ctas = 2 },
+    { name = "norm_conv_128t_lean", threads = 128, max_regs = 48, min_ctas = 4 },
+]
+layernorm_residual = [
+    { suffix = "", max_regs = 64, ctas_le128 = 3, ctas_gt128 = 2 },
+    { suffix = "_lean", max_regs = 48, ctas_le128 = 4, ctas_gt128 = 2 },
+]
+layernorm_residual_extra_256t = { threads = 256, max_regs = 64, min_ctas = 2 }
+rhad_rowstats_extra = { suffix = "_256t_r32", threads = 256, max_regs = 32, min_ctas = 4 }
+rhad_rowstats_primary = { max_regs = 48, ctas_le128 = 4, ctas_gt128 = 2 }
+user = [
+    { name = "user_norm", max_regs = 64, min_ctas = 2 },
+    { name = "user_norm_lean", max_regs = 48, min_ctas = 3 },
+]
+narrow = [
+    { name = "norm_128t_narrow", threads = 128, max_regs = 64, min_ctas = 3 },
+    { name = "norm_256t", threads = 256, max_regs = 64, min_ctas = 2 },
+    { name = "norm_128t_lean", threads = 128, max_regs = 48, min_ctas = 4 },
+]
+wide = [
+    { name = "norm_256t", threads = 256, max_regs = 64, min_ctas = 2 },
+    { name = "norm_128t", threads = 128, max_regs = 64, min_ctas = 3 },
+    { name = "norm_128t_lean", threads = 128, max_regs = 48, min_ctas = 4 },
+]
+narrow_epilogues = ["fwht128_quant", "fwht128_quant_s4", "kronecker_fwht_quant", "flatquant_kron_quant", "ue8m7_to_row_i8"]
+
+[non_imma.norm_quant.smem_barriers]
+qknorm_rope_kvstore = { per_warp_words = 0, barriers = 0 }
+qknorm_rope_q_quant = { per_warp_words = 0, barriers = 0 }
+rmsnorm_quant_fp8 = { per_warp_words = 2, barriers = 1 }
+rmsnorm_quant_fp4 = { per_warp_words = 1, barriers = 1 }
+k5v5_post_rope_reloc = { per_warp_words = 0, barriers = 1 }
+rhad256_quant = { per_warp_words = 0, barriers = 0 }
+rowstats_regcache = { per_warp_words = 0, barriers = 0 }
+layernorm_quant = { per_warp_words = 3, barriers = 3 }
+residual_bias_cast = { per_warp_words = 2, barriers = 1 }
+kronecker_fwht_quant = { per_warp_words = 1, barriers = 1 }
+flatquant_kron_quant = { per_warp_words = 1, barriers = 1 }
+fwht128_quant_s4 = { per_warp_words = 1, barriers = 1 }
+fwht128_quant = { per_warp_words = 2, barriers = 2 }
+ue8m7_to_row_i8 = { per_warp_words = 2, barriers = 2 }
+gated_attn_sigmoid = { per_warp_words = 1, barriers = 1 }
+mhc_sinkhorn_mix = { per_warp_words = 0, barriers = 1, fixed_bytes = 352 }
+attn_res_depth = { per_warp_words = 1, barriers = 2, fixed_bytes = 512 }
+mtp_fuse_hidden_embed = { per_warp_words = 2, barriers = 2 }
+default = { per_warp_words = 2, barriers = 1 }
+
+[non_imma.attn_decode]
+dsa_sparse_attn = [
+    { name = "dsa_sparse_64t", threads = 64, max_regs = 64, min_ctas = 12, static_smem_bytes = 576, barriers = 1 },
+    { name = "dsa_sparse_128t", threads = 128, max_regs = 64, min_ctas = 8, static_smem_bytes = 576, barriers = 1 },
+    { name = "dsa_sparse_32t", threads = 32, max_regs = 64, min_ctas = 16, static_smem_bytes = 576, barriers = 0 },
+]
+mla_swa = [
+    { suffix = "", mla_regs = 128, other_regs = 96, min_ctas = 2, static_smem_bytes = 768, barriers = 2 },
+    { suffix = "_lean", mla_regs = 80, other_regs = 64, min_ctas = 3, static_smem_bytes = 768, barriers = 2 },
+]
+mla_imma = [
+    { suffix = "", threads = 256, max_regs = 255, min_ctas = 1, exact_min_ctas = true, static_smem_bytes = 7808, dyn_smem_bytes = 92160, barriers = 5 },
+    { suffix = "_m16_2cta", threads = 128, max_regs = 255, min_ctas = 2, exact_min_ctas = true, static_smem_bytes = 2624, dyn_smem_bytes = 46080, barriers = 5 },
+]
+bmma_1b_screen = [
+    { name = "bmma_1b_128t_4w", max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 0 },
+    { name = "bmma_1b_lean", max_regs = 48, min_ctas = 6, static_smem_bytes = 0, barriers = 0 },
+]
+user = [
+    { name = "user_attn", max_regs = 96, min_ctas = 2, static_smem_bytes = 768, barriers = 2 },
+    { name = "user_attn_lean", max_regs = 64, min_ctas = 3, static_smem_bytes = 768, barriers = 2 },
+]
+default = [
+    { name = "attn_128t_4w", threads = 128, max_regs = 96, min_ctas = 2, static_smem_bytes = 768, barriers = 2 },
+    { name = "attn_128t_lean", threads = 128, max_regs = 64, min_ctas = 3, static_smem_bytes = 768, barriers = 2 },
+]
+
+[non_imma.moe_route]
+route_dedup_ballot = [
+    { name = "moe_dedup_32t", threads = 32, max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 0 },
+    { name = "moe_dedup_32t_lean", threads = 32, max_regs = 48, min_ctas = 6, static_smem_bytes = 0, barriers = 0 },
+]
+user = [
+    { name = "user_moe", max_regs = 64, min_ctas = 2, static_smem_bytes = 0, barriers = 0 },
+    { name = "user_moe_lean", max_regs = 48, min_ctas = 3, static_smem_bytes = 0, barriers = 0 },
+]
+default = [
+    { name = "moe_128t_4w", threads = 128, max_regs = 64, min_ctas = 3, static_smem_bytes = 0, barriers = 0 },
+    { name = "moe_256t_8w", threads = 256, max_regs = 64, min_ctas = 2, static_smem_bytes = 0, barriers = 0 },
+    { name = "moe_128t_lean", threads = 128, max_regs = 48, min_ctas = 4, static_smem_bytes = 0, barriers = 0 },
+]
+
+[non_imma.lm_head_screen]
+user = [
+    { name = "user_lmhead", rows_per_cta = 64, max_regs = 64, min_ctas = 2 },
+    { name = "user_lmhead_lean", rows_per_cta = 32, max_regs = 48, min_ctas = 3 },
+]
+default = [
+    { name = "lmhead_128t_r64", threads = 128, rows_per_cta = 64, max_regs = 64, min_ctas = 3 },
+    { name = "lmhead_256t_r128", threads = 256, rows_per_cta = 128, max_regs = 64, min_ctas = 2 },
+    { name = "lmhead_128t_lean", threads = 128, rows_per_cta = 32, max_regs = 48, min_ctas = 4 },
+]
+
+[non_imma.trellis_dp]
+default_states = 64
+default_steps = 32
+branch = 4
+branch_bits = 2
+barriers = 2
+presets = [
+    { suffix = "", max_regs = 80, ctas_le128 = 3, ctas_gt128 = 2 },
+    { suffix = "_wide", max_regs = 96, ctas_le128 = 2, ctas_gt128 = 2 },
+]
+
+[non_imma.dequant_tile]
+default = [
+    { name = "dequant_128t", threads = 128, max_regs = 64, min_ctas = 4, static_smem_bytes = 0, barriers = 0 },
+    { name = "dequant_256t", threads = 256, max_regs = 64, min_ctas = 2, static_smem_bytes = 0, barriers = 0 },
+]
+
+[non_imma.block_ldlq]
+default = [
+    { name = "ldlq_128t", threads = 128, max_regs = 64, min_ctas = 2, static_smem_bytes = 0, barriers = 0 },
+    { name = "ldlq_256t", threads = 256, max_regs = 64, min_ctas = 1, static_smem_bytes = 0, barriers = 0 },
+]
+
+[non_imma.gemv_pareto_r9]
+int67_peel = { threads = 1024, rows_per_warp = 4, max_regs = 64, min_ctas = 1, static_smem_bytes = 640, barriers = 1, io_dtype = "i8_ue8m7", forbid_evict_first = false, require_evict_first = false }
+w8_w4_ksplit = { threads = 1024, rows_per_warp = 4, max_regs = 64, min_ctas = 1, static_smem_bytes = 640, barriers = 1, io_dtype = "i8_ue8m7", forbid_evict_first = false, require_evict_first = false }
+e8_exl3 = { threads = 1024, rows_per_warp = 4, max_regs = 64, min_ctas = 1, static_smem_bytes = 528, barriers = 2, io_dtype = "i8_ue8m7", forbid_evict_first = false, require_evict_first = false }
+aqlm_vptq = { threads = 1024, rows_per_warp = 4, max_regs = 64, min_ctas = 1, static_smem_bytes = 2576, barriers = 2, io_dtype = "i8_ue8m7", forbid_evict_first = false, require_evict_first = false }
+qtip_ik = { threads = 1024, rows_per_warp = 4, max_regs = 64, min_ctas = 1, static_smem_bytes = 2592, barriers = 2, io_dtype = "i8_ue8m7", forbid_evict_first = false, require_evict_first = false }

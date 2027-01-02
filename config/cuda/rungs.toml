@@ -1,0 +1,229 @@
+# Canonical SSoT for all 9 CUDA hardware rungs (`sm_61..sm_120a`), ISA capability bitmask,
+# inheritance DAG, anchor ISA probes, and offline roofline gate matrix.
+
+rung_order = [
+    "r0_dp4a",
+    "r0b_volta",
+    "r1_turing",
+    "r2_ampere_dc",
+    "r2_ampere",
+    "r2b_ada",
+    "r3_hopper",
+    "r4_bw_dc",
+    "r5_bw_rtx",
+]
+
+[isa_feature_bits]
+# Bit positions (value = 1 << bit) shared verbatim with `dispatch.hpp` and `bundle_manifest.json`.
+dp4a = 0
+hmma_884 = 1
+imma_s8 = 2
+imma_s4 = 3
+bmma_xor = 4
+bmma_and = 5
+cp_async = 6
+qmma_fp8 = 7
+l2_evict_first = 8
+wgmma = 9
+tma = 10
+pdl = 11
+tcgen05 = 12
+credux = 13
+omma_sf = 14
+ldsm_mt1616 = 15
+
+[rungs.r0_dp4a]
+short_label = "r0"
+anchor_sm = "sm_61"
+sms = ["sm_61", "sm_70"]
+engines = ["dp4a", "hmma_884 (sm_70 M>=16)"]
+streamk_merge_divisor = 10
+note = "Pascal/Volta legacy CUDA 12.4; dp4a default, no IMMA/cp.async."
+sm_num = 61
+sm_min = 0
+sm_max = 62
+parent_rung = ""
+max_smem_kib = 96
+max_warps_per_sm = 64
+anchor_isa = "dp4a_4row"
+supported_isa_features = ["dp4a"]
+offline_matrix = [
+    { role = "proj_compute", op = "rung_isa", quant = "dp4a_4row", kernel_class = "dp4a", pure_int = true, req_async = false },
+    { role = "proj_decode", op = "gemv", quant = "q8_0", kernel_class = "gemv", pure_int = false, req_async = false },
+]
+
+[rungs.r0b_volta]
+short_label = "r0b"
+anchor_sm = "sm_70"
+sms = ["sm_70"]
+engines = ["dp4a", "hmma_884"]
+streamk_merge_divisor = 10
+note = "Volta legacy CUDA 12.4 sub-rung; dp4a default, HMMA.884 opt-in."
+sm_num = 70
+sm_min = 70
+sm_max = 72
+parent_rung = "r0_dp4a"
+max_smem_kib = 96
+max_warps_per_sm = 64
+anchor_isa = "hmma_884"
+supported_isa_features = ["dp4a", "hmma_884"]
+offline_matrix = [
+    { role = "proj_compute", op = "rung_isa", quant = "hmma_884", kernel_class = "hmma", pure_int = true, req_async = false },
+    { role = "proj_decode", op = "gemv", quant = "q8_0", kernel_class = "gemv", pure_int = false, req_async = false },
+]
+
+[rungs.r1_turing]
+short_label = "r1"
+anchor_sm = "sm_75"
+sms = ["sm_75"]
+engines = ["imma_8816_s8", "imma_8832_s4", "bmma_88128_xor", "dp4a"]
+streamk_merge_divisor = 10
+note = "Turing 64 KiB SMEM / 32 warps; check live TC presence (dp4a fallback)."
+sm_num = 75
+sm_min = 75
+sm_max = 75
+parent_rung = "r0_dp4a"
+max_smem_kib = 64
+max_warps_per_sm = 32
+anchor_isa = "imma_8816_s8"
+supported_isa_features = ["dp4a", "hmma_884", "imma_s8", "imma_s4", "bmma_xor"]
+offline_matrix = [
+    { role = "proj_compute", op = "imma", quant = "int8", kernel_class = "imma", pure_int = true, req_async = false },
+    { role = "proj_decode", op = "gemv", quant = "q8_0", kernel_class = "gemv", pure_int = false, req_async = false },
+]
+
+[rungs.r2_ampere_dc]
+short_label = "r2dc"
+anchor_sm = "sm_80"
+sms = ["sm_80"]
+engines = ["imma_16832_s8", "imma_16864_s4", "bmma_168256_xor_and", "cp_async"]
+streamk_merge_divisor = 10
+note = "Datacenter Ampere 164 KiB SMEM / 64 warps/SM sub-rung."
+sm_num = 80
+sm_min = 80
+sm_max = 80
+parent_rung = "r2_ampere"
+max_smem_kib = 164
+max_warps_per_sm = 64
+anchor_isa = "bmma_168256_and"
+supported_isa_features = ["dp4a", "imma_s8", "imma_s4", "bmma_xor", "bmma_and", "cp_async", "l2_evict_first"]
+offline_matrix = [
+    { role = "proj_compute", op = "imma", quant = "int8", kernel_class = "imma", pure_int = true, req_async = true },
+    { role = "proj_decode", op = "gemv", quant = "int4_g128", kernel_class = "gemv", pure_int = false, req_async = false },
+]
+
+[rungs.r2_ampere]
+short_label = "r2"
+anchor_sm = "sm_86"
+sms = ["sm_80", "sm_86", "sm_87", "sm_88"]
+engines = ["imma_16832_s8", "imma_16864_s4", "bmma_168256_xor_and", "cp_async"]
+streamk_merge_divisor = 10
+note = "Ampere cp.async + IMMA.S8/S4 + BMMA; sm_86 dead-zone 88..120 @ 256t."
+sm_num = 86
+sm_min = 86
+sm_max = 88
+parent_rung = "r1_turing"
+max_smem_kib = 100
+max_warps_per_sm = 48
+anchor_isa = "bmma_168256_and"
+supported_isa_features = ["dp4a", "imma_s8", "imma_s4", "bmma_xor", "bmma_and", "cp_async", "l2_evict_first"]
+offline_matrix = [
+    { role = "proj_compute", op = "imma", quant = "int8", kernel_class = "imma", pure_int = true, req_async = true },
+    { role = "proj_decode", op = "gemv", quant = "int4_g128", kernel_class = "gemv", pure_int = false, req_async = false },
+]
+
+[rungs.r2b_ada]
+short_label = "r2b"
+anchor_sm = "sm_89"
+sms = ["sm_89"]
+engines = ["imma_16832_s8", "imma_16864_s4", "bmma_168256_xor_and", "qmma_16832", "cp_async"]
+streamk_merge_divisor = 2
+note = "Ada 48 warps/SM, +1024 B reserved SMEM, L2::256B, Stream-K merge_divisor=2."
+sm_num = 89
+sm_min = 89
+sm_max = 89
+parent_rung = "r2_ampere"
+max_smem_kib = 100
+max_warps_per_sm = 48
+anchor_isa = "bmma_168256_and"
+supported_isa_features = ["dp4a", "imma_s8", "imma_s4", "bmma_xor", "bmma_and", "cp_async", "qmma_fp8", "l2_evict_first"]
+offline_matrix = [
+    { role = "proj_compute", op = "imma", quant = "int8", kernel_class = "imma", pure_int = true, req_async = true },
+    { role = "proj_decode", op = "gemv", quant = "int4_g128", kernel_class = "gemv", pure_int = false, req_async = false },
+]
+
+[rungs.r3_hopper]
+short_label = "r3"
+anchor_sm = "sm_90a"
+sms = ["sm_90", "sm_90a"]
+engines = ["wgmma", "tma", "imma_16832_s8", "bmma_168256_and", "pdl"]
+streamk_merge_divisor = 10
+note = "Hopper 228 KiB SMEM; NO IMMA.S4, NO BMMA.XOR, FP8 two-level FP32 promo."
+sm_num = 90
+sm_min = 90
+sm_max = 90
+parent_rung = "r2_ampere_dc"
+max_smem_kib = 228
+max_warps_per_sm = 64
+anchor_isa = "wgmma_fp8_ws"
+supported_isa_features = ["dp4a", "imma_s8", "bmma_and", "cp_async", "qmma_fp8", "l2_evict_first", "wgmma", "tma", "pdl"]
+offline_matrix = [
+    { role = "proj_compute", op = "rung_isa", quant = "wgmma_s8_tma", kernel_class = "wgmma", pure_int = true, req_async = true },
+    { role = "proj_decode", op = "gemv", quant = "int4_g128", kernel_class = "gemv", pure_int = false, req_async = false },
+]
+
+[rungs.r4_bw_dc]
+short_label = "r4"
+anchor_sm = "sm_100a"
+sms = ["sm_100", "sm_100a", "sm_103", "sm_103a", "sm_107", "sm_107a"]
+engines = ["tcgen05_utcimma", "tcgen05_utcomma_fp4", "tma_multicast", "credux", "pdl"]
+streamk_merge_divisor = 1
+note = "Datacenter Blackwell tcgen05/TMEM; NO IMMA.S4, NO BMMA, merge_divisor=1."
+sm_num = 100
+sm_min = 100
+sm_max = 107
+parent_rung = "r3_hopper"
+max_smem_kib = 228
+max_warps_per_sm = 64
+anchor_isa = "tcgen05_utcimma"
+supported_isa_features = ["dp4a", "imma_s8", "cp_async", "qmma_fp8", "l2_evict_first", "tma", "pdl", "tcgen05", "credux"]
+offline_matrix = [
+    { role = "proj_compute", op = "rung_isa", quant = "tcgen05_s8_tma", kernel_class = "tcgen05", pure_int = true, req_async = true },
+    { role = "proj_decode", op = "gemv", quant = "int4_g128", kernel_class = "gemv", pure_int = false, req_async = false },
+]
+
+[rungs.r5_bw_rtx]
+short_label = "r5"
+anchor_sm = "sm_120a"
+sms = ["sm_110", "sm_110a", "sm_120", "sm_120a", "sm_121", "sm_121a"]
+engines = ["omma_sf_k64", "qmma_16832", "imma_16832_s8", "ldsm_mt1616", "tma", "pdl"]
+streamk_merge_divisor = 10
+note = "Consumer Blackwell 48w/SM; NO IMMA.S4, NO BMMA, dp4a 0.5x (transposed IMMA M<=4); merge_divisor=10 unmeasured."
+sm_num = 120
+sm_min = 120
+sm_max = 999
+parent_rung = "r2b_ada"
+max_smem_kib = 100
+max_warps_per_sm = 48
+anchor_isa = "omma_sf_nvfp4"
+supported_isa_features = ["dp4a", "imma_s8", "cp_async", "qmma_fp8", "l2_evict_first", "tma", "pdl", "omma_sf", "ldsm_mt1616"]
+offline_matrix = [
+    { role = "proj_compute", op = "rung_isa", quant = "omma_sf_nvfp4", kernel_class = "omma_sf", pure_int = true, req_async = true },
+    { role = "proj_decode", op = "gemv", quant = "int4_g128", kernel_class = "gemv", pure_int = false, req_async = false },
+]
+
+[rung_isa_required_features]
+dp4a_4row = ["dp4a"]
+hmma_884 = ["hmma_884"]
+imma_8816_s8 = ["imma_s8"]
+imma_8832_s4 = ["imma_s4"]
+bmma_88128_xor = ["bmma_xor"]
+bmma_168256_and = ["bmma_and", "cp_async"]
+wgmma_fp8_ws = ["wgmma", "tma", "pdl"]
+wgmma_s8_tma = ["wgmma", "tma", "pdl"]
+tcgen05_utcimma = ["tcgen05", "credux", "pdl"]
+tcgen05_utcomma_fp4 = ["tcgen05", "credux", "pdl"]
+tcgen05_s8_tma = ["tcgen05", "tma", "pdl"]
+omma_sf_nvfp4 = ["omma_sf", "ldsm_mt1616", "pdl"]
+omma_sf_mxfp4 = ["omma_sf", "ldsm_mt1616", "pdl"]
+transposed_imma_s8 = ["imma_s8", "cp_async"]

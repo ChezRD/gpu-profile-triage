@@ -1,0 +1,1401 @@
+# Canonical declarative SSoT for `(op, mode) -> { cuh, sections, primitives, wrapper_section, bench_section }`.
+# Dynamic SM-gated primitives live under `[prim_variants]` (both `hi` and `lo` verified on disk by Gate #24).
+# Conditional `@prim` tags use `@<variant>` references resolved strictly from `[prim_variants]`.
+
+[prim_deps]
+quant_pack_sm80 = ["quant_s8_cvt_helper", "pack_s8x4_sm80_helper"]
+quant_pack_legacy = ["quant_s8_cvt_helper", "pack_s8x4_legacy_helper"]
+quant_pack_sum_sm80 = ["quant_s8_cvt_helper", "quant_s8_sum_cvt_helper", "pack_s8x4_sm80_helper"]
+quant_pack_sum_legacy = ["quant_s8_cvt_helper", "quant_s8_sum_cvt_helper", "pack_s8x4_legacy_helper"]
+quant_s8_sum_cvt_helper = ["quant_s8_cvt_helper"]
+i16_unpack_zero_i2f = ["i2f_magic4_helper"]
+i8_unpack_zero_i2f = ["i2f_magic4_helper"]
+cody_waite_exp = ["cody_waite_exp2"]
+div_pos_i32 = ["fast_rcp_zero_mufu"]
+ldmatrix_x4_pp = ["ldmatrix_x4_sm75"]
+load_u32_pad4_stream = ["@ef_u32"]
+load_u16_pad4_stream = ["load_u32_pad4_stream"]
+rope_rot_cw_helper = ["rope_fp64_horner"]
+
+[prim_variants]
+ef_u32 = { sm_ge = 80, hi = "ldg_ef_u32_sm80", lo = "ldg_ef_u32_legacy" }
+ef_u4 = { sm_ge = 80, hi = "ldg_ef_u4_sm80", lo = "ldg_ef_u4_legacy" }
+ef_u2 = { sm_ge = 80, hi = "ldg_ef_u2_sm80", lo = "ldg_ef_u2_legacy" }
+absmax_u32 = { sm_ge = 80, hi = "warp_reduce_absmax_nan_u32_sm80", lo = "warp_reduce_absmax_nan_u32_legacy" }
+warp_sum_i32 = { sm_ge = 80, hi = "warp_sum_i32_sm80", lo = "warp_sum_i32" }
+max_nonneg = { sm_ge = 80, hi = "warp_max_nonneg_sm80", lo = "warp_max_nonneg_legacy" }
+quant_pack = { sm_ge = 80, hi = "quant_pack_sm80", lo = "quant_pack_legacy" }
+quant_pack_sum = { sm_ge = 80, hi = "quant_pack_sum_sm80", lo = "quant_pack_sum_legacy" }
+quant_pack_e4m3 = { sm_ge = 89, hi = "quant_pack_e4m3_sm89", lo = "quant_pack_e4m3_legacy" }
+quant_pack_e2m1 = { sm_ge = 100, hi = "quant_pack_e2m1_sm100", lo = "quant_pack_e2m1_legacy" }
+fast_silu = { sm_ge = 75, hi = "fast_silu_sm75", lo = "fast_silu_legacy" }
+fast_gelu = { sm_ge = 75, hi = "fast_gelu_sm75", lo = "fast_gelu_legacy" }
+fast_tanh = { sm_ge = 75, hi = "fast_tanh_sm75", lo = "fast_tanh_legacy" }
+fast_sigmoid = { sm_ge = 75, hi = "fast_sigmoid_sm75", lo = "fast_sigmoid_legacy" }
+ring_u64 = { sm_ge = 70, hi = "ring_sys_u64_sm70", lo = "ring_sys_u64_legacy" }
+ring_ext = { sm_ge = 70, hi = "ring_sys_ext_sm70", lo = "ring_sys_ext_legacy" }
+ring_fault = { sm_ge = 70, hi = "ring_fault_i32_sm70", lo = "ring_fault_i32_legacy" }
+
+[op_default_cuh]
+gemv = "skel_gemv_quant.cuh"
+norm_quant = "skel_norm_quant_epi.cuh"
+imma = "skel_imma_gemm.cuh"
+imma_s4 = "skel_imma_s4.cuh"
+attn_decode = "skel_attn_decode.cuh"
+moe_route = "skel_moe_route.cuh"
+lm_head_screen = "skel_lm_head_screen.cuh"
+trellis_dp = "skel_trellis_dp.cuh"
+repack = "skel_repack.cuh"
+rung_isa = "skel_cross_rung_isa.cuh"
+attn_prefill = "skel_attn_prefill.cuh"
+attn_verify = "skel_attn_verify.cuh"
+gdn_ssm = "skel_gdn_ssm.cuh"
+moe_gemm = "skel_moe_gemm.cuh"
+train_bwd = "skel_train_bwd.cuh"
+train_opt = "skel_train_opt.cuh"
+sublayer_l2 = "skel_graph_sublayer.cuh"
+embed = "skel_embed_sample_spec.cuh"
+sample = "skel_embed_sample_spec.cuh"
+spec_ctrl = "skel_embed_sample_spec.cuh"
+vision = "skel_vision.cuh"
+collective = "skel_collective.cuh"
+dequant_tile = "skel_dequant_tile.cuh"
+block_ldlq = "skel_block_ldlq.cuh"
+
+[scale_fmt_prims]
+f16 = "f16_bits_to_f32"
+ue8m7 = "ue8m7_to_f32"
+ue5m3 = "ue5m3_to_f32"
+e8m0 = "e8m0_to_f32"
+
+[kv_bit_prims]
+5 = "q5_hi4_lo1_s8"
+4 = "q4_swar_s8"
+4_peel = "q4_swar_s8"
+3 = "q3_lo2_hi1_s8"
+2 = "q2_swar_s8"
+
+[direct_routes]
+[direct_routes."train_bwd.ozaki2_crt_gemm"]
+cuh = "skel_train_bwd.cuh"
+sections = [["skel_train_bwd.cuh", "train_bwd_ozaki2_crt"]]
+primitives = ["mma_imma_sm80"]
+
+[direct_routes."train_bwd.ozaki3_gemm"]
+cuh = "skel_train_bwd.cuh"
+sections = [["skel_train_bwd.cuh", "train_bwd_ozaki3"]]
+primitives = ["mma_imma_sm80", "mma_imma_u8s8_sm80", "mma_imma_s8u8_sm80", "mma_imma_u8u8_sm80", "warp_max_f32", "fast_rcp_zero_mufu"]
+
+[direct_routes."train_bwd.fp8_bwd_2lvl"]
+cuh = "skel_train_bwd.cuh"
+sections = [["skel_train_bwd.cuh", "train_bwd_fp8_2lvl"]]
+primitives = ["mma_qmma_e4m3_f32_sm89"]
+split_sections = [["skel_train_bwd.cuh", "train_bwd_fp8_splitk_reduce"]]
+
+[direct_routes."train_bwd.rmsnorm_bwd"]
+cuh = "skel_train_bwd.cuh"
+sections = [["skel_train_bwd.cuh", "train_bwd_row_ctx"], ["skel_train_bwd.cuh", "train_bwd_rmsnorm"]]
+primitives = ["warp_sum_f32"]
+
+[direct_routes."train_bwd.rope_bwd"]
+cuh = "skel_train_bwd.cuh"
+sections = [["skel_train_bwd.cuh", "train_bwd_rope"]]
+primitives = ["rope_fp64_horner"]
+
+[direct_routes."train_bwd.swiglu_bwd"]
+cuh = "skel_train_bwd.cuh"
+sections = [["skel_train_bwd.cuh", "train_bwd_swiglu"]]
+primitives = ["cody_waite_exp"]
+
+[direct_routes."train_bwd.sqrelu_bwd"]
+cuh = "skel_train_bwd.cuh"
+sections = [["skel_train_bwd.cuh", "train_bwd_sqrelu"]]
+primitives = []
+
+[direct_routes."train_bwd.cross_entropy_bwd"]
+cuh = "skel_train_bwd.cuh"
+sections = [["skel_train_bwd.cuh", "train_bwd_cross_entropy"]]
+primitives = ["warp_max_f32", "warp_sum_f32", "cody_waite_exp"]
+
+[direct_routes."train_bwd.flash_attn_bwd"]
+cuh = "skel_train_bwd_ops.cuh"
+sections = [["skel_train_bwd_ops.cuh", "train_bwd_oz2_swz"], ["skel_train_bwd_ops.cuh", "train_bwd_oz2_gemm_helper"], ["skel_train_bwd_ops.cuh", "train_bwd_flash_attn"]]
+primitives = ["mma_imma_sm80", "ldmatrix_x4_sm75", "ldmatrix_x4_trans_sm75", "ozaki2_magic_split", "@absmax_u32", "warp_sum_f32", "cody_waite_exp", "fast_rcp_zero_mufu", "div_pos_i32"]
+
+[direct_routes."train_bwd.gdn_bwd"]
+cuh = "skel_train_bwd_ops.cuh"
+sections = [["skel_train_bwd_ops.cuh", "train_bwd_oz2_swz"], ["skel_train_bwd_ops.cuh", "train_bwd_oz2_gemm_helper"], ["skel_train_bwd_ops.cuh", "train_bwd_gdn_wy"]]
+primitives = ["mma_imma_sm80", "ozaki2_magic_split", "split_s16x4_s8x4", "fwht32_warp", "@absmax_u32", "cody_waite_exp", "fast_rcp_zero_mufu"]
+
+[direct_routes."train_bwd.trit5_bwd_dx"]
+cuh = "skel_train_bwd_ops.cuh"
+sections = [["skel_train_bwd_ops.cuh", "train_bwd_trit5_dx"]]
+primitives = ["trit5_base3_step", "dp4a_u32s32", "@warp_sum_i32"]
+
+[direct_routes."train_bwd.lora_fused_gemm"]
+cuh = "skel_train_bwd_ops.cuh"
+sections = [["skel_train_bwd_ops.cuh", "train_bwd_oz2_swz"], ["skel_train_bwd_ops.cuh", "train_bwd_lora_fused"]]
+primitives = ["mma_imma_sm80", "ozaki2_magic_split", "warp_max_f32", "fast_rcp_zero_mufu"]
+
+[direct_routes."train_bwd.conv1d_bwd"]
+cuh = "skel_train_bwd_ops.cuh"
+sections = [["skel_train_bwd_ops.cuh", "train_bwd_conv1d"]]
+primitives = ["warp_sum_f32"]
+
+[direct_routes."train_bwd.embed_bwd"]
+cuh = "skel_train_bwd_ops.cuh"
+sections = [["skel_train_bwd_ops.cuh", "train_bwd_embed"]]
+primitives = []
+
+[direct_routes."train_opt.adamw_fused"]
+cuh = "skel_train_opt.cuh"
+sections = [["skel_train_opt.cuh", "train_opt_vec4_helper"], ["skel_train_opt.cuh", "train_opt_adamw"]]
+primitives = ["fast_sqrt_f32"]
+
+[direct_routes."train_opt.lion_fused"]
+cuh = "skel_train_opt.cuh"
+sections = [["skel_train_opt.cuh", "train_opt_vec4_helper"], ["skel_train_opt.cuh", "train_opt_lion"]]
+primitives = []
+
+[direct_routes."train_opt.adamw_8bit_ue8m7"]
+cuh = "skel_train_opt.cuh"
+sections = [["skel_train_opt.cuh", "train_opt_sr"], ["skel_train_opt.cuh", "train_opt_adamw_8bit"]]
+primitives = ["ue8m7_to_f32", "f32_to_ue8m7", "@max_nonneg", "fast_sqrt_f32"]
+
+[direct_routes."train_opt.grad_norm_clip"]
+cuh = "skel_train_opt.cuh"
+sections = [["skel_train_opt.cuh", "train_opt_grad_norm_clip"]]
+primitives = ["warp_sum_f32", "@max_nonneg", "fast_sqrt_f32"]
+
+[direct_routes."train_opt.adamw_q7_24"]
+cuh = "skel_train_opt.cuh"
+sections = [["skel_train_opt.cuh", "train_opt_sr"], ["skel_train_opt.cuh", "train_opt_adamw_q7_24"]]
+primitives = ["fast_sqrt_f32"]
+
+[direct_routes."collective.allreduce_1shot_2shot"]
+cuh = "skel_collective.cuh"
+sections = [["skel_collective.cuh", "collective_allreduce"]]
+primitives = ["@ring_u64", "@ring_fault"]
+
+[direct_routes."collective.moe_alltoall"]
+cuh = "skel_collective.cuh"
+sections = [["skel_collective.cuh", "collective_moe_alltoall"]]
+primitives = []
+
+[direct_routes."vision.patch_embed_conv"]
+cuh = "skel_vision.cuh"
+sections = [["skel_vision.cuh", "vision_grid_helpers"], ["skel_vision.cuh", "vision_patch_embed"]]
+primitives = ["div_pos_i32"]
+bench_section = "vision_patch_embed"
+
+[direct_routes."vision.mrope_2d"]
+cuh = "skel_vision.cuh"
+sections = [["skel_vision.cuh", "vision_grid_helpers"], ["skel_vision.cuh", "vision_bsearch_helper"], ["skel_vision.cuh", "vision_mrope_2d"]]
+primitives = ["rope_fp64_horner", "div_pos_i32"]
+bench_section = "vision_mrope_2d"
+
+[direct_routes."vision.spatial_merge"]
+cuh = "skel_vision.cuh"
+sections = [["skel_vision.cuh", "vision_grid_helpers"], ["skel_vision.cuh", "vision_bsearch_helper"], ["skel_vision.cuh", "vision_spatial_merge"]]
+primitives = []
+bench_section = "vision_spatial_merge"
+
+[direct_routes."sample.sample_topkp_minp"]
+cuh = "skel_embed_sample_spec.cuh"
+sections = [["skel_embed_sample_spec.cuh", "philox_rng"], ["skel_embed_sample_spec.cuh", "sample_topkp_minp"]]
+primitives = ["warp_sum_f32", "fast_rcp_zero_mufu"]
+bench_section = "sample_topkp_minp"
+
+[direct_routes."sample.gpu_sample"]
+cuh = "skel_embed_sample_spec.cuh"
+sections = [["skel_embed_sample_spec.cuh", "philox_rng"], ["skel_embed_sample_spec.cuh", "sample_topkp_minp"]]
+primitives = ["warp_sum_f32", "fast_rcp_zero_mufu"]
+bench_section = "sample_topkp_minp"
+
+[direct_routes."sample.diffusion_unmask_step"]
+cuh = "skel_frontier_patterns.cuh"
+sections = [["skel_frontier_patterns.cuh", "frontier_cta_sum"], ["skel_frontier_patterns.cuh", "frontier_cta_argmax"], ["skel_frontier_patterns.cuh", "frontier_diffusion_unmask"]]
+primitives = ["warp_sum_f32", "fast_rcp_zero_mufu", "cody_waite_exp"]
+
+[direct_routes."embed.engram_lookup_gate"]
+cuh = "skel_frontier_patterns.cuh"
+sections = [["skel_frontier_patterns.cuh", "frontier_cta_sum"], ["skel_frontier_patterns.cuh", "frontier_engram_lookup_gate"]]
+primitives = ["warp_sum_f32", "fast_rcp_zero_mufu", "fast_sqrt_f32", "@fast_sigmoid"]
+
+[direct_routes."attn_verify.dsa_indexer"]
+cuh = "skel_frontier_patterns.cuh"
+sections = [["skel_frontier_patterns.cuh", "frontier_cta_argmax"], ["skel_frontier_patterns.cuh", "frontier_dsa_indexer"]]
+primitives = ["dp4a_s8"]
+
+[direct_routes."attn_verify.dsa_indexer_imma"]
+cuh = "skel_frontier_patterns.cuh"
+sections = [["skel_frontier_patterns.cuh", "frontier_cta_argmax"], ["skel_frontier_patterns.cuh", "frontier_dsa_indexer_imma"]]
+primitives = ["dp4a_s8", "cp_async_base_sm80", "cp_async_cg16_sm80", "ldmatrix_x4_sm75", "mma_imma_sm80"]
+
+[direct_routes."attn_decode.dsa_sparse_attn"]
+cuh = "skel_frontier_patterns.cuh"
+sections = [["skel_frontier_patterns.cuh", "frontier_dsa_sparse_attn"]]
+primitives = ["dp4a_s8", "@ef_u32", "fast_rcp_zero_mufu", "cody_waite_exp"]
+
+[direct_routes."sublayer_l2.svd_residual_vx"]
+cuh = "skel_svd_residual.cuh"
+sections = [["skel_svd_residual.cuh", "svd_residual_common"], ["skel_svd_residual.cuh", "svd_residual_vx"]]
+primitives = []
+
+[direct_routes."sublayer_l2.svd_residual_uz_add"]
+cuh = "skel_svd_residual.cuh"
+sections = [["skel_svd_residual.cuh", "svd_residual_common"], ["skel_svd_residual.cuh", "svd_residual_uz_add"]]
+primitives = []
+
+[direct_routes."sublayer_l2.bmf_bitpack_x"]
+cuh = "skel_bmf_nanoquant.cuh"
+sections = [["skel_bmf_nanoquant.cuh", "bmf_bitpack_x_impl"]]
+primitives = []
+
+[direct_routes."sublayer_l2.bmf_bmma_gemm"]
+cuh = "skel_bmf_nanoquant.cuh"
+sections = [["skel_bmf_nanoquant.cuh", "bmf_common"], ["skel_bmf_nanoquant.cuh", "bmf_bmma_gemm_impl"]]
+primitives = []
+
+[direct_routes."sublayer_l2.bmf_epi_ue8m7"]
+cuh = "skel_bmf_nanoquant.cuh"
+sections = [["skel_bmf_nanoquant.cuh", "bmf_epi_ue8m7_impl"]]
+primitives = []
+
+[direct_routes."sublayer_l2.req_rt_dequant_tile"]
+cuh = "skel_requant_runtime.cuh"
+sections = [
+  ["skel_requant_runtime.cuh", "req_rt_scale_dec"],
+  ["skel_requant_runtime.cuh", "req_rt_e4m3_dec"],
+  ["skel_requant_runtime.cuh", "req_rt_fp4_dec"],
+  ["skel_requant_runtime.cuh", "req_rt_fq2_dec"],
+  ["skel_requant_runtime.cuh", "req_rt_load_elem"],
+  ["skel_requant_runtime.cuh", "req_rt_dequant_tile"],
+]
+primitives = []
+
+[direct_routes."sublayer_l2.req_rt_basis_xform"]
+cuh = "skel_requant_runtime.cuh"
+sections = [
+  ["skel_requant_runtime.cuh", "req_rt_rademacher"],
+  ["skel_requant_runtime.cuh", "req_rt_fwht"],
+  ["skel_requant_runtime.cuh", "req_rt_basis_xform"],
+]
+primitives = []
+
+[direct_routes."sublayer_l2.req_rt_svd_sketch_slab"]
+cuh = "skel_requant_runtime.cuh"
+sections = [
+  ["skel_requant_runtime.cuh", "req_rt_warp_sum"],
+  ["skel_requant_runtime.cuh", "req_rt_scale_dec"],
+  ["skel_requant_runtime.cuh", "req_rt_e4m3_dec"],
+  ["skel_requant_runtime.cuh", "req_rt_fp4_dec"],
+  ["skel_requant_runtime.cuh", "req_rt_rademacher"],
+  ["skel_requant_runtime.cuh", "req_rt_fq2_dec"],
+  ["skel_requant_runtime.cuh", "req_rt_load_elem"],
+  ["skel_requant_runtime.cuh", "req_rt_svd_sketch_slab"],
+]
+primitives = []
+
+[direct_routes."sublayer_l2.req_rt_svd_finalize_v"]
+cuh = "skel_requant_runtime.cuh"
+sections = [
+  ["skel_requant_runtime.cuh", "req_rt_warp_sum"],
+  ["skel_requant_runtime.cuh", "req_rt_warp_max"],
+  ["skel_requant_runtime.cuh", "req_rt_svd_finalize_v"],
+]
+primitives = []
+
+[direct_routes."sublayer_l2.req_rt_svd_subtract_slab"]
+cuh = "skel_requant_runtime.cuh"
+sections = [
+  ["skel_requant_runtime.cuh", "req_rt_warp_sum"],
+  ["skel_requant_runtime.cuh", "req_rt_svd_subtract_slab"],
+]
+primitives = []
+
+[direct_routes."sublayer_l2.req_rt_block_ldlq"]
+cuh = "skel_requant_runtime.cuh"
+sections = [
+  ["skel_requant_runtime.cuh", "req_rt_warp_max"],
+  ["skel_requant_runtime.cuh", "req_rt_block_ldlq"],
+]
+primitives = []
+
+[direct_routes."sublayer_l2.req_rt_quant_encode"]
+cuh = "skel_requant_runtime.cuh"
+sections = [
+  ["skel_requant_runtime.cuh", "req_rt_warp_max"],
+  ["skel_requant_runtime.cuh", "req_rt_scale_dec"],
+  ["skel_requant_runtime.cuh", "req_rt_fp4_dec"],
+  ["skel_requant_runtime.cuh", "req_rt_pack_row_i8"],
+  ["skel_requant_runtime.cuh", "req_rt_quant_enc_helpers"],
+  ["skel_requant_runtime.cuh", "req_rt_quant_encode"],
+]
+primitives = []
+
+[direct_routes."sublayer_l2.req_rt_trellis_dp"]
+cuh = "skel_requant_runtime.cuh"
+sections = [
+  ["skel_requant_runtime.cuh", "req_rt_warp_sum"],
+  ["skel_requant_runtime.cuh", "req_rt_fq2_dec"],
+  ["skel_requant_runtime.cuh", "req_rt_trellis_dp"],
+]
+primitives = []
+
+[direct_routes."sublayer_l2.req_rt_repack"]
+cuh = "skel_requant_runtime.cuh"
+sections = [
+  ["skel_requant_runtime.cuh", "req_rt_warp_max"],
+  ["skel_requant_runtime.cuh", "req_rt_scale_dec"],
+  ["skel_requant_runtime.cuh", "req_rt_e4m3_dec"],
+  ["skel_requant_runtime.cuh", "req_rt_pack_row_i8"],
+  ["skel_requant_runtime.cuh", "req_rt_row_copy"],
+  ["skel_requant_runtime.cuh", "req_rt_repack"],
+]
+primitives = []
+
+[direct_routes."sublayer_l2.req_rt_stats_pass1_amax"]
+cuh = "skel_requant_runtime.cuh"
+sections = [
+  ["skel_requant_runtime.cuh", "req_rt_scale_dec"],
+  ["skel_requant_runtime.cuh", "req_rt_e4m3_dec"],
+  ["skel_requant_runtime.cuh", "req_rt_fp4_dec"],
+  ["skel_requant_runtime.cuh", "req_rt_fq2_dec"],
+  ["skel_requant_runtime.cuh", "req_rt_load_elem"],
+  ["skel_requant_runtime.cuh", "req_rt_stats_pass1_amax"],
+]
+primitives = []
+
+[direct_routes."sublayer_l2.req_rt_finalize_stats"]
+cuh = "skel_requant_runtime.cuh"
+sections = [
+  ["skel_requant_runtime.cuh", "req_rt_finalize_stats"],
+]
+primitives = []
+
+[direct_routes."sublayer_l2.req_rt_stats_slab"]
+cuh = "skel_requant_runtime.cuh"
+sections = [
+  ["skel_requant_runtime.cuh", "req_rt_warp_sum"],
+  ["skel_requant_runtime.cuh", "req_rt_warp_max"],
+  ["skel_requant_runtime.cuh", "req_rt_scale_dec"],
+  ["skel_requant_runtime.cuh", "req_rt_e4m3_dec"],
+  ["skel_requant_runtime.cuh", "req_rt_fp4_dec"],
+  ["skel_requant_runtime.cuh", "req_rt_fq2_dec"],
+  ["skel_requant_runtime.cuh", "req_rt_load_elem"],
+  ["skel_requant_runtime.cuh", "req_rt_stats_slab"],
+]
+primitives = []
+
+[direct_routes."spec_ctrl.spec_accept_reject"]
+cuh = "skel_embed_sample_spec.cuh"
+sections = [["skel_embed_sample_spec.cuh", "philox_rng"], ["skel_embed_sample_spec.cuh", "spec_accept_reject"]]
+primitives = ["warp_sum_f32"]
+bench_section = "spec_accept_reject"
+
+[direct_routes."moe_route.topk_softmax"]
+cuh = "skel_moe_route.cuh"
+sections = [["skel_moe_route.cuh", "moe_topk_shared"], ["skel_moe_route.cuh", "moe_topk_softmax"]]
+primitives = ["cody_waite_exp"]
+
+[direct_routes."moe_route.topk_sigmoid"]
+cuh = "skel_moe_route.cuh"
+sections = [["skel_moe_route.cuh", "moe_topk_shared"], ["skel_moe_route.cuh", "moe_score_sigmoid"], ["skel_moe_route.cuh", "moe_topk_sigmoid"]]
+primitives = ["@fast_sigmoid"]
+
+[direct_routes."moe_route.route_dedup_ballot"]
+cuh = "skel_moe_route.cuh"
+sections = [["skel_moe_route.cuh", "moe_route_dedup_ballot"]]
+primitives = []
+
+[direct_routes."moe_route.topk_bias_zero_expert"]
+cuh = "skel_moe_route.cuh"
+sections = [["skel_moe_route.cuh", "moe_topk_shared"], ["skel_moe_route.cuh", "moe_score_sigmoid"], ["skel_moe_route.cuh", "moe_topk_bias_zero_expert"]]
+primitives = ["@fast_sigmoid"]
+
+[direct_routes."trellis_dp.prmt_fp32"]
+cuh = "skel_trellis_dp.cuh"
+sections = [["skel_trellis_dp.cuh", "trellis_dp_core"], ["skel_trellis_dp.cuh", "trellis_dp_prmt_fp32"]]
+primitives = []
+bench_section = "trellis_dp_prmt"
+
+[direct_routes."trellis_dp.vabsdiff4_int"]
+cuh = "skel_trellis_dp.cuh"
+sections = [["skel_trellis_dp.cuh", "trellis_dp_core"], ["skel_trellis_dp.cuh", "trellis_dp_vabsdiff4_int"]]
+primitives = ["vabsdiff4_sq_u8"]
+bench_section = "trellis_dp_vabsdiff4"
+
+[direct_routes."lm_head_screen.q8_cert"]
+cuh = "skel_lm_head_screen.cuh"
+sections = [["skel_gemv_quant.cuh", "gemv_dp4a_u4"], ["skel_lm_head_screen.cuh", "lm_head_q8_cert"]]
+primitives = ["dp4a_s8", "@ef_u4", "i2f_magic", "f16_bits_to_f32", "warp_sum_f32"]
+
+[direct_routes."lm_head_screen.bitplane_screen"]
+cuh = "skel_lm_head_screen.cuh"
+sections = [["skel_lm_head_screen.cuh", "lm_head_bitplane_screen"]]
+primitives = ["dp4a_s8", "@ef_u4", "i2f_magic", "f16_bits_to_f32", "q4_swar_s8"]
+
+[direct_routes."gdn_ssm.delta_decode"]
+cuh = "skel_gdn_ssm.cuh"
+sections = [["skel_gdn_ssm.cuh", "gdn_delta_shared"], ["skel_gdn_ssm.cuh", "gdn_delta_decode"]]
+primitives = []
+
+[direct_routes."gdn_ssm.kda_decode"]
+cuh = "skel_gdn_ssm.cuh"
+sections = [["skel_gdn_ssm.cuh", "gdn_delta_shared"], ["skel_gdn_ssm.cuh", "gdn_kda_decode"]]
+primitives = ["@fast_sigmoid"]
+
+[direct_routes."gdn_ssm.wy_chunk"]
+cuh = "skel_gdn_ssm.cuh"
+sections = [["skel_gdn_ssm.cuh", "gdn_wy_apply_v"], ["skel_gdn_ssm.cuh", "gdn_wy_chunk"]]
+primitives = ["warp_sum_f32"]
+
+[direct_routes."gdn_ssm.wy_chunk_ozaki2"]
+cuh = "skel_gdn_ssm.cuh"
+sections = [["skel_gdn_ssm.cuh", "gdn_wy_apply_v"], ["skel_gdn_ssm.cuh", "gdn_wy_chunk_ozaki2"]]
+primitives = ["dp4a_s8", "fast_rcp_zero_mufu", "@absmax_u32"]
+
+[direct_routes."gdn_ssm.deferred_rollback"]
+cuh = "skel_gdn_ssm.cuh"
+sections = [["skel_gdn_ssm.cuh", "gdn_deferred_rollback"]]
+primitives = []
+
+[direct_routes."gdn_ssm.mamba2_ssd_chunk_scan"]
+cuh = "skel_mamba2_ssd.cuh"
+sections = [["skel_mamba2_ssd.cuh", "mamba2_ssd_chunk_scan"]]
+primitives = ["cody_waite_exp", "warp_sum_f32"]
+
+[direct_routes."sublayer_l2.ring_poll_ctrl"]
+cuh = "skel_autonomous_ring.cuh"
+sections = [["skel_autonomous_ring.cuh", "ring_poll_ctrl"]]
+primitives = ["@ring_u64", "@ring_ext"]
+bench_section = "ring_poll_ctrl"
+
+[direct_routes."sublayer_l2.ring_commit_ctrl"]
+cuh = "skel_autonomous_ring.cuh"
+sections = [["skel_autonomous_ring.cuh", "ring_commit_ctrl"]]
+primitives = ["@ring_u64", "@ring_ext"]
+bench_section = "ring_commit_ctrl"
+
+[direct_routes."sublayer_l2.cuda_graph_while"]
+cuh = "skel_graph_sublayer.cuh"
+sections = [["skel_graph_sublayer.cuh", "l2_cuda_graph_while"]]
+primitives = []
+
+[direct_routes."sublayer_l2.gate_up_act_i8out"]
+cuh = "skel_graph_sublayer.cuh"
+sections = [["skel_graph_sublayer.cuh", "l2_pack4_warp"], ["skel_graph_sublayer.cuh", "l2_gate_up_act_i8out"]]
+primitives = ["dp4a_s8", "fast_rcp_zero_mufu", "@max_nonneg", "@fast_silu", "fast_sqrelu", "@fast_gelu", "f32_to_ue8m7", "ue8m7_to_f32"]
+
+[direct_routes."sublayer_l2.down_resadd_norm"]
+cuh = "skel_graph_sublayer.cuh"
+sections = [["skel_norm_quant_epi.cuh", "epi_cta_sum_absmax"], ["skel_graph_sublayer.cuh", "l2_pack4_warp"], ["skel_graph_sublayer.cuh", "l2_down_common"], ["skel_graph_sublayer.cuh", "l2_down_resadd_norm"]]
+primitives = ["dp4a_s8", "fast_rcp_zero_mufu", "@absmax_u32", "warp_sum_f32"]
+
+[direct_routes."sublayer_l2.down_resadd_norm_i8"]
+cuh = "skel_graph_sublayer.cuh"
+sections = [["skel_norm_quant_epi.cuh", "epi_cta_sum_absmax"], ["skel_graph_sublayer.cuh", "l2_pack4_warp"], ["skel_graph_sublayer.cuh", "l2_down_common"], ["skel_graph_sublayer.cuh", "l2_down_resadd_norm_i8"]]
+primitives = ["dp4a_s8", "fast_rcp_zero_mufu", "@absmax_u32", "warp_sum_f32", "f32_to_ue8m7", "ue8m7_to_f32"]
+
+[direct_routes."moe_gemm.router_plan_last_cta"]
+cuh = "skel_moe_gemm.cuh"
+sections = [["skel_moe_gemm.cuh", "moe_router_plan_last_cta"]]
+primitives = ["warp_sum_f32", "cody_waite_exp"]
+
+[direct_routes."moe_gemm.bucket_slots"]
+cuh = "skel_moe_gemm.cuh"
+sections = [["skel_moe_gemm.cuh", "moe_bucket_slots_by_codec"]]
+primitives = []
+
+[direct_routes."moe_gemm.gather_basis_quant"]
+cuh = "skel_moe_gemm.cuh"
+sections = [["skel_moe_gemm.cuh", "moe_gather_basis_quant"]]
+primitives = ["ue8m7_to_f32", "f32_to_ue8m7", "fwht128_warp", "i8_unpack_zero_i2f", "@absmax_u32", "fast_rcp_zero_mufu", "@quant_pack_sum", "@warp_sum_i32", "dp4a_s8"]
+
+[direct_routes."moe_gemm.scatter_weighted"]
+cuh = "skel_moe_gemm.cuh"
+sections = [["skel_moe_gemm.cuh", "moe_scatter_weighted"]]
+primitives = ["ue8m7_to_f32", "f32_to_ue8m7"]
+
+[direct_routes."moe_gemm.moe_vram_ring_stream"]
+cuh = "skel_autonomous_ring.cuh"
+sections = [["skel_autonomous_ring.cuh", "moe_vram_ring_stream"]]
+primitives = ["dp4a_s8", "@warp_sum_i32", "moe_magic_div", "@ring_u64", "@ring_ext"]
+bench_section = "moe_vram_ring_stream"
+
+[direct_routes."repack.flat_k16b"]
+cuh = "skel_repack.cuh"
+sections = [["skel_repack.cuh", "repack_flat_k16b"]]
+primitives = []
+
+[direct_routes."repack.w8a8_g128"]
+cuh = "skel_repack.cuh"
+sections = [["skel_repack.cuh", "repack_w8a8_g128"]]
+primitives = ["e4m3fn_decode", "e8m0_to_f32", "@absmax_u32", "f32_to_ue8m7", "ue8m7_to_f32", "@quant_pack"]
+
+[direct_routes."repack.ozaki2_soa"]
+cuh = "skel_repack.cuh"
+sections = [["skel_repack.cuh", "repack_absmax_helper"], ["skel_repack.cuh", "repack_ozaki2_soa"]]
+primitives = ["@absmax_u32", "@quant_pack"]
+
+[direct_routes."repack.k5v5_split"]
+cuh = "skel_repack.cuh"
+sections = [["skel_repack.cuh", "repack_absmax_helper"], ["skel_repack.cuh", "repack_k5v5_split"]]
+primitives = ["@absmax_u32", "f32_to_ue8m7", "ue8m7_to_f32"]
+
+[direct_routes."repack.q8_inplace_xpose"]
+cuh = "skel_repack.cuh"
+sections = [["skel_repack.cuh", "repack_q8_inplace_xpose"]]
+primitives = []
+
+[direct_routes."repack.tile_page4k"]
+cuh = "skel_repack.cuh"
+sections = [["skel_repack.cuh", "repack_tile_page4k"]]
+primitives = []
+
+[direct_routes."repack.q4_0_r8"]
+cuh = "skel_repack.cuh"
+sections = [["skel_repack.cuh", "repack_block18_x8"]]
+primitives = ["@ef_u32", "load_u32_pad4_stream", "load_u16_pad4_stream"]
+
+[direct_routes."repack.q2_x8_block"]
+cuh = "skel_repack.cuh"
+sections = [["skel_repack.cuh", "repack_block18_x8"]]
+primitives = ["@ef_u32", "load_u32_pad4_stream", "load_u16_pad4_stream"]
+
+[direct_routes."repack.planar_u4_p1"]
+cuh = "skel_repack.cuh"
+sections = [["skel_repack.cuh", "repack_planar_u4"]]
+primitives = ["@ef_u4"]
+
+[direct_routes."repack.planar_u4_p2"]
+cuh = "skel_repack.cuh"
+sections = [["skel_repack.cuh", "repack_planar_u4"]]
+primitives = ["@ef_u4"]
+
+[direct_routes."repack.planar_u4_p3"]
+cuh = "skel_repack.cuh"
+sections = [["skel_repack.cuh", "repack_planar_u4"]]
+primitives = ["@ef_u4"]
+
+[direct_routes."repack.planar_u4_p4"]
+cuh = "skel_repack.cuh"
+sections = [["skel_repack.cuh", "repack_planar_u4"]]
+primitives = ["@ef_u4"]
+
+[direct_routes."repack.planar_scales_u8"]
+cuh = "skel_repack.cuh"
+sections = [["skel_repack.cuh", "repack_planar_scales"]]
+primitives = []
+
+[direct_routes."repack.planar_scales_u16"]
+cuh = "skel_repack.cuh"
+sections = [["skel_repack.cuh", "repack_planar_scales"]]
+primitives = []
+
+[direct_routes."rung_isa.dp4a_4row"]
+cuh = "skel_cross_rung_isa.cuh"
+sections = [["skel_cross_rung_isa.cuh", "r0_sm61_dp4a_4row"]]
+primitives = ["dp4a_s8", "@ef_u32", "@warp_sum_i32"]
+
+[direct_routes."rung_isa.hmma_884"]
+cuh = "skel_cross_rung_isa.cuh"
+sections = [["skel_cross_rung_isa.cuh", "r0_sm70_hmma884"]]
+primitives = []
+
+[direct_routes."rung_isa.imma_8816_s8"]
+cuh = "skel_cross_rung_isa.cuh"
+sections = [["skel_cross_rung_isa.cuh", "r_tiled_stage_helpers"], ["skel_cross_rung_isa.cuh", "r1_m8n8_step"], ["skel_cross_rung_isa.cuh", "r1_sm75_imma8816_s8"]]
+primitives = []
+
+[direct_routes."rung_isa.imma_8832_s4"]
+cuh = "skel_cross_rung_isa.cuh"
+sections = [["skel_cross_rung_isa.cuh", "r_tiled_stage_helpers"], ["skel_cross_rung_isa.cuh", "r1_m8n8_step"], ["skel_cross_rung_isa.cuh", "r1_sm75_imma8832_s4"]]
+primitives = []
+
+[direct_routes."rung_isa.bmma_88128_xor"]
+cuh = "skel_cross_rung_isa.cuh"
+sections = [["skel_cross_rung_isa.cuh", "r_tiled_stage_helpers"], ["skel_cross_rung_isa.cuh", "r1_m8n8_step"], ["skel_cross_rung_isa.cuh", "r1_sm75_bmma88128_xor"]]
+primitives = []
+
+[direct_routes."rung_isa.bmma_168256_and"]
+cuh = "skel_cross_rung_isa.cuh"
+sections = [["skel_cross_rung_isa.cuh", "r_tiled_stage_helpers"], ["skel_cross_rung_isa.cuh", "r2_r3_bmma168256_and"]]
+primitives = []
+
+[direct_routes."rung_isa.wgmma_fp8_ws"]
+cuh = "skel_cross_rung_isa.cuh"
+sections = [["skel_cross_rung_isa.cuh", "r3_sm90a_mbar_tma"], ["skel_cross_rung_isa.cuh", "r3_sm90a_wgmma_core"]]
+primitives = []
+
+[direct_routes."rung_isa.wgmma_s8_tma"]
+cuh = "skel_cross_rung_isa.cuh"
+sections = [["skel_cross_rung_isa.cuh", "r3_sm90a_mbar_tma"], ["skel_cross_rung_isa.cuh", "r3_sm90a_wgmma_core"]]
+primitives = []
+
+[direct_routes."rung_isa.tcgen05_utcimma"]
+cuh = "skel_cross_rung_isa.cuh"
+sections = [["skel_cross_rung_isa.cuh", "r4_tcgen05_helpers"], ["skel_cross_rung_isa.cuh", "r4_sm100a_tcgen05_core"], ["skel_cross_rung_isa.cuh", "r4_sm100a_tcgen05_fp32_out"]]
+primitives = []
+
+[direct_routes."rung_isa.tcgen05_utcomma_fp4"]
+cuh = "skel_cross_rung_isa.cuh"
+sections = [["skel_cross_rung_isa.cuh", "r4_tcgen05_helpers"], ["skel_cross_rung_isa.cuh", "r4_sm100a_tcgen05_core"], ["skel_cross_rung_isa.cuh", "r4_sm100a_tcgen05_fp32_out"]]
+primitives = []
+
+[direct_routes."rung_isa.tcgen05_utcomma_fp4_i8"]
+cuh = "skel_cross_rung_isa.cuh"
+sections = [["skel_cross_rung_isa.cuh", "r4_tcgen05_helpers"], ["skel_cross_rung_isa.cuh", "r4_sm100a_tcgen05_core"], ["skel_cross_rung_isa.cuh", "r4_sm100a_tcgen05_i8_out"]]
+primitives = ["ue8m7_to_f32", "f32_to_ue8m7", "fast_rcp_zero_mufu", "quant_pack_sm80"]
+
+[direct_routes."rung_isa.tcgen05_s8_tma"]
+cuh = "skel_cross_rung_isa.cuh"
+sections = [["skel_cross_rung_isa.cuh", "r3_sm90a_mbar_tma"], ["skel_cross_rung_isa.cuh", "r4_tcgen05_helpers"], ["skel_cross_rung_isa.cuh", "r4_sm100a_tcgen05_s8_core"]]
+primitives = []
+
+[direct_routes."rung_isa.omma_sf_nvfp4"]
+cuh = "skel_cross_rung_isa.cuh"
+sections = [["skel_cross_rung_isa.cuh", "r5_sm120a_omma_sf_accum"], ["skel_cross_rung_isa.cuh", "r5_sm120a_omma_sf_core"]]
+primitives = []
+
+[direct_routes."rung_isa.omma_sf_nvfp4_i8"]
+cuh = "skel_cross_rung_isa.cuh"
+sections = [["skel_cross_rung_isa.cuh", "r5_sm120a_omma_sf_accum"], ["skel_cross_rung_isa.cuh", "r5_sm120a_omma_sf_i8_out"]]
+primitives = ["ue8m7_to_f32", "f32_to_ue8m7", "fast_rcp_zero_mufu", "quant_pack_sm80"]
+
+[direct_routes."rung_isa.omma_sf_mxfp4"]
+cuh = "skel_cross_rung_isa.cuh"
+sections = [["skel_cross_rung_isa.cuh", "r5_sm120a_omma_sf_accum"], ["skel_cross_rung_isa.cuh", "r5_sm120a_omma_sf_core"]]
+primitives = []
+
+[direct_routes."rung_isa.omma_sf_mxfp4_i8"]
+cuh = "skel_cross_rung_isa.cuh"
+sections = [["skel_cross_rung_isa.cuh", "r5_sm120a_omma_sf_accum"], ["skel_cross_rung_isa.cuh", "r5_sm120a_omma_sf_i8_out"]]
+primitives = ["ue8m7_to_f32", "f32_to_ue8m7", "fast_rcp_zero_mufu", "quant_pack_sm80"]
+
+[direct_routes."rung_isa.transposed_imma_s8"]
+cuh = "skel_cross_rung_isa.cuh"
+sections = [["skel_cross_rung_isa.cuh", "r5_sm120a_transposed_imma"]]
+primitives = ["mma_imma_sm80"]
+
+[direct_routes."block_ldlq.hessian_prep"]
+cuh = "skel_block_ldlq.cuh"
+sections = [["skel_block_ldlq.cuh", "ldlq_math"], ["skel_block_ldlq.cuh", "ldlq_tile8"], ["skel_block_ldlq.cuh", "ldlq_hessian_prep"]]
+primitives = []
+[direct_routes."block_ldlq.chol_inv"]
+cuh = "skel_block_ldlq.cuh"
+sections = [["skel_block_ldlq.cuh", "ldlq_math"], ["skel_block_ldlq.cuh", "ldlq_tile8"], ["skel_block_ldlq.cuh", "ldlq_chol_inv"]]
+primitives = []
+[direct_routes."block_ldlq.step_scalar"]
+cuh = "skel_block_ldlq.cuh"
+sections = [["skel_block_ldlq.cuh", "ldlq_math"], ["skel_block_ldlq.cuh", "ldlq_quant"], ["skel_block_ldlq.cuh", "ldlq_step_scalar"]]
+primitives = []
+[direct_routes."block_ldlq.step_tile16"]
+cuh = "skel_block_ldlq.cuh"
+sections = [["skel_block_ldlq.cuh", "ldlq_math"], ["skel_block_ldlq.cuh", "ldlq_quant"], ["skel_block_ldlq.cuh", "ldlq_step_tile16"]]
+primitives = []
+
+[direct_routes."dequant_tile.bf16"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t0_fp16_bf16"]]
+primitives = ["bf16_bits_to_f32", "f16_bits_to_f32"]
+[direct_routes."dequant_tile.fp16"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t0_fp16_bf16"]]
+primitives = ["bf16_bits_to_f32", "f16_bits_to_f32"]
+[direct_routes."dequant_tile.fp8_e4m3_b128"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_nvfp4_fp8.cuh", "fp8_sc_b128"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t1_fp8_helper"], ["skel_dequant_tile.cuh", "dequant_t1_fp8_b128"]]
+primitives = ["e4m3fn_decode"]
+[direct_routes."dequant_tile.mxfp8"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_nvfp4_fp8.cuh", "fp8_sc_b32"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t1_fp8_helper"], ["skel_dequant_tile.cuh", "dequant_t1_mxfp8"]]
+primitives = ["e4m3fn_decode", "e8m0_to_f32"]
+[direct_routes."dequant_tile.int8_row"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t1_int8_row"]]
+primitives = ["i8_unpack_zero_i2f"]
+[direct_routes."dequant_tile.q8_0"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_stream_blk"]]
+primitives = ["f16_bits_to_f32", "load_u16_2b", "load_u32_2b", "e8m0_to_f32", "@ef_u32", "e2m3_swar_s8", "i8_unpack_zero_i2f"]
+[direct_routes."dequant_tile.mxfp6_e2m3"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_stream_blk"]]
+primitives = ["f16_bits_to_f32", "load_u16_2b", "load_u32_2b", "e8m0_to_f32", "@ef_u32", "e2m3_swar_s8", "i8_unpack_zero_i2f"]
+[direct_routes."dequant_tile.q6_k"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_gguf_u32_q6k"]]
+primitives = ["f16_bits_to_f32", "load_u16_2b", "load_u32_pad4_stream"]
+[direct_routes."dequant_tile.nvfp4"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_nvfp4_fp8.cuh", "modern_e2m1_nib"], ["skel_nvfp4_fp8.cuh", "modern_ue4m3_f32"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t3_nvfp4"]]
+primitives = ["e4m3fn_decode", "load_u32_pad4_stream"]
+[direct_routes."dequant_tile.mxfp4"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_k32_4b"]]
+primitives = ["e8m0_to_f32", "mxfp4_raw4_s8", "f16_bits_to_f32", "q4_swar_s8", "i8_unpack_zero_i2f"]
+[direct_routes."dequant_tile.int4_g128"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_k32_4b"]]
+primitives = ["e8m0_to_f32", "mxfp4_raw4_s8", "f16_bits_to_f32", "q4_swar_s8", "i8_unpack_zero_i2f"]
+[direct_routes."dequant_tile.q4_0"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_k32_4b"]]
+primitives = ["e8m0_to_f32", "mxfp4_raw4_s8", "f16_bits_to_f32", "q4_swar_s8", "i8_unpack_zero_i2f"]
+[direct_routes."dequant_tile.q4_k"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_gguf_quants.cuh", "gguf_hlp_scale_k4"], ["skel_gguf_quants.cuh", "gguf_hlp_k45"], ["skel_gguf_quants.cuh", "gguf_hlp_read_byte"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_generic"], ["skel_gguf_quants.cuh", "gguf_codec_q4_k"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_gguf_elem"]]
+primitives = ["f16_bits_to_f32", "load_u16_2b", "load_u32_2b"]
+[direct_routes."dequant_tile.dict4d_sym64_12b"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_exl3_fitq2.cuh", "vdict_dict4d_sym64_12b"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_vdict_sym64"]]
+primitives = ["sym64_swar_neg", "i8_unpack_zero_i2f"]
+[direct_routes."dequant_tile.tq1_0"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_gguf_quants.cuh", "gguf_hlp_trit_step"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_gguf_u32_tq10"]]
+primitives = ["f16_bits_to_f32", "load_u16_2b", "load_u32_pad4_stream"]
+[direct_routes."dequant_tile.trit5"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_gguf_quants.cuh", "gguf_hlp_trit_step"], ["skel_gguf_quants.cuh", "gguf_hlp_read_byte"], ["skel_gguf_quants.cuh", "gguf_codec_trit5"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_gguf_elem"]]
+primitives = ["f16_bits_to_f32", "load_u16_2b", "load_u32_2b", "trit5_base3_step"]
+[direct_routes."dequant_tile.q1_0_g128"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_gguf_quants.cuh", "gguf_hlp_read_byte"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_u8"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_4w"], ["skel_gguf_quants.cuh", "gguf_codec_q1_0_g128"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_gguf_elem"]]
+primitives = ["f16_bits_to_f32", "load_u16_2b", "load_u32_2b", "extract_s8_i2f", "spread1_pm1"]
+[direct_routes."dequant_tile.fq0p5"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_exl3_fitq2.cuh", "fitq2_fam_v16_lin"], ["skel_exl3_fitq2.cuh", "fitq2_decode"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t6_fitq2"]]
+primitives = ["trellis_k0"]
+[direct_routes."dequant_tile.fq0p75"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_exl3_fitq2.cuh", "fitq2_fam_v16_tern"], ["skel_exl3_fitq2.cuh", "fitq2_decode"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t6_fitq2"]]
+primitives = ["trellis_k0"]
+[direct_routes."dequant_tile.fq1"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_exl3_fitq2.cuh", "fitq2_fam_u4_v8"], ["skel_exl3_fitq2.cuh", "fitq2_decode"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t6_fitq2"]]
+primitives = ["trellis_k0"]
+[direct_routes."dequant_tile.fq1p25"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_exl3_fitq2.cuh", "fitq2_fam_q2"], ["skel_exl3_fitq2.cuh", "fitq2_decode"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t6_fitq2"]]
+primitives = ["trellis_k0", "trellis_k1"]
+[direct_routes."dequant_tile.fq1p5"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_exl3_fitq2.cuh", "fitq2_fam_q2"], ["skel_exl3_fitq2.cuh", "fitq2_decode"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t6_fitq2"]]
+primitives = ["trellis_k0", "trellis_k1"]
+[direct_routes."dequant_tile.fq1p75"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_exl3_fitq2.cuh", "fitq2_fam_q2"], ["skel_exl3_fitq2.cuh", "fitq2_decode"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t6_fitq2"]]
+primitives = ["trellis_k0", "trellis_k1"]
+[direct_routes."dequant_tile.fq2"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_exl3_fitq2.cuh", "fitq2_fam_q3"], ["skel_exl3_fitq2.cuh", "fitq2_decode"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t6_fitq2"]]
+primitives = ["trellis_k0", "trellis_k1", "trellis_q3_op"]
+[direct_routes."dequant_tile.fq2p5"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_exl3_fitq2.cuh", "fitq2_fam_q3"], ["skel_exl3_fitq2.cuh", "fitq2_decode"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t6_fitq2"]]
+primitives = ["trellis_k0", "trellis_k1", "trellis_q3_op"]
+[direct_routes."dequant_tile.fq3"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_exl3_fitq2.cuh", "fitq2_fam_q2"], ["skel_exl3_fitq2.cuh", "fitq2_decode"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t6_fitq2"]]
+primitives = ["trellis_k0", "trellis_k1"]
+[direct_routes."dequant_tile.fq3p5"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_exl3_fitq2.cuh", "fitq2_fam_q2"], ["skel_exl3_fitq2.cuh", "fitq2_decode"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t6_fitq2"]]
+primitives = ["trellis_k0", "trellis_k1"]
+[direct_routes."dequant_tile.fq4"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_exl3_fitq2.cuh", "fitq2_fam_q3"], ["skel_exl3_fitq2.cuh", "fitq2_decode"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t6_fitq2"]]
+primitives = ["trellis_k0", "trellis_k1", "trellis_q3_op"]
+[direct_routes."dequant_tile.fq4p5"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_exl3_fitq2.cuh", "fitq2_fam_q3"], ["skel_exl3_fitq2.cuh", "fitq2_decode"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t6_fitq2"]]
+primitives = ["trellis_k0", "trellis_k1", "trellis_q3_op"]
+[direct_routes."dequant_tile.fq5"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_exl3_fitq2.cuh", "fitq2_fam_q3"], ["skel_exl3_fitq2.cuh", "fitq2_decode"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t6_fitq2"]]
+primitives = ["trellis_k0", "trellis_k1", "trellis_q3_op"]
+[direct_routes."dequant_tile.fq5p5"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_exl3_fitq2.cuh", "fitq2_fam_q3"], ["skel_exl3_fitq2.cuh", "fitq2_decode"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t6_fitq2"]]
+primitives = ["trellis_k0", "trellis_k1", "trellis_q3_op"]
+[direct_routes."dequant_tile.fq6"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_exl3_fitq2.cuh", "fitq2_fam_q4"], ["skel_exl3_fitq2.cuh", "fitq2_decode"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t6_fitq2"]]
+primitives = ["trellis_k0", "trellis_k1", "trellis_q4_op"]
+[direct_routes."dequant_tile.fitq_t2"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_exl3_fitq2.cuh", "fitq2_fam_syav"], ["skel_exl3_fitq2.cuh", "fitq2_decode"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t6_fitq2"]]
+primitives = []
+[direct_routes."dequant_tile.fitq_t2p5"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_exl3_fitq2.cuh", "fitq2_fam_syav"], ["skel_exl3_fitq2.cuh", "fitq2_decode"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t6_fitq2"]]
+primitives = []
+[direct_routes."dequant_tile.fitq_t3"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_exl3_fitq2.cuh", "fitq2_fam_syav"], ["skel_exl3_fitq2.cuh", "fitq2_decode"], ["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t6_fitq2"]]
+primitives = []
+[direct_routes."dequant_tile.exl3_bytesum_2b"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t5_exl3_bytesum"]]
+primitives = ["exl3_hash", "byte_sum_u8x4"]
+[direct_routes."dequant_tile.exl3_bytesum_3b"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t5_exl3_bytesum"]]
+primitives = ["exl3_hash", "byte_sum_u8x4"]
+[direct_routes."dequant_tile.exl3_bytesum_4b"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t5_exl3_bytesum"]]
+primitives = ["exl3_hash", "byte_sum_u8x4"]
+[direct_routes."dequant_tile.exl3_bytesum_5b"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t5_exl3_bytesum"]]
+primitives = ["exl3_hash", "byte_sum_u8x4"]
+[direct_routes."dequant_tile.exl3_bytesum_6b"]
+cuh = "skel_dequant_tile.cuh"
+sections = [["skel_dequant_tile.cuh", "dequant_tile_core"], ["skel_dequant_tile.cuh", "dequant_t4_t5_exl3_bytesum"]]
+primitives = ["exl3_hash", "byte_sum_u8x4"]
+
+[planar_imma_sections]
+mxfp6_e2m3_planar = "planar_imma_mxfp6_e2m3"
+mxint8_planar = "planar_imma_mxint8"
+q4_1_planar = "planar_imma_q4_1"
+q2_0_planar = "planar_imma_q2_0"
+nf4_planar = "planar_imma_nf4"
+
+[ext_gemv_prims]
+q4_1 = ["warp_sum_f32", "dp4a_s8", "dp4a_u8s8", "@ef_u32", "f16_bits_to_f32"]
+q5_0 = ["warp_sum_f32", "dp4a_s8", "dp4a_u8s8", "@ef_u32", "load_u32_pad4_stream", "load_u16_pad4_stream", "q5_pack_u8x4", "f16_bits_to_f32"]
+q5_1 = ["warp_sum_f32", "dp4a_s8", "dp4a_u8s8", "@ef_u32", "@ef_u2", "q5_pack_u8x4", "f16_bits_to_f32"]
+q6_0 = ["warp_sum_f32", "dp4a_s8", "dp4a_u8s8", "@ef_u32", "load_u32_pad4_stream", "load_u16_pad4_stream", "f16_bits_to_f32"]
+q8_1 = ["warp_sum_f32", "dp4a_s8", "@ef_u32", "f16_bits_to_f32"]
+q8_k = ["warp_sum_f32", "dp4a_s8", "@ef_u32"]
+q8_k64 = ["warp_sum_f32", "dp4a_s8", "@ef_u32"]
+q8_k128 = ["warp_sum_f32", "dp4a_s8", "@ef_u32"]
+q2_0 = ["warp_sum_f32", "dp4a_s8", "dp4a_u8s8", "@ef_u32", "load_u32_pad4_stream", "load_u16_pad4_stream", "unpack_u2x4", "f16_bits_to_f32"]
+pq1_0 = ["warp_sum_f32", "dp4a_s8", "dp4a_u8s8", "@ef_u32", "load_u32_pad4_stream", "load_u16_pad4_stream", "f16_bits_to_f32"]
+pq2_0 = ["warp_sum_f32", "dp4a_s8", "dp4a_u8s8", "@ef_u32", "load_u32_pad4_stream", "load_u16_pad4_stream", "unpack_u2x4", "f16_bits_to_f32"]
+pq2_0m = ["warp_sum_f32", "dp4a_s8", "dp4a_u8s8", "@ef_u32", "unpack_u2x4", "f16_bits_to_f32"]
+mxfp6_e2m3 = ["warp_sum_f32", "dp4a_s8", "@ef_u32", "load_u32_pad4_stream", "e2m3_swar_s8", "e8m0_to_f32"]
+mxfp6_e3m2 = ["warp_sum_f32", "dp4a_s8", "@ef_u32", "load_u32_pad4_stream", "e8m0_to_f32"]
+mxint8 = ["warp_sum_f32", "dp4a_s8", "@ef_u32", "load_u32_pad4_stream", "e8m0_to_f32"]
+fp8_e4m3_row = ["warp_sum_f32", "@ef_u4", "e4m3fn_decode", "e4m3fnuz_decode"]
+fp8_e4m3fnuz_row = ["warp_sum_f32", "@ef_u4", "e4m3fn_decode", "e4m3fnuz_decode"]
+nf4 = ["warp_sum_f32", "dp4a_s8", "@ef_u32", "load_u32_pad4_stream", "load_u16_pad4_stream", "f16_bits_to_f32"]
+awq_u4_zp_g128 = ["warp_sum_f32", "dp4a_s8", "dp4a_u8s8", "@ef_u32", "f16_bits_to_f32"]
+int3_g128 = ["warp_sum_f32", "dp4a_s8", "dp4a_u8s8", "@ef_u32", "load_u32_pad4_stream", "f16_bits_to_f32"]
+bf16_pass = ["warp_sum_f32", "@ef_u4", "bf16_bits_to_f32"]
+exl3_half_mcg = ["warp_sum_f32", "@ef_u32", "load_u32_pad4_stream", "f16_bits_to_f32", "exl3_hash", "byte_sum_u8x4"]
+exl3_half_mul1 = ["warp_sum_f32", "@ef_u32", "load_u32_pad4_stream", "f16_bits_to_f32", "exl3_hash", "byte_sum_u8x4"]
+prog23_q2 = ["warp_sum_f32", "dp4a_s8", "@ef_u32", "load_u32_pad4_stream", "load_u16_pad4_stream"]
+prog23_q3 = ["warp_sum_f32", "dp4a_s8", "@ef_u32", "load_u32_pad4_stream", "load_u16_pad4_stream"]
+sushi_e2m2 = ["warp_sum_f32", "dp4a_s8", "dp4a_u8s8", "@ef_u32", "q6_pack_u8x4"]
+
+[ext_gemv_section_groups]
+shfl_u32 = ["q4_1", "q5_0", "q6_0", "q8_1", "q8_k", "q8_k64", "q8_k128", "pq2_0m", "mxfp6_e2m3", "mxfp6_e3m2", "mxint8", "awq_u4_zp_g128", "int3_g128", "sushi_e2m2"]
+hdr_u32 = ["q4_1", "q8_1", "q8_k", "q8_k64", "q8_k128", "pq2_0m", "mxfp6_e2m3", "mxfp6_e3m2", "mxint8", "awq_u4_zp_g128", "int3_g128", "sushi_e2m2"]
+hdr_u32_ef = ["q4_1", "q8_1", "q8_k", "q8_k64", "q8_k128", "pq2_0m", "awq_u4_zp_g128", "int3_g128"]
+hdr_u8_pad4 = ["mxfp6_e2m3", "mxfp6_e3m2", "mxint8"]
+shfl_u16 = ["q5_0", "q6_0", "q2_0", "pq1_0", "pq2_0", "nf4"]
+hdr_u16 = ["q2_0", "pq1_0", "pq2_0", "nf4"]
+dm_dot = ["q4_1", "pq2_0m"]
+u2_dot = ["q2_0", "pq2_0"]
+shfl_u2 = ["q5_1"]
+emit_scaled = ["fp8_e4m3_row", "fp8_e4m3fnuz_row", "exl3_half_mcg", "exl3_half_mul1", "prog23_q2", "prog23_q3"]
+no_run = ["bf16_pass"]
+
+[ext_gemv_leaf_section]
+q4_1 = "gemv_ext_q4_1"
+q5_0 = "gemv_ext_q5_0"
+q5_1 = "gemv_ext_q5_1"
+q6_0 = "gemv_ext_q6_0"
+q8_1 = "gemv_ext_q8_1"
+q8_k = "gemv_ext_q8_k"
+q8_k64 = "gemv_ext_q8_k64"
+q8_k128 = "gemv_ext_q8_k128"
+q2_0 = "gemv_ext_q2_0"
+pq1_0 = "gemv_ext_pq1_0"
+pq2_0 = "gemv_ext_pq2_0"
+pq2_0m = "gemv_ext_pq2_0m"
+mxfp6_e2m3 = "gemv_ext_mxfp6_e2m3"
+mxfp6_e3m2 = "gemv_ext_mxfp6_e3m2"
+mxint8 = "gemv_ext_mxint8"
+fp8_e4m3_row = "gemv_ext_fp8_row"
+fp8_e4m3fnuz_row = "gemv_ext_fp8_row"
+nf4 = "gemv_ext_nf4"
+awq_u4_zp_g128 = "gemv_ext_awq_u4_zp_g128"
+int3_g128 = "gemv_ext_int3_g128"
+bf16_pass = "gemv_ext_bf16_pass"
+exl3_half_mcg = "gemv_ext_exl3_half"
+exl3_half_mul1 = "gemv_ext_exl3_half"
+prog23_q2 = "gemv_ext_prog23"
+prog23_q3 = "gemv_ext_prog23"
+sushi_e2m2 = "gemv_ext_sushi_e2m2"
+
+[wrapper_anchors]
+gemv_core = "gemv_fp8_row"
+imma_swapab = "imma_s4_splitk_reduce"
+attn_decode = "attn_mla_swa_part_params"
+
+[classic_gemv_routes]
+q8_0 = { sections = [["skel_gemv_quant.cuh", "gemv_half_struct"], ["skel_gemv_quant.cuh", "gemv_dp4a_u4"], ["skel_gemv_quant.cuh", "gemv_emit_f32_bare"], ["skel_gemv_quant.cuh", "gemv_loader_q8_0"], ["skel_gemv_quant.cuh", "gemv_core"]], primitives = ["dp4a_s8", "i2f_magic", "warp_sum_f32", "@ef_u32", "f16_bits_to_f32"] }
+q8_0p = { sections = [["skel_gemv_quant.cuh", "gemv_half_struct"], ["skel_gemv_quant.cuh", "gemv_dp4a_u4"], ["skel_gemv_quant.cuh", "gemv_emit_f32_bare"], ["skel_gemv_quant.cuh", "gemv_loader_q8_0p"], ["skel_gemv_quant.cuh", "gemv_core"]], primitives = ["dp4a_s8", "i2f_magic", "warp_sum_f32", "@ef_u4", "f16_bits_to_f32"] }
+q4_0 = { sections = [["skel_gemv_quant.cuh", "gemv_half_struct"], ["skel_gemv_quant.cuh", "gemv_dp4a_u4"], ["skel_gemv_quant.cuh", "gemv_emit_f32_bare"], ["skel_gemv_quant.cuh", "gemv_loader_q4_0"], ["skel_gemv_quant.cuh", "gemv_core"]], primitives = ["dp4a_s8", "i2f_magic", "warp_sum_f32", "@ef_u4", "f16_bits_to_f32", "q4_swar_s8"] }
+mxfp4 = { sections = [["skel_gemv_quant.cuh", "gemv_half_struct"], ["skel_gemv_quant.cuh", "gemv_dp4a_u4"], ["skel_gemv_quant.cuh", "gemv_emit_f32_bare"], ["skel_gemv_quant.cuh", "gemv_loader_mxfp4"], ["skel_gemv_quant.cuh", "gemv_core"]], primitives = ["dp4a_s8", "i2f_magic", "warp_sum_f32", "@ef_u2", "e8m0_to_f32", "mxfp4_raw4_s8"] }
+int8_row = { sections = [["skel_gemv_quant.cuh", "gemv_dp4a_u4"], ["skel_gemv_quant.cuh", "gemv_emit_i32"], ["skel_gemv_quant.cuh", "gemv_int8_row"]], primitives = ["dp4a_s8", "@ef_u4", "f16_bits_to_f32", "@warp_sum_i32"] }
+int8_g64 = { sections = [["skel_gemv_quant.cuh", "gemv_dp4a_u4"], ["skel_gemv_quant.cuh", "gemv_int8_g64"]], primitives = ["dp4a_s8", "@ef_u4", "i2f_magic", "f16_bits_to_f32"] }
+int4_g128 = { sections = [["skel_gemv_quant.cuh", "gemv_emit_f32_bare"], ["skel_gemv_quant.cuh", "gemv_int4_g128_helpers"], ["skel_gemv_quant.cuh", "gemv_int4_g128"]], primitives = ["dp4a_s8", "@ef_u4", "i2f_magic", "f16_bits_to_f32", "q4_swar_s8", "warp_sum_f32"] }
+lut16 = { sections = [["skel_gemv_quant.cuh", "gemv_emit_i32"], ["skel_gemv_quant.cuh", "gemv_dec_base"], ["skel_gemv_quant.cuh", "gemv_dec_lut16"], ["skel_gemv_quant.cuh", "gemv_4b_codebook_core"]], primitives = ["dp4a_s8", "@ef_u4", "f16_bits_to_f32", "table16_dec8", "@warp_sum_i32"] }
+vq2d_dup4 = { sections = [["skel_gemv_quant.cuh", "gemv_emit_i32"], ["skel_gemv_quant.cuh", "gemv_dec_base"], ["skel_gemv_quant.cuh", "gemv_dec_vq2d_dup4"], ["skel_gemv_quant.cuh", "gemv_4b_codebook_core"]], primitives = ["dp4a_s8", "@ef_u4", "f16_bits_to_f32", "prmt_lo16", "@warp_sum_i32"] }
+sym64_12b = { sections = [["skel_gemv_quant.cuh", "gemv_emit_i32"], ["skel_gemv_quant.cuh", "gemv_sym64_12b"]], primitives = ["dp4a_s8", "@ef_u32", "@ef_u2", "f16_bits_to_f32", "sym64_swar_neg", "@warp_sum_i32"] }
+sym64_16b = { sections = [["skel_gemv_quant.cuh", "gemv_emit_i32"], ["skel_gemv_quant.cuh", "gemv_dec_base"], ["skel_gemv_quant.cuh", "gemv_dec_sym64_16b"], ["skel_gemv_quant.cuh", "gemv_4b_codebook_core"]], primitives = ["dp4a_s8", "@ef_u4", "f16_bits_to_f32", "sym64_swar_neg", "@warp_sum_i32"] }
+mxfp4_s3 = { sections = [["skel_gemv_quant.cuh", "gemv_emit_i32"], ["skel_gemv_quant.cuh", "gemv_dec_base"], ["skel_gemv_quant.cuh", "gemv_dec_mxfp4_s3"], ["skel_gemv_quant.cuh", "gemv_4b_codebook_core"]], primitives = ["dp4a_s8", "@ef_u4", "f16_bits_to_f32", "mxfp4_s3_s8", "@warp_sum_i32"] }
+trellis_2b = { sections = [["skel_gemv_quant.cuh", "gemv_tr_trellis_2b"], ["skel_gemv_quant.cuh", "gemv_trellis_core"]], primitives = ["dp4a_u8s8", "@ef_u4", "f16_bits_to_f32", "trellis_k0", "trellis_k1", "trellis_ring_state", "trellis_q3_op"] }
+trellis_4b = { sections = [["skel_gemv_quant.cuh", "gemv_tr_trellis_4b"], ["skel_gemv_quant.cuh", "gemv_trellis_core"]], primitives = ["dp4a_u8s8", "@ef_u4", "f16_bits_to_f32", "trellis_k0", "trellis_k1", "trellis_ring_state", "trellis_q4_op"] }
+trellis_8b_pair = { sections = [["skel_gemv_quant.cuh", "gemv_tr_trellis_8b_pair"], ["skel_gemv_quant.cuh", "gemv_trellis_core"]], primitives = ["dp4a_s8", "@ef_u4", "f16_bits_to_f32", "trellis_k0", "trellis_k1", "trellis_ring_state", "trellis_q4_op"] }
+
+[modern_gemv_routes]
+nvfp4 = { sections = [["skel_nvfp4_fp8.cuh", "modern_e2m1_nib"], ["skel_nvfp4_fp8.cuh", "modern_ue4m3_f32"], ["skel_nvfp4_fp8.cuh", "modern_gemv_nvfp4_dot"], ["skel_nvfp4_fp8.cuh", "modern_gemv_nvfp4"]], primitives = ["@ef_u32", "e4m3fn_decode", "warp_sum_f32"] }
+nvfp4_i8_ue8m7 = { sections = [["skel_nvfp4_fp8.cuh", "modern_e2m1_nib"], ["skel_nvfp4_fp8.cuh", "modern_ue4m3_f32"], ["skel_nvfp4_fp8.cuh", "modern_gemv_nvfp4_dot"], ["skel_nvfp4_fp8.cuh", "modern_nvfp4_ue8m7_sc"], ["skel_nvfp4_fp8.cuh", "modern_gemv_nvfp4_i8_ue8m7"]], primitives = ["@ef_u32", "e4m3fn_decode", "warp_sum_f32", "ue8m7_to_f32", "f32_to_ue8m7", "@absmax_u32", "@quant_pack", "fast_rcp_zero_mufu", "extract_s8_i2f"] }
+mxfp8 = { sections = [["skel_nvfp4_fp8.cuh", "fp8_dec_e4m3"], ["skel_nvfp4_fp8.cuh", "fp8_sc_b32"], ["skel_nvfp4_fp8.cuh", "modern_gemv_fp8_base"]], primitives = ["@ef_u32", "e4m3fn_decode", "e8m0_to_f32", "warp_sum_f32"] }
+fp8_e4m3_b128 = { sections = [["skel_nvfp4_fp8.cuh", "fp8_dec_e4m3"], ["skel_nvfp4_fp8.cuh", "fp8_sc_b128"], ["skel_nvfp4_fp8.cuh", "modern_gemv_fp8_base"]], primitives = ["@ef_u32", "warp_sum_f32", "e4m3fn_decode"] }
+fp8_e5m2_b128 = { sections = [["skel_nvfp4_fp8.cuh", "fp8_dec_e5m2"], ["skel_nvfp4_fp8.cuh", "fp8_sc_b128"], ["skel_nvfp4_fp8.cuh", "modern_gemv_fp8_base"]], primitives = ["@ef_u32", "warp_sum_f32", "e5m2_decode"] }
+
+[gguf_gemv_routes]
+q2_k = { sections = [["skel_gguf_quants.cuh", "gguf_hlp_idx256"], ["skel_gguf_quants.cuh", "gguf_hlp_read_byte"], ["skel_gguf_quants.cuh", "gguf_codec_q2_k"], ["skel_gguf_quants.cuh", "gguf_gemv_core"]], primitives = ["f16_bits_to_f32", "load_u16_2b", "warp_sum_f32"] }
+q3_k = { sections = [["skel_gguf_quants.cuh", "gguf_hlp_idx256"], ["skel_gguf_quants.cuh", "gguf_hlp_q3k_sw"], ["skel_gguf_quants.cuh", "gguf_hlp_byte_u32"], ["skel_gguf_quants.cuh", "gguf_hlp_read_byte"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_generic"], ["skel_gguf_quants.cuh", "gguf_codec_q3_k"], ["skel_gguf_quants.cuh", "gguf_gemv_core"]], primitives = ["f16_bits_to_f32", "load_u16_2b", "warp_sum_f32", "load_u32_2b"] }
+q4_k = { sections = [["skel_gguf_quants.cuh", "gguf_hlp_scale_k4"], ["skel_gguf_quants.cuh", "gguf_hlp_k45"], ["skel_gguf_quants.cuh", "gguf_hlp_read_byte"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_generic"], ["skel_gguf_quants.cuh", "gguf_codec_q4_k"], ["skel_gguf_quants.cuh", "gguf_gemv_core"]], primitives = ["f16_bits_to_f32", "load_u16_2b", "warp_sum_f32", "load_u32_2b"] }
+q5_k = { sections = [["skel_gguf_quants.cuh", "gguf_hlp_scale_k4"], ["skel_gguf_quants.cuh", "gguf_hlp_k45"], ["skel_gguf_quants.cuh", "gguf_hlp_read_byte"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_generic"], ["skel_gguf_quants.cuh", "gguf_codec_q5_k"], ["skel_gguf_quants.cuh", "gguf_gemv_core"]], primitives = ["f16_bits_to_f32", "load_u16_2b", "warp_sum_f32", "load_u32_2b"] }
+q6_k = { sections = [["skel_gguf_quants.cuh", "gguf_hlp_read_byte"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_generic"], ["skel_gguf_quants.cuh", "gguf_codec_q6_k"], ["skel_gguf_quants.cuh", "gguf_gemv_core"]], primitives = ["f16_bits_to_f32", "load_u16_2b", "warp_sum_f32"] }
+iq4_nl = { sections = [["skel_gguf_quants.cuh", "gguf_hlp_read_byte"], ["skel_gguf_quants.cuh", "gguf_hlp_iq4_elem"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_u8"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_4w"], ["skel_gguf_quants.cuh", "gguf_codec_iq4_nl"], ["skel_gguf_quants.cuh", "gguf_gemv_core"]], primitives = ["f16_bits_to_f32", "load_u16_2b", "warp_sum_f32", "load_u32_2b", "iq4_nl_lut16", "extract_s8_i2f"] }
+iq4_xs = { sections = [["skel_gguf_quants.cuh", "gguf_hlp_read_byte"], ["skel_gguf_quants.cuh", "gguf_hlp_iq4_elem"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_generic"], ["skel_gguf_quants.cuh", "gguf_codec_iq4_xs"], ["skel_gguf_quants.cuh", "gguf_gemv_core"]], primitives = ["f16_bits_to_f32", "load_u16_2b", "warp_sum_f32", "load_u32_2b", "iq4_nl_lut16"] }
+iq3_xxs = { sections = [["skel_gguf_quants.cuh", "gguf_hlp_iq_idx"], ["skel_gguf_quants.cuh", "gguf_hlp_iq_ksign"], ["skel_gguf_quants.cuh", "gguf_hlp_iq3_dq"], ["skel_gguf_quants.cuh", "gguf_hlp_read_byte"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_generic"], ["skel_gguf_quants.cuh", "gguf_codec_iq3_xxs"], ["skel_gguf_quants.cuh", "gguf_gemv_core"]], primitives = ["f16_bits_to_f32", "load_u16_2b", "warp_sum_f32", "load_u32_2b"] }
+iq3_s = { sections = [["skel_gguf_quants.cuh", "gguf_hlp_iq_idx"], ["skel_gguf_quants.cuh", "gguf_hlp_iq3_dq"], ["skel_gguf_quants.cuh", "gguf_hlp_read_byte"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_generic"], ["skel_gguf_quants.cuh", "gguf_codec_iq3_s"], ["skel_gguf_quants.cuh", "gguf_gemv_core"]], primitives = ["f16_bits_to_f32", "load_u16_2b", "warp_sum_f32"] }
+iq2_xxs = { sections = [["skel_gguf_quants.cuh", "gguf_hlp_iq_idx"], ["skel_gguf_quants.cuh", "gguf_hlp_iq_ksign"], ["skel_gguf_quants.cuh", "gguf_hlp_iq2_dq"], ["skel_gguf_quants.cuh", "gguf_hlp_byte_u32"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_generic"], ["skel_gguf_quants.cuh", "gguf_codec_iq2_xxs"], ["skel_gguf_quants.cuh", "gguf_gemv_core"]], primitives = ["f16_bits_to_f32", "load_u16_2b", "warp_sum_f32", "load_u32_2b"] }
+iq2_xs = { sections = [["skel_gguf_quants.cuh", "gguf_hlp_iq_idx"], ["skel_gguf_quants.cuh", "gguf_hlp_iq_ksign"], ["skel_gguf_quants.cuh", "gguf_hlp_iq2_dq"], ["skel_gguf_quants.cuh", "gguf_hlp_read_byte"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_generic"], ["skel_gguf_quants.cuh", "gguf_codec_iq2_xs"], ["skel_gguf_quants.cuh", "gguf_gemv_core"]], primitives = ["f16_bits_to_f32", "load_u16_2b", "warp_sum_f32"] }
+iq2_s = { sections = [["skel_gguf_quants.cuh", "gguf_hlp_iq_idx"], ["skel_gguf_quants.cuh", "gguf_hlp_iq2_dq"], ["skel_gguf_quants.cuh", "gguf_hlp_read_byte"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_generic"], ["skel_gguf_quants.cuh", "gguf_codec_iq2_s"], ["skel_gguf_quants.cuh", "gguf_gemv_core"]], primitives = ["f16_bits_to_f32", "load_u16_2b", "warp_sum_f32"] }
+iq1_s = { sections = [["skel_gguf_quants.cuh", "gguf_hlp_iq_idx"], ["skel_gguf_quants.cuh", "gguf_hlp_iq1_dq"], ["skel_gguf_quants.cuh", "gguf_hlp_read_byte"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_generic"], ["skel_gguf_quants.cuh", "gguf_codec_iq1_s"], ["skel_gguf_quants.cuh", "gguf_gemv_core"]], primitives = ["f16_bits_to_f32", "load_u16_2b", "warp_sum_f32"] }
+iq1_m = { sections = [["skel_gguf_quants.cuh", "gguf_hlp_iq_idx"], ["skel_gguf_quants.cuh", "gguf_hlp_iq1_dq"], ["skel_gguf_quants.cuh", "gguf_hlp_read_byte"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_generic"], ["skel_gguf_quants.cuh", "gguf_codec_iq1_m"], ["skel_gguf_quants.cuh", "gguf_gemv_core"]], primitives = ["f16_bits_to_f32", "load_u16_2b", "warp_sum_f32"] }
+tq1_0 = { sections = [["skel_gguf_quants.cuh", "gguf_hlp_trit_step"], ["skel_gguf_quants.cuh", "gguf_hlp_read_byte"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_generic"], ["skel_gguf_quants.cuh", "gguf_codec_tq1_0"], ["skel_gguf_quants.cuh", "gguf_gemv_core"]], primitives = ["f16_bits_to_f32", "load_u16_2b", "warp_sum_f32", "load_u32_2b", "trit5_base3_step"] }
+tq2_0 = { sections = [["skel_gguf_quants.cuh", "gguf_hlp_read_byte"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_generic"], ["skel_gguf_quants.cuh", "gguf_codec_tq2_0"], ["skel_gguf_quants.cuh", "gguf_gemv_core"]], primitives = ["f16_bits_to_f32", "load_u16_2b", "warp_sum_f32"] }
+ptq1_0 = { sections = [["skel_gguf_quants.cuh", "gguf_hlp_trit_step"], ["skel_gguf_quants.cuh", "gguf_hlp_read_byte"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_generic"], ["skel_gguf_quants.cuh", "gguf_codec_ptq1_0"], ["skel_gguf_quants.cuh", "gguf_gemv_core"]], primitives = ["f16_bits_to_f32", "load_u16_2b", "warp_sum_f32"] }
+trit5 = { sections = [["skel_gguf_quants.cuh", "gguf_hlp_trit_step"], ["skel_gguf_quants.cuh", "gguf_hlp_read_byte"], ["skel_gguf_quants.cuh", "gguf_codec_trit5"], ["skel_gguf_quants.cuh", "gguf_gemv_core"]], primitives = ["f16_bits_to_f32", "load_u16_2b", "warp_sum_f32", "load_u32_2b", "trit5_base3_step"] }
+q1_0_g128 = { sections = [["skel_gguf_quants.cuh", "gguf_hlp_read_byte"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_u8"], ["skel_gguf_quants.cuh", "gguf_hlp_dot_4w"], ["skel_gguf_quants.cuh", "gguf_codec_q1_0_g128"], ["skel_gguf_quants.cuh", "gguf_gemv_core"]], primitives = ["f16_bits_to_f32", "load_u16_2b", "warp_sum_f32", "load_u32_2b", "extract_s8_i2f", "spread1_pm1"] }
+
+[gguf_imma_routes]
+q2_k = { helpers = ["gguf_hlp_idx256", "gguf_hlp_read_byte"], core = "gguf_imma_core", add_codec = true, add_x_acc = true, add_w_stager = false, add_mma_s8 = true, direct_i8 = false, extra_prims = ["load_u16_2b", "quant_s8_cvt_helper", "pack_s8x4_sm80_helper"] }
+q3_k = { helpers = ["gguf_hlp_q3k_sw"], core = "gguf_imma_q3_k_core", add_codec = false, add_x_acc = false, add_w_stager = false, add_mma_s8 = false, direct_i8 = true, extra_prims = [] }
+q4_k = { helpers = [], core = "gguf_imma_q4_k_core", add_codec = false, add_x_acc = true, add_w_stager = false, add_mma_s8 = true, direct_i8 = false, extra_prims = ["quant_s8_cvt_helper", "pack_s8x4_sm80_helper"] }
+q5_k = { helpers = ["gguf_hlp_scale_k4", "gguf_hlp_k45", "gguf_hlp_read_byte", "gguf_hlp_dot_generic"], core = "gguf_imma_core", add_codec = true, add_x_acc = true, add_w_stager = false, add_mma_s8 = true, direct_i8 = false, extra_prims = ["load_u16_2b", "quant_s8_cvt_helper", "pack_s8x4_sm80_helper", "load_u32_2b"] }
+q6_k = { helpers = ["gguf_hlp_read_byte", "gguf_hlp_dot_generic"], core = "gguf_imma_core", add_codec = true, add_x_acc = true, add_w_stager = false, add_mma_s8 = true, direct_i8 = false, extra_prims = ["load_u16_2b", "quant_s8_cvt_helper", "pack_s8x4_sm80_helper"] }
+iq4_nl = { helpers = ["gguf_hlp_read_byte", "gguf_hlp_dot_u8", "gguf_hlp_dot_4w", "gguf_hlp_iq4_elem"], core = "gguf_imma_direct_core", add_codec = true, add_x_acc = true, add_w_stager = true, add_mma_s8 = true, direct_i8 = true, extra_prims = ["load_u16_2b", "load_u32_2b", "iq4_nl_lut16", "extract_s8_i2f"] }
+iq4_xs = { helpers = ["gguf_hlp_read_byte", "gguf_hlp_iq4_elem", "gguf_hlp_dot_generic"], core = "gguf_imma_direct_core", add_codec = true, add_x_acc = true, add_w_stager = true, add_mma_s8 = true, direct_i8 = true, extra_prims = ["load_u16_2b", "load_u32_2b", "iq4_nl_lut16"] }
+iq3_xxs = { helpers = ["gguf_hlp_iq_idx", "gguf_hlp_iq_ksign", "gguf_hlp_iq3_dq", "gguf_hlp_read_byte", "gguf_hlp_dot_generic"], core = "gguf_imma_core", add_codec = true, add_x_acc = true, add_w_stager = false, add_mma_s8 = true, direct_i8 = false, extra_prims = ["load_u16_2b", "quant_s8_cvt_helper", "pack_s8x4_sm80_helper", "load_u32_2b"] }
+iq3_s = { helpers = ["gguf_hlp_iq_idx", "gguf_hlp_iq3_dq", "gguf_hlp_read_byte", "gguf_hlp_dot_generic"], core = "gguf_imma_core", add_codec = true, add_x_acc = true, add_w_stager = false, add_mma_s8 = true, direct_i8 = false, extra_prims = ["load_u16_2b", "quant_s8_cvt_helper", "pack_s8x4_sm80_helper"] }
+iq2_xxs = { helpers = ["gguf_hlp_iq_idx", "gguf_hlp_iq_ksign", "gguf_hlp_iq2_dq", "gguf_hlp_byte_u32", "gguf_hlp_dot_generic"], core = "gguf_imma_core", add_codec = true, add_x_acc = true, add_w_stager = false, add_mma_s8 = true, direct_i8 = false, extra_prims = ["load_u16_2b", "quant_s8_cvt_helper", "pack_s8x4_sm80_helper", "load_u32_2b"] }
+iq2_xs = { helpers = ["gguf_hlp_iq_idx", "gguf_hlp_iq_ksign", "gguf_hlp_iq2_dq", "gguf_hlp_read_byte", "gguf_hlp_dot_generic"], core = "gguf_imma_core", add_codec = true, add_x_acc = true, add_w_stager = false, add_mma_s8 = true, direct_i8 = false, extra_prims = ["load_u16_2b", "quant_s8_cvt_helper", "pack_s8x4_sm80_helper"] }
+iq2_s = { helpers = ["gguf_hlp_iq_idx", "gguf_hlp_iq2_dq", "gguf_hlp_read_byte", "gguf_hlp_dot_generic"], core = "gguf_imma_core", add_codec = true, add_x_acc = true, add_w_stager = false, add_mma_s8 = true, direct_i8 = false, extra_prims = ["load_u16_2b", "quant_s8_cvt_helper", "pack_s8x4_sm80_helper"] }
+iq1_s = { helpers = ["gguf_hlp_iq_idx", "gguf_hlp_iq1_dq", "gguf_hlp_read_byte", "gguf_hlp_dot_generic"], core = "gguf_imma_core", add_codec = true, add_x_acc = true, add_w_stager = false, add_mma_s8 = true, direct_i8 = false, extra_prims = ["load_u16_2b", "quant_s8_cvt_helper", "pack_s8x4_sm80_helper"] }
+iq1_m = { helpers = ["gguf_hlp_iq_idx", "gguf_hlp_iq1_dq", "gguf_hlp_read_byte", "gguf_hlp_dot_generic"], core = "gguf_imma_core", add_codec = true, add_x_acc = true, add_w_stager = false, add_mma_s8 = true, direct_i8 = false, extra_prims = ["load_u16_2b", "quant_s8_cvt_helper", "pack_s8x4_sm80_helper"] }
+tq1_0 = { helpers = ["gguf_hlp_trit_step", "gguf_hlp_read_byte", "gguf_hlp_dot_generic"], core = "gguf_imma_direct_core", add_codec = true, add_x_acc = true, add_w_stager = true, add_mma_s8 = true, direct_i8 = true, extra_prims = ["load_u16_2b", "load_u32_2b", "trit5_base3_step"] }
+tq2_0 = { helpers = [], core = "gguf_imma_tq2_0_core", add_codec = false, add_x_acc = true, add_w_stager = false, add_mma_s8 = true, direct_i8 = true, extra_prims = [] }
+ptq1_0 = { helpers = ["gguf_hlp_trit_step", "gguf_hlp_read_byte", "gguf_hlp_dot_generic"], core = "gguf_imma_core", add_codec = true, add_x_acc = true, add_w_stager = false, add_mma_s8 = true, direct_i8 = false, extra_prims = ["load_u16_2b", "quant_s8_cvt_helper", "pack_s8x4_sm80_helper"] }
+trit5 = { helpers = ["gguf_hlp_trit_step", "gguf_hlp_read_byte"], core = "gguf_imma_core", add_codec = true, add_x_acc = true, add_w_stager = false, add_mma_s8 = true, direct_i8 = false, extra_prims = ["load_u16_2b", "quant_s8_cvt_helper", "pack_s8x4_sm80_helper", "load_u32_2b", "trit5_base3_step"] }
+q1_0_g128 = { helpers = ["gguf_hlp_read_byte", "gguf_hlp_dot_u8", "gguf_hlp_dot_4w"], core = "gguf_imma_direct_core", add_codec = true, add_x_acc = true, add_w_stager = true, add_mma_s8 = true, direct_i8 = true, extra_prims = ["load_u16_2b", "load_u32_2b", "extract_s8_i2f", "spread1_pm1"] }
+
+[engine_static_routes]
+"modern_nvfp4_k16" = { sections = [["skel_nvfp4_fp8.cuh", "modern_ue4m3_f32"], ["skel_nvfp4_fp8.cuh", "modern_pack_lo4"], ["skel_nvfp4_fp8.cuh", "modern_stage_x_u32"], ["skel_nvfp4_fp8.cuh", "modern_accum_f32x4"], ["skel_nvfp4_fp8.cuh", "modern_store_swapab_f32x4"], ["skel_nvfp4_fp8.cuh", "modern_emit_swapab_tile"], ["skel_nvfp4_fp8.cuh", "modern_nvfp4_row_ptr"], ["skel_nvfp4_fp8.cuh", "modern_nvfp4_k16_mma"], ["skel_nvfp4_fp8.cuh", "modern_nvfp4_k16_common"], ["skel_nvfp4_fp8.cuh", "modern_imma_nvfp4_k16"]], primitives = ["e4m3fn_decode", "mxfp4_raw4_s8", "mma_imma_k16_sm80", "zero_acc_2d"] }
+"modern_nvfp4_k16_i8" = { sections = [["skel_nvfp4_fp8.cuh", "modern_ue4m3_f32"], ["skel_nvfp4_fp8.cuh", "modern_pack_lo4"], ["skel_nvfp4_fp8.cuh", "modern_stage_x_u32"], ["skel_nvfp4_fp8.cuh", "modern_accum_f32x4"], ["skel_nvfp4_fp8.cuh", "modern_nvfp4_row_ptr"], ["skel_nvfp4_fp8.cuh", "modern_nvfp4_k16_mma"], ["skel_nvfp4_fp8.cuh", "modern_nvfp4_k16_smem"], ["skel_nvfp4_fp8.cuh", "modern_nvfp4_ue8m7_sc"], ["skel_nvfp4_fp8.cuh", "modern_emit_swapab_g128_i8"], ["skel_nvfp4_fp8.cuh", "modern_imma_nvfp4_k16_i8"]], primitives = ["e4m3fn_decode", "mxfp4_raw4_s8", "mma_imma_k16_sm80", "zero_acc_2d", "ue8m7_to_f32", "f32_to_ue8m7", "fast_rcp_zero_mufu", "@ef_u32", "dp4a_s8", "warp_sum_f32", "@absmax_u32", "@quant_pack", "extract_s8_i2f"] }
+"modern_nvfp4_2limb_f16" = { sections = [["skel_nvfp4_fp8.cuh", "modern_e2m1_nib"], ["skel_nvfp4_fp8.cuh", "modern_ue4m3_f32"], ["skel_nvfp4_fp8.cuh", "modern_nvfp4_2limb_f16"]], primitives = ["e4m3fn_decode", "load_u16_2b"] }
+"modern_nvfp4_macro128" = { sections = [["skel_nvfp4_fp8.cuh", "modern_ue4m3_f32"], ["skel_nvfp4_fp8.cuh", "modern_pack_lo4"], ["skel_nvfp4_fp8.cuh", "modern_stage_x_u32"], ["skel_nvfp4_fp8.cuh", "modern_accum_f32x4"], ["skel_nvfp4_fp8.cuh", "modern_store_swapab_f32x4"], ["skel_nvfp4_fp8.cuh", "modern_emit_swapab_tile"], ["skel_nvfp4_fp8.cuh", "modern_nvfp4_row_ptr"], ["skel_nvfp4_fp8.cuh", "modern_nvfp4_macro128"]], primitives = ["e4m3fn_decode", "mxfp4_raw4_s8", "mma_imma_sm80"] }
+"dp4a_tiled" = { sections = [["skel_dp4a_legacy.cuh", "dp4a_tiled_gemm"]], primitives = ["dp4a_s8"] }
+"mxfp4_swapab" = { sections = [["skel_imma_gemm.cuh", "imma_stage_u4_common"], ["skel_imma_gemm.cuh", "imma_stage_u4_sm80"], ["skel_imma_gemm.cuh", "imma_mxfp4_swapab_sm80"]], primitives = ["swizzle_xor", "cta_swizzle_pow2", "e8m0_to_f32", "mxfp4_raw4_s8", "cp_async_base_sm80", "cp_async_cg16_sm80", "cp_async_l2_sm80", "ldmatrix_x4_sm75", "mma_imma_sm80", "swapab_tile_geom", "zero_acc_3d"] }
+"imma_s4_sm75" = { sections = [["skel_cross_rung_isa.cuh", "r_tiled_stage_helpers"], ["skel_cross_rung_isa.cuh", "r1_m8n8_step"], ["skel_cross_rung_isa.cuh", "r1_sm75_imma8832_s4"]], primitives = [] }
+"modern_qmma.nvfp4_qmma" = { sections = [["skel_nvfp4_fp8.cuh", "modern_pack_lo4"], ["skel_nvfp4_fp8.cuh", "modern_store_swapab_f32x4"], ["skel_nvfp4_fp8.cuh", "modern_qmma_nvfp4_f32"]], primitives = ["swizzle_xor", "cp_async_base_sm80", "cp_async_cg16_sm80", "ldmatrix_x4_sm75", "ldmatrix_x4_pp", "e2m1_ue4m3_imad_sm89", "mma_qmma_e4m3_f32_sm89", "swapab_tile_geom", "zero_acc_3d"] }
+"modern_qmma.mxfp8" = { sections = [["skel_nvfp4_fp8.cuh", "fp8_sc_b32"], ["skel_nvfp4_fp8.cuh", "fp8_mma_e4m3"], ["skel_nvfp4_fp8.cuh", "modern_stage_x_u32"], ["skel_nvfp4_fp8.cuh", "modern_accum_f32x4"], ["skel_nvfp4_fp8.cuh", "modern_store_swapab_f32x4"], ["skel_nvfp4_fp8.cuh", "modern_emit_swapab_tile"], ["skel_nvfp4_fp8.cuh", "modern_qmma_fp8_common"], ["skel_nvfp4_fp8.cuh", "modern_qmma_fp8_f32"]], primitives = ["e8m0_to_f32", "mma_qmma_e4m3_f32_sm89", "zero_acc_2d"] }
+"modern_qmma.fp8_e4m3_b128" = { sections = [["skel_nvfp4_fp8.cuh", "fp8_sc_b128"], ["skel_nvfp4_fp8.cuh", "fp8_mma_e4m3"], ["skel_nvfp4_fp8.cuh", "modern_stage_x_u32"], ["skel_nvfp4_fp8.cuh", "modern_accum_f32x4"], ["skel_nvfp4_fp8.cuh", "modern_store_swapab_f32x4"], ["skel_nvfp4_fp8.cuh", "modern_emit_swapab_tile"], ["skel_nvfp4_fp8.cuh", "modern_qmma_fp8_common"], ["skel_nvfp4_fp8.cuh", "modern_qmma_fp8_f32"]], primitives = ["mma_qmma_e4m3_f32_sm89", "zero_acc_2d"] }
+"modern_qmma.fp8_e4m3_b128_i8" = { sections = [["skel_nvfp4_fp8.cuh", "fp8_sc_b128"], ["skel_nvfp4_fp8.cuh", "fp8_mma_e4m3"], ["skel_nvfp4_fp8.cuh", "modern_stage_x_u32"], ["skel_nvfp4_fp8.cuh", "modern_accum_f32x4"], ["skel_nvfp4_fp8.cuh", "modern_qmma_fp8_common"], ["skel_nvfp4_fp8.cuh", "modern_emit_swapab_g128_i8"], ["skel_nvfp4_fp8.cuh", "modern_qmma_fp8_i8_ue8m7"]], primitives = ["mma_qmma_e4m3_f32_sm89", "zero_acc_2d", "ue8m7_to_f32", "f32_to_ue8m7", "fast_rcp_zero_mufu", "quant_s8_cvt_helper"] }
+"modern_qmma.fp8_e5m2_b128" = { sections = [["skel_nvfp4_fp8.cuh", "fp8_sc_b128"], ["skel_nvfp4_fp8.cuh", "fp8_mma_e5m2"], ["skel_nvfp4_fp8.cuh", "modern_stage_x_u32"], ["skel_nvfp4_fp8.cuh", "modern_accum_f32x4"], ["skel_nvfp4_fp8.cuh", "modern_store_swapab_f32x4"], ["skel_nvfp4_fp8.cuh", "modern_emit_swapab_tile"], ["skel_nvfp4_fp8.cuh", "modern_qmma_fp8_common"], ["skel_nvfp4_fp8.cuh", "modern_qmma_fp8_f32"]], primitives = ["mma_qmma_e5m2_e4m3_f32_sm89", "zero_acc_2d"] }
+
+[planar_imma_routes]
+sp_2to4_s8 = { pre_sections = ["planar_imma_common"], core_section = "planar_imma_sp_2to4_s8_core", extra_prims = ["mma_imma_sp_s8_sm80"] }
+mxfp6_e2m3_planar = { pre_sections = ["planar_imma_common", "planar_acc_sub", "planar_stage_sb"], core_section = "planar_imma_mxfp6_e2m3", extra_prims = ["mma_imma_sm80", "e8m0_to_f32", "e2m3_scalar_s8", "e2m3_swar_s8"] }
+mxint8_planar = { pre_sections = ["planar_imma_common", "planar_acc_sub", "planar_stage_sb"], core_section = "planar_imma_mxint8", extra_prims = ["mma_imma_sm80", "e8m0_to_f32"] }
+q4_1_planar = { pre_sections = ["planar_imma_common", "planar_acc_sub"], core_section = "planar_imma_q4_1", extra_prims = ["mma_imma_u8s8_sm80", "f16_bits_to_f32"] }
+q2_0_planar = { pre_sections = ["planar_imma_common", "planar_acc_sub", "planar_stage_d"], core_section = "planar_imma_q2_0", extra_prims = ["mma_imma_u8s8_sm80", "f16_bits_to_f32", "unpack_u2x4"] }
+nf4_planar = { pre_sections = ["planar_imma_common", "planar_acc_sub", "planar_stage_d"], core_section = "planar_imma_nf4", extra_prims = ["mma_imma_sm80", "f16_bits_to_f32"] }
+
+[swapab_w_routes]
+int8 = { sections = [["skel_imma_swapab.cuh", "swapab_stage_4u4_helper"], ["skel_imma_swapab.cuh", "swapab_w8_base"], ["skel_imma_swapab.cuh", "swapab_w_int8"]], extra_prims = ["mma_imma_sm80"] }
+int8_g64 = { sections = [["skel_imma_swapab.cuh", "swapab_stage_4u4_helper"], ["skel_imma_swapab.cuh", "swapab_w8_base"], ["skel_imma_swapab.cuh", "swapab_w_int8_g64"]], extra_prims = ["mma_imma_sm80"] }
+int4_g128 = { sections = [["skel_imma_swapab.cuh", "swapab_aux_u16_helper"], ["skel_imma_swapab.cuh", "swapab_stage_w4"], ["skel_imma_swapab.cuh", "swapab_w_q4_nibble"], ["skel_imma_swapab.cuh", "swapab_w_int4_g128"]], extra_prims = ["mma_imma_sm80", "q4_swar_s8"] }
+q8_0p = { sections = [["skel_imma_swapab.cuh", "swapab_stage_4u4_helper"], ["skel_imma_swapab.cuh", "swapab_w8_base"], ["skel_imma_swapab.cuh", "swapab_aux_u16_helper"], ["skel_imma_swapab.cuh", "swapab_w_q8_0p"]], extra_prims = ["mma_imma_sm80"] }
+q4_0 = { sections = [["skel_imma_swapab.cuh", "swapab_aux_u16_helper"], ["skel_imma_swapab.cuh", "swapab_stage_w4"], ["skel_imma_swapab.cuh", "swapab_w_q4_nibble"], ["skel_imma_swapab.cuh", "swapab_w_q4_0"]], extra_prims = ["mma_imma_sm80", "q4_swar_s8"] }
+lut16 = { sections = [["skel_imma_swapab.cuh", "swapab_stage_w4"], ["skel_imma_swapab.cuh", "swapab_w_lut16"]], extra_prims = ["mma_imma_sm80", "table16_dec8"] }
+vq2d_dup8 = { sections = [["skel_imma_swapab.cuh", "swapab_stage_w4"], ["skel_imma_swapab.cuh", "swapab_w_vq2d_dup8"]], extra_prims = ["mma_imma_sm80", "prmt_lo16"] }
+sym64_12b = { sections = [["skel_imma_swapab.cuh", "swapab_w_sym64_12b"]], extra_prims = ["mma_imma_sm80", "sym64_swar_neg"] }
+sym64_16b = { sections = [["skel_imma_swapab.cuh", "swapab_stage_w4"], ["skel_imma_swapab.cuh", "swapab_w_sym64_16b"]], extra_prims = ["mma_imma_sm80", "sym64_swar_neg"] }
+mxfp4_s3 = { sections = [["skel_imma_swapab.cuh", "swapab_aux_u16_helper"], ["skel_imma_swapab.cuh", "swapab_stage_w4"], ["skel_imma_swapab.cuh", "swapab_w_mxfp4_s3"]], extra_prims = ["mma_imma_sm80", "mxfp4_s3_s8"] }
+trellis_2b = { sections = [["skel_imma_swapab.cuh", "swapab_trellis_base"], ["skel_imma_swapab.cuh", "swapab_w_trellis_2b"]], extra_prims = ["mma_imma_u8s8_sm80", "trellis_k0", "trellis_k1", "trellis_ring_state", "trellis_q3_op"] }
+trellis_4b = { sections = [["skel_imma_swapab.cuh", "swapab_trellis_base"], ["skel_imma_swapab.cuh", "swapab_w_trellis_4b"]], extra_prims = ["mma_imma_u8s8_sm80", "trellis_k0", "trellis_k1", "trellis_ring_state", "trellis_q4_op"] }
+trellis_8b_pair = { sections = [["skel_imma_swapab.cuh", "swapab_trellis_base"], ["skel_imma_swapab.cuh", "swapab_w_trellis_8b_pair"]], extra_prims = ["mma_imma_u8s8_sm80", "trellis_k0", "trellis_k1", "trellis_ring_state", "trellis_q4_op"] }
+
+[s4_w_routes]
+w4a4 = { sections = [["skel_imma_s4.cuh", "s4_w_w4a4"], ["skel_imma_s4.cuh", "s4_loop_direct"], ["skel_imma_s4.cuh", "s4_keeper_off"]], extra_prims = [] }
+w2a4 = { sections = [["skel_imma_s4.cuh", "s4_stage_w2"], ["skel_imma_s4.cuh", "s4_w_w2a4"], ["skel_imma_s4.cuh", "s4_loop_direct"], ["skel_imma_s4.cuh", "s4_keeper_off"]], extra_prims = ["s4_w2_unpack"] }
+w158a4 = { sections = [["skel_imma_s4.cuh", "s4_stage_w2"], ["skel_imma_s4.cuh", "s4_w_w158_base"], ["skel_imma_s4.cuh", "s4_w_w158a4"], ["skel_imma_s4.cuh", "s4_loop_direct"], ["skel_imma_s4.cuh", "s4_loop_intscale"], ["skel_imma_s4.cuh", "s4_keeper_off"]], extra_prims = ["s4_w158_unpack"] }
+w158a8_dual = { sections = [["skel_imma_s4.cuh", "s4_stage_w2"], ["skel_imma_s4.cuh", "s4_w_w158_base"], ["skel_imma_s4.cuh", "s4_w_w158a8_dual"], ["skel_imma_s4.cuh", "s4_loop_dual_a8"], ["skel_imma_s4.cuh", "s4_keeper_off"]], extra_prims = ["s4_w158_unpack", "s4_split_s8x8"] }
+w4a4_keeper = { sections = [["skel_imma_s4.cuh", "s4_w_w4a4"], ["skel_imma_s4.cuh", "s4_w_w4a4_keeper"], ["skel_imma_s4.cuh", "s4_loop_direct"], ["skel_imma_s4.cuh", "s4_keeper_on"]], extra_prims = ["mma_imma_sm80"] }
+
+[classic_imma_routes]
+int8 = { b_sm80 = [["skel_imma_gemm.cuh", "imma_b_u4_sm80"]], b_sm75 = [["skel_imma_gemm.cuh", "imma_b_u4_sm75"]], scaler = ["imma_scaler_int8"], extra_prims = [] }
+q8_0p = { b_sm80 = [["skel_imma_gemm.cuh", "imma_b_u4_sm80"]], b_sm75 = [["skel_imma_gemm.cuh", "imma_b_u4_sm75"]], scaler = ["imma_scaler_block_base", "imma_scaler_f16_k32"], extra_prims = ["f16_bits_to_f32"] }
+q4_0 = { b_sm80 = [["skel_imma_gemm.cuh", "imma_b_subbyte_loop"], ["skel_imma_gemm.cuh", "imma_b_q4"]], b_sm75 = [["skel_imma_gemm.cuh", "imma_b_subbyte_loop"], ["skel_imma_gemm.cuh", "imma_b_q4"]], scaler = ["imma_scaler_block_base", "imma_scaler_f16_k32"], extra_prims = ["f16_bits_to_f32", "q4_swar_s8"] }
+mxfp4 = { b_sm80 = [["skel_imma_gemm.cuh", "imma_b_subbyte_loop"], ["skel_imma_gemm.cuh", "imma_b_mxfp4"]], b_sm75 = [["skel_imma_gemm.cuh", "imma_b_subbyte_loop"], ["skel_imma_gemm.cuh", "imma_b_mxfp4"]], scaler = ["imma_scaler_block_base", "imma_scaler_e8m0_k32"], extra_prims = ["e8m0_to_f32", "mxfp4_raw4_s8"] }
+
+[kv_scale_info]
+f16 = { decode = "f16_bits_to_f32", pair = ["f32_to_f16_bits", "f16_bits_to_f32"] }
+ue8m7 = { decode = "ue8m7_to_f32", pair = ["f32_to_ue8m7", "ue8m7_to_f32"] }
+ue5m3 = { decode = "ue5m3_to_f32", pair = ["ue5m3_to_f32", "f32_to_ue5m3_ceil"] }
+e8m0 = { decode = "e8m0_to_f32", pair = ["f32_to_e8m0_ceil", "e8m0_to_f32"] }
+
+[kv_pack_prims]
+"5" = ["kv_pack_q5_p0", "kv_pack_1b_p1"]
+"4" = ["kv_pack_q4_p0"]
+"3" = ["kv_pack_lo2_p0", "kv_pack_1b_p1"]
+"2" = ["kv_pack_lo2_p0"]
+
+[fitq2_fam_prims]
+"0" = ["trellis_k0"]
+"1" = ["trellis_k0"]
+"2" = ["trellis_k0"]
+"3" = ["trellis_k0", "trellis_k1"]
+"4" = ["trellis_k0", "trellis_k1", "trellis_q3_op"]
+"5" = ["trellis_k0", "trellis_k1", "trellis_q4_op"]
+"6" = []
+
+[out_epi_act_section]
+sqrelu_i8out = "swapab_act_sqrelu"
+gelu_i8out = "swapab_act_gelu"
+i8_o8 = "swapab_act_ident"
+
+[out_epi_prims]
+fwht128_out = ["fwht128_warp"]
+sqrelu_i8out = ["ue8m7_to_f32", "f32_to_ue8m7", "warp_reduce_absmax_nan_u32_sm80", "quant_pack_sm80", "fast_rcp_zero_mufu", "fast_sqrelu"]
+gelu_i8out = ["ue8m7_to_f32", "f32_to_ue8m7", "warp_reduce_absmax_nan_u32_sm80", "quant_pack_sm80", "fast_rcp_zero_mufu", "fast_gelu_sm75"]
+i8_o8 = ["ue8m7_to_f32", "f32_to_ue8m7", "warp_reduce_absmax_nan_u32_sm80", "quant_pack_sm80", "fast_rcp_zero_mufu"]
+argmax_partial = ["warp_max_f32"]
+silu_i8out = ["fast_silu_sm75", "ue8m7_to_f32", "f32_to_ue8m7", "warp_reduce_absmax_nan_u32_sm80", "quant_pack_sm80"]
+
+[norm_quant_routes]
+rmsnorm_quant = { sections = [["skel_norm_quant_epi.cuh", "epi_accum_sq"], ["skel_norm_quant_epi.cuh", "epi_op_helpers"], ["skel_norm_quant_epi.cuh", "epi_max_reduce"], ["skel_norm_quant_epi.cuh", "epi_absmax_f4"], ["skel_norm_quant_epi.cuh", "@io_dtype"], ["skel_norm_quant_epi.cuh", "epi_rmsnorm_quant"], ["skel_norm_quant_epi.cuh", "epi_core"]], primitives = ["@absmax_u32", "@quant_pack", "warp_sum_f32"] }
+rmsnorm_quant_fp8 = { sections = [["skel_norm_quant_epi.cuh", "epi_accum_sq"], ["skel_norm_quant_epi.cuh", "epi_op_helpers"], ["skel_norm_quant_epi.cuh", "epi_max_reduce"], ["skel_norm_quant_epi.cuh", "epi_absmax_f4"], ["skel_norm_quant_epi.cuh", "@io_dtype"], ["skel_norm_quant_epi.cuh", "epi_rmsnorm_quant"], ["skel_norm_quant_epi.cuh", "epi_fp8_fp4_helpers"], ["skel_norm_quant_epi.cuh", "epi_rmsnorm_quant_fp8"]], primitives = ["@absmax_u32", "@quant_pack_e4m3", "warp_sum_f32"] }
+rmsnorm_quant_fp4 = { sections = [["skel_norm_quant_epi.cuh", "epi_accum_sq"], ["skel_norm_quant_epi.cuh", "epi_op_helpers"], ["skel_norm_quant_epi.cuh", "epi_max_reduce"], ["skel_norm_quant_epi.cuh", "epi_absmax_f4"], ["skel_norm_quant_epi.cuh", "@io_dtype"], ["skel_norm_quant_epi.cuh", "epi_rmsnorm_quant"], ["skel_norm_quant_epi.cuh", "epi_fp8_fp4_helpers"], ["skel_norm_quant_epi.cuh", "epi_rmsnorm_quant_fp4"]], primitives = ["@absmax_u32", "f32_to_ue4m3_ceil", "e4m3fn_decode", "@quant_pack_e2m1", "warp_sum_f32"] }
+rmsnorm_fwht_quant = { sections = [["skel_norm_quant_epi.cuh", "epi_accum_sq"], ["skel_norm_quant_epi.cuh", "epi_op_helpers"], ["skel_norm_quant_epi.cuh", "epi_max_reduce"], ["skel_norm_quant_epi.cuh", "epi_absmax_f4"], ["skel_norm_quant_epi.cuh", "@io_dtype"], ["skel_norm_quant_epi.cuh", "epi_rmsnorm_fwht_quant"], ["skel_norm_quant_epi.cuh", "epi_core"]], primitives = ["@absmax_u32", "@quant_pack", "warp_sum_f32", "fwht128_warp"] }
+swiglu_quant = { sections = [["skel_norm_quant_epi.cuh", "epi_op_helpers"], ["skel_norm_quant_epi.cuh", "epi_max_reduce"], ["skel_norm_quant_epi.cuh", "epi_absmax_f4"], ["skel_norm_quant_epi.cuh", "@io_dtype"], ["skel_norm_quant_epi.cuh", "epi_swiglu_quant"], ["skel_norm_quant_epi.cuh", "epi_core"]], primitives = ["@absmax_u32", "@quant_pack", "@fast_silu"] }
+silu_quant = { sections = [["skel_norm_quant_epi.cuh", "epi_op_helpers"], ["skel_norm_quant_epi.cuh", "epi_max_reduce"], ["skel_norm_quant_epi.cuh", "epi_absmax_f4"], ["skel_norm_quant_epi.cuh", "@io_dtype"], ["skel_norm_quant_epi.cuh", "epi_silu_quant"], ["skel_norm_quant_epi.cuh", "epi_core"]], primitives = ["@absmax_u32", "@quant_pack", "@fast_silu"] }
+fwht128_quant = { sections = [["skel_norm_quant_epi.cuh", "epi_max_reduce"], ["skel_norm_quant_epi.cuh", "epi_sum_i32_reduce"], ["skel_norm_quant_epi.cuh", "epi_absmax_f4"], ["skel_norm_quant_epi.cuh", "@io_dtype"], ["skel_norm_quant_epi.cuh", "epi_fwht128_shared"], ["skel_norm_quant_epi.cuh", "epi_fwht128_quant"]], primitives = ["@absmax_u32", "@quant_pack_sum", "@warp_sum_i32", "fwht128_warp"] }
+fwht128_quant_s4 = { sections = [["skel_norm_quant_epi.cuh", "epi_max_reduce"], ["skel_norm_quant_epi.cuh", "epi_absmax_f4"], ["skel_norm_quant_epi.cuh", "@io_dtype"], ["skel_norm_quant_epi.cuh", "epi_fwht128_shared"], ["skel_norm_quant_epi.cuh", "epi_fwht128_quant_s4"]], primitives = ["@absmax_u32", "quant_pack_s4", "fwht128_warp"] }
+kronecker_fwht_quant = { sections = [["skel_norm_quant_epi.cuh", "epi_max_reduce"], ["skel_norm_quant_epi.cuh", "epi_absmax_f4"], ["skel_norm_quant_epi.cuh", "epi_kronecker_fwht_quant"]], primitives = ["@absmax_u32", "@quant_pack", "fwht128_warp"] }
+flatquant_kron_quant = { sections = [["skel_norm_quant_epi.cuh", "epi_max_reduce"], ["skel_norm_quant_epi.cuh", "epi_absmax_f4"], ["skel_norm_quant_epi.cuh", "epi_flatquant_kron_quant"]], primitives = ["@absmax_u32", "@quant_pack"] }
+conv1d_silu_quant = { sections = [["skel_norm_quant_epi.cuh", "epi_cta_sum_absmax"], ["skel_norm_quant_epi.cuh", "epi_conv1d_silu_quant"]], primitives = ["@absmax_u32", "warp_sum_f32", "fast_rcp_zero_mufu", "@fast_silu", "@quant_pack"] }
+layernorm_quant = { sections = [["skel_norm_quant_epi.cuh", "epi_max_reduce"], ["skel_norm_quant_epi.cuh", "@io_dtype"], ["skel_norm_quant_epi.cuh", "epi_layernorm_quant"]], primitives = ["@absmax_u32", "warp_sum_f32", "fast_rcp_zero_mufu", "@quant_pack"] }
+residual_bias_cast = { sections = [["skel_norm_quant_epi.cuh", "epi_residual_bias_cast"]], primitives = ["@absmax_u32", "f32_to_ue8m7", "ue8m7_to_f32", "fast_rcp_zero_mufu", "@quant_pack_sum"] }
+ue8m7_to_row_i8 = { sections = [["skel_norm_quant_epi.cuh", "epi_max_reduce"], ["skel_norm_quant_epi.cuh", "epi_sum_i32_reduce"], ["skel_norm_quant_epi.cuh", "epi_absmax_f4"], ["skel_norm_quant_epi.cuh", "epi_ue8m7_to_row_i8"]], primitives = ["@absmax_u32", "ue8m7_to_f32", "i8_unpack_zero_i2f", "@quant_pack_sum", "@warp_sum_i32"] }
+rhad256_quant = { sections = [["skel_norm_quant_epi.cuh", "epi_rhad256_quant"]], primitives = ["@absmax_u32", "@quant_pack"] }
+rowstats_regcache = { sections = [["skel_norm_quant_epi.cuh", "epi_rowstats_regcache"]], primitives = ["f16_bits_to_f32", "warp_sum_f32"] }
+gated_attn_sigmoid = { sections = [["skel_frontier_patterns.cuh", "frontier_cta_absmax"], ["skel_frontier_patterns.cuh", "frontier_ue8m7_scale_helper"], ["skel_frontier_patterns.cuh", "frontier_gated_attn_sigmoid"]], primitives = ["@absmax_u32", "@fast_sigmoid", "f32_to_ue8m7", "ue8m7_to_f32", "fast_rcp_zero_mufu", "@quant_pack"] }
+mhc_sinkhorn_mix = { sections = [["skel_frontier_patterns.cuh", "frontier_mhc_sinkhorn_mix"]], primitives = ["@fast_sigmoid", "cody_waite_exp", "fast_rcp_zero_mufu"] }
+attn_res_depth = { sections = [["skel_frontier_patterns.cuh", "frontier_cta_sum"], ["skel_frontier_patterns.cuh", "frontier_attn_res_depth"]], primitives = ["warp_sum_f32", "fast_rcp_zero_mufu", "fast_sqrt_f32", "cody_waite_exp"] }
+mtp_fuse_hidden_embed = { sections = [["skel_frontier_patterns.cuh", "frontier_cta_sum"], ["skel_frontier_patterns.cuh", "frontier_cta_absmax"], ["skel_frontier_patterns.cuh", "frontier_ue8m7_scale_helper"], ["skel_frontier_patterns.cuh", "frontier_mtp_fuse_hidden_embed"]], primitives = ["warp_sum_f32", "@absmax_u32", "fast_rcp_zero_mufu", "fast_sqrt_f32", "f32_to_ue8m7", "ue8m7_to_f32", "@quant_pack"] }
+
+[vdict_swapab_routes]
+dict2d = { sections = [["skel_imma_swapab.cuh", "swapab_stage_4u4_helper"], ["skel_exl3_fitq2.cuh", "vdict_dict2d"], ["skel_exl3_fitq2.cuh", "swapab_w_vdict_base"], ["skel_exl3_fitq2.cuh", "swapab_w_vdict_unscaled"]], extra_prims = [] }
+dict4d_sym64_12b = { sections = [["skel_imma_swapab.cuh", "swapab_stage_4u4_helper"], ["skel_exl3_fitq2.cuh", "vdict_dict4d_sym64_12b"], ["skel_exl3_fitq2.cuh", "swapab_w_vdict_base"], ["skel_exl3_fitq2.cuh", "swapab_w_vdict_unscaled"]], extra_prims = ["sym64_swar_neg"] }
+dict4d_sym64_16b = { sections = [["skel_imma_swapab.cuh", "swapab_stage_4u4_helper"], ["skel_exl3_fitq2.cuh", "vdict_dict4d_sym64_16b"], ["skel_exl3_fitq2.cuh", "swapab_w_vdict_base"], ["skel_exl3_fitq2.cuh", "swapab_w_vdict_unscaled"]], extra_prims = ["sym64_swar_neg"] }
+rdict4d = { sections = [["skel_imma_swapab.cuh", "swapab_stage_4u4_helper"], ["skel_exl3_fitq2.cuh", "vdict_dict4d_sym64_16b"], ["skel_exl3_fitq2.cuh", "vdict_rdict4d"], ["skel_exl3_fitq2.cuh", "swapab_w_vdict_base"], ["skel_exl3_fitq2.cuh", "swapab_w_vdict_unscaled"]], extra_prims = ["sym64_swar_neg"] }
+dict8d_1p5b = { sections = [["skel_imma_swapab.cuh", "swapab_stage_4u4_helper"], ["skel_exl3_fitq2.cuh", "vdict_dict8d_1p5b"], ["skel_exl3_fitq2.cuh", "swapab_w_vdict_base"], ["skel_exl3_fitq2.cuh", "swapab_w_vdict_unscaled"]], extra_prims = [] }
+plain8_g32 = { sections = [["skel_imma_swapab.cuh", "swapab_stage_4u4_helper"], ["skel_imma_swapab.cuh", "swapab_aux_u16_helper"], ["skel_exl3_fitq2.cuh", "vdict_plain8_g"], ["skel_exl3_fitq2.cuh", "swapab_w_vdict_base"], ["skel_exl3_fitq2.cuh", "swapab_w_vdict_plain8"]], extra_prims = ["ue8m7_to_f32"] }
+plain8_g512 = { sections = [["skel_imma_swapab.cuh", "swapab_stage_4u4_helper"], ["skel_imma_swapab.cuh", "swapab_aux_u16_helper"], ["skel_exl3_fitq2.cuh", "vdict_plain8_g"], ["skel_exl3_fitq2.cuh", "swapab_w_vdict_base"], ["skel_exl3_fitq2.cuh", "swapab_w_vdict_plain8"]], extra_prims = ["ue8m7_to_f32"] }
+mxfp4_prmt = { sections = [["skel_imma_swapab.cuh", "swapab_stage_4u4_helper"], ["skel_exl3_fitq2.cuh", "vdict_mxfp4_prmt"], ["skel_exl3_fitq2.cuh", "swapab_w_vdict_base"], ["skel_exl3_fitq2.cuh", "swapab_w_vdict_mxfp4_prmt"]], extra_prims = ["e8m0_to_f32", "mxfp4_raw4_s8"] }
+
+[fitq2_fam_names]
+"0" = "v16_lin"
+"1" = "v16_tern"
+"2" = "u4_v8"
+"3" = "q2"
+"4" = "q3"
+"5" = "q4"
+"6" = "syav"
+
+[io_dtype_prims]
+i16_ue8m7 = ["ue8m7_to_f32", "f32_to_ue8m7", "@absmax_u32", "i16_pack_zero_f2i", "i16_unpack_zero_i2f"]
+i8_ue8m7 = ["ue8m7_to_f32", "f32_to_ue8m7", "@absmax_u32", "@quant_pack", "i8_unpack_zero_i2f"]
+i16_ue8m7_fixed = ["ue8m7_to_f32", "f32_to_ue8m7", "warp_reduce_absmax_nan_u32_sm80", "i16_pack_zero_f2i", "i16_unpack_zero_i2f"]
+i8_ue8m7_fixed = ["ue8m7_to_f32", "f32_to_ue8m7", "warp_reduce_absmax_nan_u32_sm80", "quant_pack_sm80", "i8_unpack_zero_i2f"]
+norm_unpack_i16 = ["ue8m7_to_f32", "i16_unpack_zero_i2f"]
+norm_unpack_i8 = ["ue8m7_to_f32", "i8_unpack_zero_i2f"]
+gguf_io_i16 = ["ue8m7_to_f32", "f32_to_ue8m7", "warp_max_nonneg_sm80", "i16_pack_zero_f2i", "i16_unpack_zero_i2f"]
+gguf_io_i8 = ["ue8m7_to_f32", "f32_to_ue8m7", "warp_max_nonneg_sm80", "i8_unpack_zero_i2f"]
+
+[op_primitive_sets]
+mla_swa_base = ["dp4a_s8", "@ef_u32", "@warp_sum_i32", "extract_s8_i2f", "fast_rcp_zero_mufu", "div_pos_i32", "@fast_tanh"]
+mla_imma_sm80 = ["mma_imma_sm80", "mma_imma_u8s8_sm80", "ldmatrix_x4_sm75", "ldmatrix_x4_trans_sm75", "cp_async_base_sm80", "cp_async_l2_sm80", "fast_rcp_zero_mufu", "div_pos_i32", "@fast_tanh"]
+cody_waite_extra = ["cody_waite_exp"]
+attn_prefill_dp4a = ["dp4a_s8", "@ef_u32", "@warp_sum_i32", "extract_s8_i2f", "fast_rcp_zero_mufu", "q5_hi4_lo1_s8", "q4_swar_s8"]
+attn_prefill_bidir_sm80 = ["mma_imma_sm80", "extract_s8_i2f", "fast_rcp_zero_mufu", "cody_waite_exp"]
+attn_prefill_bidir_legacy = ["dp4a_s8", "@warp_sum_i32", "extract_s8_i2f", "fast_rcp_zero_mufu", "cody_waite_exp"]
+attn_prefill_flash_s4 = ["mma_imma_u8s8_sm80", "mma_imma_s4_sm80", "fast_rcp_zero_mufu", "transpose_4x4_u8"]
+attn_prefill_flash_s8 = ["mma_imma_sm80", "mma_imma_u8s8_sm80", "fast_rcp_zero_mufu", "transpose_4x4_u8"]
+attn_prefill_flash_s8_d64 = ["mma_imma_sm80", "mma_imma_u8s8_sm80", "cp_async_base_sm80", "cp_async_l2_sm80", "ldmatrix_x4_sm75", "ldmatrix_x4_trans_sm75", "fast_rcp_zero_mufu", "transpose_4x4_u8"]
+attn_prefill_flash_s4_i8 = ["mma_imma_u8s8_sm80", "mma_imma_s4_sm80", "fast_rcp_zero_mufu", "transpose_4x4_u8", "@absmax_u32", "ue8m7_to_f32", "f32_to_ue8m7", "@quant_pack"]
+attn_prefill_flash_s8_i8 = ["mma_imma_sm80", "mma_imma_u8s8_sm80", "fast_rcp_zero_mufu", "transpose_4x4_u8", "@absmax_u32", "ue8m7_to_f32", "f32_to_ue8m7", "@quant_pack"]
+attn_verify_retrieve_2stage = ["dp4a_s8", "q4_swar_s8", "@warp_sum_i32"]
+attn_verify_parity_base = ["@ef_u32", "fast_rcp_zero_mufu", "div_pos_i32", "fast_sqrt_f32", "ue8m7_to_f32", "f32_to_ue8m7", "@absmax_u32"]
+attn_verify_parity_i8_extra = ["@quant_pack"]
+attn_verify_parity_imma = ["mma_imma_sm80", "warp_max_f32", "warp_sum_f32"]
+attn_verify_parity_paged_imma = ["mma_imma_sm80", "mma_imma_u8s8_sm80", "transpose_4x4_u8"]
+attn_verify_parity_dp4a = ["dp4a_s8"]
+attn_verify_parity_reduce_extra = ["cody_waite_exp2"]
+attn_verify_legacy_base = ["ue8m7_to_f32", "warp_sum_f32", "@warp_sum_i32", "cody_waite_exp", "q5_hi4_lo1_s8", "q4_swar_s8", "fast_rcp_zero_mufu"]
+attn_verify_bmma_sm80 = ["bmma_xor_popc_sm80"]
+attn_verify_bmma_sm90 = ["bmma_and_popc_sm90"]
+moe_gemm_resident_sm80 = ["mma_imma_sm80", "cp_async_base_sm80", "cp_async_l2_sm80", "ldmatrix_x4_sm75", "swizzle_xor"]
+moe_gemm_resident_legacy = ["dp4a_s8", "@warp_sum_i32"]
+moe_gemm_cold_stream = ["dp4a_s8", "@ef_u32", "@warp_sum_i32"]
+embed_base = ["f16_bits_to_f32", "load_u16_2b", "load_u32_2b", "extract_s8_i2f"]
+embed_io_i16 = ["@absmax_u32", "f32_to_ue8m7", "ue8m7_to_f32", "fast_rcp_zero_mufu", "i16_pack_zero_f2i"]
+embed_io_i8 = ["@absmax_u32", "f32_to_ue8m7", "ue8m7_to_f32", "fast_rcp_zero_mufu", "@quant_pack"]
+gemv_exl3_i8 = ["@ef_u32", "exl3_hash", "exl3_bytesum_sum", "dp4a_u8s8", "warp_sum_f32", "ue8m7_to_f32", "f32_to_ue8m7", "@absmax_u32", "@quant_pack", "fast_rcp_zero_mufu", "extract_s8_i2f"]
+gemv_exl3_fp32 = ["@ef_u32", "exl3_hash", "exl3_bytesum_sum", "dp4a_u8s8", "@absmax_u32", "@quant_pack", "warp_sum_f32"]
+gemv_fitq2_i8 = ["@ef_u32", "@ef_u4", "dp4a_u8s8", "@warp_sum_i32", "ue8m7_to_f32", "f32_to_ue8m7", "@absmax_u32", "@quant_pack", "fast_rcp_zero_mufu", "extract_s8_i2f"]
+gemv_fitq2_fp32 = ["@ef_u32", "@ef_u4", "warp_sum_f32"]
+gemv_vdict_i8_f32 = ["@ef_u32", "@ef_u4", "dp4a_s8", "warp_sum_f32", "ue8m7_to_f32", "f32_to_ue8m7", "@absmax_u32", "@quant_pack", "fast_rcp_zero_mufu", "extract_s8_i2f"]
+gemv_vdict_i8_i32 = ["@ef_u32", "@ef_u4", "dp4a_s8", "@warp_sum_i32", "warp_sum_f32", "ue8m7_to_f32", "f32_to_ue8m7", "@absmax_u32", "@quant_pack", "fast_rcp_zero_mufu", "extract_s8_i2f"]
+gemv_vdict_fp32 = ["@ef_u32", "extract_s8_i2f", "warp_sum_f32"]
+gemv_int4_g128_i8_extra = ["ue8m7_to_f32", "f32_to_ue8m7", "@absmax_u32", "@quant_pack", "fast_rcp_zero_mufu", "extract_s8_i2f"]
+norm_qknorm_ladder = ["@absmax_u32", "warp_sum_f32", "fast_rcp_zero_mufu", "fast_sqrt_f32", "rope_fp64_horner", "mix32_rademacher", "fwht32_warp", "fwht128_warp", "kv_lloyd_max_warp"]
+norm_qknorm_ladder_q8 = ["@quant_pack"]
+norm_qknorm_ladder_sub8 = ["kv_q_u8"]
+norm_k5v5_reloc = ["warp_sum_f32", "@absmax_u32", "kv_lloyd_max_warp", "fast_rcp_zero_mufu", "fast_sqrt_f32", "rope_fp64_horner", "rope_rot_cw_helper", "q5_hi4_lo1_s8", "extract_s8_i2f", "kv_q_u8", "kv_pack_q5_p0", "kv_pack_1b_p1"]
+norm_qknorm_plain = ["@absmax_u32", "warp_sum_f32", "fast_rcp_zero_mufu", "rope_fp64_horner", "rope_rot_cw_helper", "@quant_pack"]
+attn_decode_bmma_base = ["@ef_u32"]
+attn_decode_bmma_hw = ["bmma_xor_popc_sm80"]
+attn_decode_base = ["dp4a_s8", "@ef_u32", "@warp_sum_i32"]
+attn_decode_io_i8 = ["ue8m7_to_f32", "f32_to_ue8m7", "@absmax_u32", "@quant_pack"]
+imma_s4_base = ["swizzle_xor", "cta_swizzle", "cp_async_base_sm80", "cp_async_l2_sm80", "f16_bits_to_f32", "mma_imma_s4_sm80", "swapab_tile_geom", "zero_acc_3d"]
+imma_s4_ldmatrix = ["ldmatrix_x4_sm75", "ldmatrix_x4_pp"]
+anti_licm_pin = ["anti_licm_pin_u32"]
+gguf_imma_pre = ["f16_bits_to_f32"]
+gguf_imma_q3_k_mma = ["mma_imma_u8s8_sm80", "dp4a_s8", "ldmatrix_x4_sm75", "ldmatrix_x4_pp"]
+gguf_imma_default_mma = ["mma_imma_sm80"]
+gguf_imma_post = ["swizzle_xor", "cp_async_base_sm80", "cp_async_l2_sm80", "swapab_tile_geom", "zero_acc_3d"]
+gguf_imma_u16 = ["load_u16_2b"]
+gguf_imma_quant_pack = ["quant_pack_sm80"]
+gguf_imma_fwht = ["fwht128_warp"]
+gguf_imma_strip_helpers = ["quant_s8_cvt_helper", "pack_s8x4_sm80_helper"]
+planar_imma_base = ["swizzle_xor", "cta_swizzle_pow2", "cp_async_base_sm80", "cp_async_l2_sm80", "ldmatrix_x4_sm75"]
+planar_imma_sp_splitk = ["balanced_split_range"]
+swapab_pre = ["swizzle_xor"]
+swapab_cta_swizzle = ["cta_swizzle"]
+swapab_post = ["cp_async_base_sm80", "cp_async_l2_sm80", "ldmatrix_x4_sm75", "ldmatrix_x4_pp", "swapab_tile_geom", "f16_bits_to_f32"]
+swapab_exl3 = ["mma_imma_u8s8_sm80", "mma_imma_sm80", "exl3_hash", "exl3_bytesum_sum"]
+swapab_fitq2 = ["mma_imma_u8s8_sm80"]
+swapab_vdict = ["mma_imma_sm80"]
+classic_imma_base = ["swizzle_xor", "zero_acc_3d"]
+classic_imma_sm80 = ["cta_swizzle_pow2", "cp_async_base_sm80", "cp_async_l2_sm80", "ldmatrix_x4_sm75", "ldmatrix_x2_sm75", "mma_imma_sm80"]
+classic_imma_sm75 = ["smem_addr_only", "ldmatrix_x1_sm75", "mma_imma_sm75"]
+
+[wiring_policy_lists]
+vdict_f32_quants = ["plain8_g32", "plain8_g512", "mxfp4_prmt"]
+norm_io_unpack_epilogues = ["fwht128_quant", "fwht128_quant_s4", "layernorm_quant", "rmsnorm_quant", "rmsnorm_quant_fp8", "rmsnorm_quant_fp4", "rmsnorm_fwht_quant", "swiglu_quant", "silu_quant"]
+attn_decode_f16_default_quants = ["q8_kv", "k4v4_kv"]
+gguf_imma_no_u16_quants = ["q3_k", "q4_k", "tq2_0"]
+ext_gemv_group_order = ["shfl_u32", "hdr_u32", "hdr_u32_ef", "hdr_u8_pad4", "shfl_u16", "hdr_u16", "dm_dot", "u2_dot", "shfl_u2"]
+attn_prefill_dp4a_modes = ["dp4a_flash_prefill"]
+dp4a_tiled_quants = ["dp4a_tiled_gemm"]
+
+[op_section_sets]
+mla_swa_exp_cw = [["skel_attn_decode.cuh", "attn_exp_cody_waite"]]
+mla_swa_exp_hw = [["skel_attn_decode.cuh", "attn_exp_hw"]]
+mla_swa_kv_struct = [["skel_attn_decode.cuh", "attn_kv_struct"]]
+mla_swa_merge = [["skel_attn_decode.cuh", "attn_merge_warps"]]
+mla_swa_split = [["skel_attn_decode.cuh", "attn_io_fp32"], ["skel_attn_decode.cuh", "attn_splitkv_reduce"]]
+mla_swa_tail_mla = [["skel_attn_decode.cuh", "attn_v_accum_helper"], ["skel_attn_decode.cuh", "attn_store_split_row"], ["skel_attn_mla_swa.cuh", "attn_mla_swa_helpers"], ["skel_attn_mla_swa.cuh", "attn_mla_swa_dp4a_helpers"], ["skel_attn_mla_swa.cuh", "attn_mla_decode"]]
+mla_swa_tail_mla_imma = [["skel_attn_mla_swa.cuh", "attn_mla_swa_helpers"], ["skel_attn_mla_swa.cuh", "attn_mla_decode_imma"]]
+mla_swa_tail_other = [["skel_attn_decode.cuh", "attn_v_accum_helper"], ["skel_attn_decode.cuh", "attn_store_split_row"], ["skel_attn_mla_swa.cuh", "attn_mla_swa_helpers"], ["skel_attn_mla_swa.cuh", "attn_mla_swa_dp4a_helpers"], ["skel_attn_mla_swa.cuh", "attn_swa_softcap_decode"]]
+attn_prefill_dp4a_head = [["skel_attn_decode.cuh", "attn_kv_struct"]]
+attn_prefill_dp4a_tail = [["skel_attn_decode.cuh", "attn_bits_8"], ["skel_attn_decode.cuh", "attn_bits_5"], ["skel_attn_decode.cuh", "attn_bits_4"], ["skel_dp4a_legacy.cuh", "dp4a_flash_prefill"]]
+attn_prefill_bidir_sm80 = [["skel_attn_verify_prefill.cuh", "attn_prefill_stage_kv"], ["skel_attn_verify_prefill.cuh", "attn_prefill_qk_imma"], ["skel_attn_verify_prefill.cuh", "attn_prefill_varlen_bidir"]]
+attn_prefill_bidir_legacy = [["skel_attn_verify_prefill.cuh", "attn_prefill_stage_kv"], ["skel_attn_verify_prefill.cuh", "attn_prefill_qk_dp4a"], ["skel_attn_verify_prefill.cuh", "attn_prefill_varlen_bidir"]]
+attn_prefill_flash_s4 = [["skel_attn_prefill.cuh", "attn_prefill_qk_s4"], ["skel_attn_prefill.cuh", "attn_prefill_out_fp32"], ["skel_attn_prefill.cuh", "attn_prefill_helpers"], ["skel_attn_prefill.cuh", "attn_prefill_d64_none"], ["skel_attn_prefill.cuh", "attn_prefill_core"]]
+attn_prefill_flash_s8 = [["skel_attn_prefill.cuh", "attn_prefill_qk_s8"], ["skel_attn_prefill.cuh", "attn_prefill_out_fp32"], ["skel_attn_prefill.cuh", "attn_prefill_helpers"], ["skel_attn_prefill.cuh", "attn_prefill_d64_none"], ["skel_attn_prefill.cuh", "attn_prefill_core"]]
+attn_prefill_flash_s8_d64 = [["skel_attn_prefill.cuh", "attn_prefill_qk_s8"], ["skel_attn_prefill.cuh", "attn_prefill_out_fp32"], ["skel_attn_prefill.cuh", "attn_prefill_helpers"], ["skel_attn_prefill.cuh", "attn_prefill_d64_fa2"], ["skel_attn_prefill.cuh", "attn_prefill_core"]]
+attn_prefill_flash_s4_i8 = [["skel_attn_prefill.cuh", "attn_prefill_qk_s4"], ["skel_attn_prefill.cuh", "attn_prefill_out_i8"], ["skel_attn_prefill.cuh", "attn_prefill_helpers"], ["skel_attn_prefill.cuh", "attn_prefill_d64_none"], ["skel_attn_prefill.cuh", "attn_prefill_core"]]
+attn_prefill_flash_s8_i8 = [["skel_attn_prefill.cuh", "attn_prefill_qk_s8"], ["skel_attn_prefill.cuh", "attn_prefill_out_i8"], ["skel_attn_prefill.cuh", "attn_prefill_helpers"], ["skel_attn_prefill.cuh", "attn_prefill_d64_none"], ["skel_attn_prefill.cuh", "attn_prefill_core"]]
+attn_verify_retrieve_2stage = [["skel_attn_verify_prefill.cuh", "attn_retrieve_2stage"]]
+attn_verify_parity_head = [["skel_attn_decode.cuh", "attn_kv_struct"]]
+attn_verify_parity_imma = [["skel_attn_verify_prefill.cuh", "attn_verify_imma_rowmap"], ["skel_attn_verify_prefill.cuh", "attn_verify_vskip_helpers"], ["skel_attn_verify_prefill.cuh", "attn_verify_simt_helpers"], ["skel_attn_verify_prefill.cuh", "attn_verify_out_fp32"], ["skel_attn_verify_prefill.cuh", "attn_verify_imma"]]
+attn_verify_parity_imma_i8 = [["skel_attn_verify_prefill.cuh", "attn_verify_imma_rowmap"], ["skel_attn_verify_prefill.cuh", "attn_verify_vskip_helpers"], ["skel_attn_verify_prefill.cuh", "attn_verify_simt_helpers"], ["skel_attn_verify_prefill.cuh", "attn_verify_out_i8"], ["skel_attn_verify_prefill.cuh", "attn_verify_imma"]]
+attn_verify_parity_paged = [["skel_attn_verify_prefill.cuh", "attn_verify_vskip_helpers"], ["skel_attn_verify_prefill.cuh", "attn_verify_simt_helpers"], ["skel_attn_verify_prefill.cuh", "attn_verify_out_fp32"], ["skel_attn_verify_prefill.cuh", "attn_verify_paged"]]
+attn_verify_parity_paged_i8 = [["skel_attn_verify_prefill.cuh", "attn_verify_vskip_helpers"], ["skel_attn_verify_prefill.cuh", "attn_verify_simt_helpers"], ["skel_attn_verify_prefill.cuh", "attn_verify_out_i8"], ["skel_attn_verify_prefill.cuh", "attn_verify_paged"]]
+attn_verify_parity_paged_imma = [["skel_attn_verify_prefill.cuh", "attn_verify_imma_rowmap"], ["skel_attn_verify_prefill.cuh", "attn_verify_vskip_helpers"], ["skel_attn_verify_prefill.cuh", "attn_verify_out_fp32"], ["skel_attn_verify_prefill.cuh", "attn_verify_paged_imma"]]
+attn_verify_parity_paged_imma_i8 = [["skel_attn_verify_prefill.cuh", "attn_verify_imma_rowmap"], ["skel_attn_verify_prefill.cuh", "attn_verify_vskip_helpers"], ["skel_attn_verify_prefill.cuh", "attn_verify_out_i8"], ["skel_attn_verify_prefill.cuh", "attn_verify_paged_imma"]]
+attn_verify_parity_reduce = [["skel_attn_verify_prefill.cuh", "attn_verify_paged_reduce"]]
+set_av_bmma_xor = [["skel_attn_verify.cuh", "attn_verify_bmma_helpers"], ["skel_attn_verify.cuh", "attn_verify_bmma_xor"]]
+set_av_bmma_and = [["skel_attn_verify.cuh", "attn_verify_bmma_helpers"], ["skel_attn_verify.cuh", "attn_verify_bmma_and"]]
+set_av_bmma_swar = [["skel_attn_verify.cuh", "attn_verify_bmma_swar"]]
+set_av_core = [["skel_attn_verify.cuh", "attn_verify_core"]]
+set_av_splitkv = [["skel_attn_verify.cuh", "attn_verify_splitkv"]]
+moe_gemm_head = [["skel_moe_gemm.cuh", "moe_gemm_div_pos"], ["skel_moe_gemm.cuh", "moe_gemm_io"]]
+moe_gemm_non_imma_pre = [["skel_moe_gemm.cuh", "moe_gemm_2ballot_dedup"], ["skel_moe_gemm.cuh", "moe_gemm_owner_setup"]]
+set_moe_res_imma = [["skel_moe_gemm.cuh", "moe_gemm_resident_imma"]]
+set_moe_res_dp4a = [["skel_moe_gemm.cuh", "moe_gemm_resident_grouped"]]
+set_moe_cold = [["skel_moe_gemm.cuh", "moe_gemm_cold_stream"], ["skel_moe_gemm.cuh", "moe_split_plane_ring"]]
+embed_quant_helper = [["skel_embed_sample_spec.cuh", "embed_out_quant_helper"]]
+embed_tail = [["skel_embed_sample_spec.cuh", "embed_quant_lookup"]]
+ext_gemv_emit_scaled = [["skel_gemv_formats.cuh", "gemv_ext_emit_scaled"]]
+ext_gemv_emit_out = [["skel_gemv_formats.cuh", "gemv_ext_emit_out"]]
+ext_gemv_run = [["skel_gemv_formats.cuh", "gemv_ext_run"]]
+exl3_gemv_i8 = [["skel_gemv_quant.cuh", "gemv_ue8m7_epilogue"], ["skel_gemv_quant.cuh", "gemv_ue8m7_row_runner"], ["skel_exl3_fitq2.cuh", "exl3_gemv_helpers"], ["skel_exl3_fitq2.cuh", "exl3_gemv_i8_core"]]
+exl3_gemv_fp32 = [["skel_exl3_fitq2.cuh", "exl3_gemv_helpers"], ["skel_exl3_fitq2.cuh", "exl3_gemv_core"]]
+fitq2_gemv_mid = [["skel_exl3_fitq2.cuh", "fitq2_decode"], ["skel_exl3_fitq2.cuh", "fitq2_gemv_coop"]]
+fitq2_gemv_i8 = [["skel_gemv_quant.cuh", "gemv_ue8m7_epilogue"], ["skel_gemv_quant.cuh", "gemv_ue8m7_row_runner"], ["skel_exl3_fitq2.cuh", "fitq2_gemv_i8_core"]]
+fitq2_gemv_fp32 = [["skel_exl3_fitq2.cuh", "fitq2_gemv_core"]]
+vdict_gemv_head = [["skel_exl3_fitq2.cuh", "vdict_gemv_ld"]]
+vdict_gemv_rdict_dep = [["skel_exl3_fitq2.cuh", "vdict_dict4d_sym64_16b"]]
+vdict_gemv_i8_f32 = [["skel_gemv_quant.cuh", "gemv_ue8m7_epilogue"], ["skel_gemv_quant.cuh", "gemv_ue8m7_row_runner"], ["skel_exl3_fitq2.cuh", "vdict_gemv_i8_red_f32"], ["skel_exl3_fitq2.cuh", "vdict_gemv_i8_core"]]
+vdict_gemv_i8_i32 = [["skel_gemv_quant.cuh", "gemv_ue8m7_epilogue"], ["skel_gemv_quant.cuh", "gemv_ue8m7_row_runner"], ["skel_exl3_fitq2.cuh", "vdict_gemv_i8_red_i32"], ["skel_exl3_fitq2.cuh", "vdict_gemv_i8_core"]]
+vdict_gemv_fp32 = [["skel_exl3_fitq2.cuh", "vdict_gemv_core"]]
+kvp_struct = [["skel_attn_decode.cuh", "attn_kv_struct"]]
+kvp_tail = [["skel_kv_producer.cuh", "kvp_shared"], ["skel_kv_producer.cuh", "kvp_core"], ["skel_kv_producer.cuh", "kvp_ladder"]]
+kvp_q_quant_tail = [["skel_kv_producer.cuh", "kvp_shared"], ["skel_kv_producer.cuh", "kvp_core"], ["skel_kv_producer.cuh", "kvp_q_quant"]]
+gemv_int4_g128_i8 = [["skel_gemv_quant.cuh", "gemv_int4_g128_helpers"], ["skel_gemv_quant.cuh", "gemv_ue8m7_epilogue"], ["skel_gemv_quant.cuh", "gemv_int4_g128_i8_ue8m7"]]
+gemv_q4_0_i8 = [["skel_gemv_quant.cuh", "gemv_half_struct"], ["skel_gemv_quant.cuh", "gemv_dp4a_u4"], ["skel_gemv_quant.cuh", "gemv_loader_q4_0"], ["skel_gemv_quant.cuh", "gemv_ue8m7_epilogue"], ["skel_gemv_quant.cuh", "gemv_ue8m7_row_runner"], ["skel_gemv_quant.cuh", "gemv_core_i8_ue8m7"]]
+gemv_q8_0p_i8 = [["skel_gemv_quant.cuh", "gemv_half_struct"], ["skel_gemv_quant.cuh", "gemv_dp4a_u4"], ["skel_gemv_quant.cuh", "gemv_loader_q8_0p"], ["skel_gemv_quant.cuh", "gemv_ue8m7_epilogue"], ["skel_gemv_quant.cuh", "gemv_ue8m7_row_runner"], ["skel_gemv_quant.cuh", "gemv_core_i8_ue8m7"]]
+gemv_int8_row_i8 = [["skel_gemv_quant.cuh", "gemv_dp4a_u4"], ["skel_gemv_quant.cuh", "gemv_ue8m7_epilogue"], ["skel_gemv_quant.cuh", "gemv_int8_row_i8_ue8m7"]]
+kvp_reloc_tail = [["skel_kv_producer.cuh", "kvp_bits_5"], ["skel_kv_producer.cuh", "kvp_shared"], ["skel_kv_producer.cuh", "kvp_k5v5_reloc"]]
+epi_qknorm_plain = [["skel_norm_quant_epi.cuh", "epi_qknorm_rope_kvstore"]]
+attn_decode_bmma_hw = [["skel_attn_decode.cuh", "attn_bmma_1b_sm80"]]
+attn_decode_bmma_swar = [["skel_attn_decode.cuh", "attn_kv_geom_helper"], ["skel_attn_decode.cuh", "attn_bmma_1b_swar"]]
+attn_decode_head = [["skel_attn_decode.cuh", "attn_kv_struct"], ["skel_attn_decode.cuh", "attn_kv_geom_helper"], ["skel_attn_decode.cuh", "attn_v_decode_helper"]]
+attn_decode_core = [["skel_attn_decode.cuh", "attn_merge_warps"], ["skel_attn_decode.cuh", "attn_store_split_row"], ["skel_attn_decode.cuh", "attn_core"]]
+attn_decode_splitkv = [["skel_attn_decode.cuh", "attn_splitkv_stage1"], ["skel_attn_decode.cuh", "attn_splitkv_reduce"]]
+s4_licm_on = [["skel_imma_swapab.cuh", "swapab_licm_on"], ["skel_imma_s4.cuh", "s4_w_base"]]
+s4_licm_off = [["skel_imma_swapab.cuh", "swapab_licm_off"], ["skel_imma_s4.cuh", "s4_w_base"]]
+s4_stage_x = [["skel_imma_swapab.cuh", "swapab_stage_x"], ["skel_imma_s4.cuh", "s4_stage_x_a4"]]
+s4_tail = [["skel_imma_swapab.cuh", "swapab_step_helper"], ["skel_imma_s4.cuh", "s4_core"]]
+set_gguf_x_stage = [["skel_gguf_quants.cuh", "gguf_imma_x_stage"]]
+set_gguf_x_acc = [["skel_gguf_quants.cuh", "gguf_imma_x_acc"]]
+set_gguf_emit_epi = [["skel_gguf_quants.cuh", "gguf_imma_emit_epi"]]
+set_gguf_w_stager = [["skel_gguf_quants.cuh", "gguf_imma_w_stager"]]
+set_gguf_mma_s8 = [["skel_gguf_quants.cuh", "gguf_mma_s8"]]
+set_gguf_exec = [["skel_gguf_quants.cuh", "gguf_imma_exec"]]
+planar_sp_splitk = [["skel_planar_imma.cuh", "planar_imma_sp_2to4_s8_splitk"], ["skel_planar_imma.cuh", "planar_splitk_reduce"]]
+planar_sp_plain = [["skel_planar_imma.cuh", "planar_imma_sp_2to4_s8_plain"]]
+swapab_head_licm_on = [["skel_imma_swapab.cuh", "swapab_stage_x"], ["skel_imma_swapab.cuh", "swapab_licm_on"], ["skel_imma_swapab.cuh", "swapab_w_base"]]
+swapab_head_licm_off = [["skel_imma_swapab.cuh", "swapab_stage_x"], ["skel_imma_swapab.cuh", "swapab_licm_off"], ["skel_imma_swapab.cuh", "swapab_w_base"]]
+swapab_exl3 = [["skel_exl3_fitq2.cuh", "exl3_extract_bits"], ["skel_exl3_fitq2.cuh", "swapab_w_exl3"]]
+swapab_fitq2_tail = [["skel_exl3_fitq2.cuh", "fitq2_decode"], ["skel_exl3_fitq2.cuh", "swapab_w_fitq2"]]
+swapab_streamk_tail = [["skel_imma_swapab.cuh", "swapab_epi_plain_helper"], ["skel_imma_swapab.cuh", "swapab_epi_plain"], ["skel_imma_swapab.cuh", "swapab_step_helper"], ["skel_imma_swapab.cuh", "swapab_tile_slice"], ["skel_imma_swapab.cuh", "swapab_streamk_core"], ["skel_imma_swapab.cuh", "swapab_core"]]
+swapab_tail = [["skel_imma_swapab.cuh", "swapab_step_helper"], ["skel_imma_swapab.cuh", "swapab_tile_slice"], ["skel_imma_swapab.cuh", "swapab_core"]]
+classic_imma_head_sm80 = [["skel_imma_gemm.cuh", "imma_stage_u4_common"], ["skel_imma_gemm.cuh", "imma_stage_u4_sm80"]]
+classic_imma_head_sm75 = [["skel_imma_gemm.cuh", "imma_stage_u4_common"], ["skel_imma_gemm.cuh", "imma_stage_u4_sm75"]]
+classic_imma_tail_sm80 = [["skel_imma_gemm.cuh", "imma_sm80"]]
+classic_imma_tail_sm75 = [["skel_imma_gemm.cuh", "imma_sm75"]]
+
+[swapab_epilogue_sections]
+res_ue8m7_base = [["skel_imma_swapab.cuh", "swapab_res_ue8m7_base"]]
+fwht_on = [["skel_imma_swapab.cuh", "swapab_fwht_on"]]
+fwht_off = [["skel_imma_swapab.cuh", "swapab_fwht_off"]]
+staged_helper = [["skel_imma_swapab.cuh", "swapab_epi_staged_helper"]]
+plain_helper = [["skel_imma_swapab.cuh", "swapab_epi_plain_helper"]]
+plain = [["skel_imma_swapab.cuh", "swapab_epi_plain_helper"], ["skel_imma_swapab.cuh", "swapab_epi_plain"]]
+fwht128 = [["skel_imma_swapab.cuh", "swapab_epi_staged_helper"], ["skel_imma_swapab.cuh", "swapab_epi_fwht128"]]
+argmax_partial = [["skel_imma_swapab.cuh", "swapab_epi_staged_helper"], ["skel_imma_swapab.cuh", "swapab_epi_argmax_partial"]]
+act_i8out_tail = [["skel_imma_swapab.cuh", "swapab_epi_act_i8out"]]
+splitk_part_ue8m7 = [["skel_imma_swapab.cuh", "swapab_epi_staged_helper"], ["skel_imma_swapab.cuh", "swapab_epi_fwht128"], ["skel_imma_swapab.cuh", "swapab_epi_splitk_part_ue8m7"], ["skel_imma_swapab.cuh", "swapab_splitk_reduce_helper"], ["skel_imma_swapab.cuh", "swapab_epi_splitk_reduce_ue8m7"]]
+splitk_part_plain = [["skel_imma_swapab.cuh", "swapab_epi_plain_helper"], ["skel_imma_swapab.cuh", "swapab_epi_splitk_part"]]
+splitk_reduce_plain = [["skel_imma_swapab.cuh", "swapab_splitk_reduce_helper"], ["skel_imma_swapab.cuh", "swapab_epi_splitk_reduce"]]
+s4_silu_splitk = [["skel_imma_swapab.cuh", "swapab_epi_plain_helper"], ["skel_imma_swapab.cuh", "swapab_epi_splitk_part"], ["skel_imma_swapab.cuh", "swapab_splitk_reduce_helper"], ["skel_imma_s4.cuh", "s4_silu_pack_helper"], ["skel_imma_s4.cuh", "s4_epi_silu_splitk_reduce"]]
+s4_silu_direct = [["skel_imma_swapab.cuh", "swapab_epi_staged_helper"], ["skel_imma_s4.cuh", "s4_silu_pack_helper"], ["skel_imma_s4.cuh", "s4_epi_silu_i8out"]]
+
+[dynamic_section_prefixes]
+attn_scale = ["skel_attn_decode.cuh", "attn_scale_"]
+attn_bits = ["skel_attn_decode.cuh", "attn_bits_"]
+attn_pack = ["skel_attn_decode.cuh", "attn_pack_"]
+attn_io = ["skel_attn_decode.cuh", "attn_io_"]
+kvp_scale = ["skel_kv_producer.cuh", "kvp_scale_"]
+kvp_bits = ["skel_kv_producer.cuh", "kvp_bits_"]
+epi_in = ["skel_norm_quant_epi.cuh", "epi_in_"]
+embed_out = ["skel_embed_sample_spec.cuh", "embed_out_"]
+gemv_ext_grp = ["skel_gemv_formats.cuh", "gemv_ext_"]
+fitq2_fam = ["skel_exl3_fitq2.cuh", "fitq2_fam_"]
+vdict_plain8 = ["skel_exl3_fitq2.cuh", "vdict_plain8_g"]
+vdict_pref = ["skel_exl3_fitq2.cuh", "vdict_"]
+swapab_res = ["skel_imma_swapab.cuh", "swapab_res_"]
+gguf_codec = ["skel_gguf_quants.cuh", "gguf_codec_"]
+
+[wiring_cuh]
+planar_imma = "skel_planar_imma.cuh"
+gguf = "skel_gguf_quants.cuh"
+classic_imma = "skel_imma_gemm.cuh"
+swapab = "skel_imma_swapab.cuh"
+ext_gemv = "skel_gemv_formats.cuh"
+
+[pareto_r9_families.int67_peel]
+quants = ["int6_g128_peel", "int7_g128_peel"]
+gemv_sections = [["skel_int67_ksplit.cuh", "i67_core"], ["skel_int67_ksplit.cuh", "i67_pack4"], ["skel_int67_ksplit.cuh", "i67_warp_f32"], ["skel_int67_ksplit.cuh", "i67_peel_unpack"], ["skel_int67_ksplit.cuh", "i67_gemv_hlp"], ["skel_int67_ksplit.cuh", "i67_peel_gemv_hlp"], ["skel_int67_ksplit.cuh", "i67_gemv_peel_impl"]]
+imma_sections = [["skel_int67_ksplit.cuh", "i67_core"], ["skel_int67_ksplit.cuh", "i67_peel_unpack"], ["skel_int67_ksplit.cuh", "i67_imma_core"], ["skel_int67_ksplit.cuh", "i67_cp_async"], ["skel_int67_ksplit.cuh", "i67_imma_ue8m7"], ["skel_int67_ksplit.cuh", "i67_peel_imma_hlp"], ["skel_int67_ksplit.cuh", "i67_imma_peel_impl"]]
+gemv_primitives = []
+imma_primitives = []
+
+[pareto_r9_families.w8_w4_ksplit]
+quants = ["w8_w4_ksplit_6p125b", "w8_w4_ksplit_7p125b", "w8_w4_ksplit_7p625b"]
+gemv_sections = [["skel_int67_ksplit.cuh", "i67_core"], ["skel_int67_ksplit.cuh", "i67_pack4"], ["skel_int67_ksplit.cuh", "i67_w4_unpack"], ["skel_int67_ksplit.cuh", "i67_gemv_hlp"], ["skel_int67_ksplit.cuh", "i67_w8_w4_ksplit_gemv_impl"]]
+imma_sections = [["skel_int67_ksplit.cuh", "i67_core"], ["skel_int67_ksplit.cuh", "i67_w4_unpack"], ["skel_int67_ksplit.cuh", "i67_imma_core"], ["skel_int67_ksplit.cuh", "i67_imma_ue8m7"], ["skel_int67_ksplit.cuh", "i67_w8_w4_ksplit_imma_impl"]]
+gemv_primitives = []
+imma_primitives = []
+
+[pareto_r9_families.lattice_e8]
+quants = ["e8_nestquant_2b", "e8_nestquant_3b"]
+gemv_sections = [["skel_lattice_e8_leech.cuh", "lattice_div_pow2"], ["skel_lattice_e8_leech.cuh", "lattice_e8_dec"], ["skel_lattice_e8_leech.cuh", "lattice_epi_ue8m7"], ["skel_lattice_e8_leech.cuh", "lattice_e8_gemv_impl"]]
+imma_sections = [["skel_lattice_e8_leech.cuh", "lattice_div_pow2"], ["skel_lattice_e8_leech.cuh", "lattice_e8_dec"], ["skel_lattice_e8_leech.cuh", "lattice_imma_epi"], ["skel_lattice_e8_leech.cuh", "lattice_e8_imma_impl"]]
+gemv_primitives = ["dp4a_s8", "@ef_u32", "@warp_sum_i32", "ue8m7_to_f32", "f32_to_ue8m7"]
+imma_primitives = ["dp4a_s8", "ue8m7_to_f32", "f32_to_ue8m7", "mma_imma_sm80", "swizzle_xor", "cp_async_base_sm80", "cp_async_l2_sm80", "ldmatrix_x4_sm75", "imma_r9_stage_x_k64", "imma_r9_epilogue_ue8m7"]
+
+[pareto_r9_families.lattice_leech24]
+quants = ["leech24_g24_2b"]
+gemv_sections = [["skel_lattice_e8_leech.cuh", "lattice_div_pow2"], ["skel_lattice_e8_leech.cuh", "lattice_leech24_dec"], ["skel_lattice_e8_leech.cuh", "lattice_epi_ue8m7"], ["skel_lattice_e8_leech.cuh", "lattice_leech24_gemv_impl"]]
+imma_sections = [["skel_lattice_e8_leech.cuh", "lattice_div_pow2"], ["skel_lattice_e8_leech.cuh", "lattice_leech24_dec"], ["skel_lattice_e8_leech.cuh", "lattice_epi_ue8m7"], ["skel_lattice_e8_leech.cuh", "lattice_imma_epi"], ["skel_lattice_e8_leech.cuh", "lattice_leech24_imma_impl"]]
+gemv_primitives = ["dp4a_s8", "@warp_sum_i32", "ue8m7_to_f32", "f32_to_ue8m7"]
+imma_primitives = ["@warp_sum_i32", "ue8m7_to_f32", "f32_to_ue8m7", "mma_imma_sm80"]
+
+[pareto_r9_families.qtip_trellis]
+quants = ["qtip_hyb_2b", "qtip_hyb_3b", "qtip_hyb_4b", "qtip_3inst_2b", "qtip_3inst_3b", "qtip_3inst_4b", "xor_trellis_2b", "xor_trellis_3b", "xor_trellis_4b"]
+gemv_sections = [["skel_qtip_trellis.cuh", "qtip_trellis_common"], ["skel_qtip_trellis.cuh", "qtip_trellis_gemv_impl"]]
+imma_sections = [["skel_qtip_trellis.cuh", "qtip_trellis_common"], ["skel_qtip_trellis.cuh", "qtip_trellis_imma_impl"]]
+gemv_primitives = ["dp4a_s8", "@ef_u32", "ue8m7_to_f32", "f32_to_ue8m7"]
+imma_primitives = ["ue8m7_to_f32", "f32_to_ue8m7", "mma_imma_sm80", "swizzle_xor", "cp_async_base_sm80", "cp_async_l2_sm80", "ldmatrix_x4_sm75", "imma_r9_stage_x_k64", "imma_r9_epilogue_ue8m7"]
+
+[pareto_r9_families.aqlm_vptq]
+quants = ["aqlm_2cb_1p5b", "aqlm_2cb_2b", "vptq_res_1p5b", "vptq_res_2b"]
+gemv_sections = [["skel_aqlm_vptq.cuh", "aqlm_vptq_common"], ["skel_aqlm_vptq.cuh", "aqlm_vptq_gemv_impl"]]
+imma_sections = [["skel_aqlm_vptq.cuh", "aqlm_vptq_common"], ["skel_aqlm_vptq.cuh", "aqlm_vptq_imma_impl"]]
+gemv_primitives = ["dp4a_s8", "@ef_u32", "pack_s8x4_sm80_helper", "@warp_sum_i32", "warp_max_f32", "quant_s8_cvt_helper", "ue8m7_to_f32", "f32_to_ue8m7"]
+imma_primitives = ["pack_s8x4_sm80_helper", "warp_max_f32", "quant_s8_cvt_helper", "ue8m7_to_f32", "f32_to_ue8m7", "mma_imma_sm80", "swizzle_xor", "cp_async_base_sm80", "cp_async_l2_sm80", "ldmatrix_x4_sm75", "imma_r9_stage_x_k64", "imma_r9_epilogue_ue8m7", "imma_r9_256_helpers"]
+
+[pareto_r9_families.ik_trellis]
+quants = ["iq1_kt", "iq2_kt", "iq3_kt", "iq4_kt", "iq3_nt", "iq4_nt", "formau1"]
+gemv_sections = [["skel_ik_trellis.cuh", "ik_trellis_common"], ["skel_ik_trellis.cuh", "ik_trellis_gemv_impl"]]
+imma_sections = [["skel_ik_trellis.cuh", "ik_trellis_common"], ["skel_ik_trellis.cuh", "ik_trellis_imma_impl"]]
+gemv_primitives = ["dp4a_s8", "@ef_u32", "ue8m7_to_f32", "f32_to_ue8m7"]
+imma_primitives = ["ue8m7_to_f32", "f32_to_ue8m7", "mma_imma_sm80", "swizzle_xor", "cp_async_base_sm80", "cp_async_l2_sm80", "ldmatrix_x4_sm75", "imma_r9_stage_x_k64", "imma_r9_epilogue_ue8m7", "imma_r9_256_helpers"]
+
+[pareto_r9_families.exl3_half]
+quants = ["exl3_half_mcg_1p5b", "exl3_half_mcg_2p5b", "exl3_half_mcg_3p5b", "exl3_half_mcg_4p5b", "exl3_half_mul1_1p5b", "exl3_half_mul1_2p5b", "exl3_half_mul1_3p5b", "exl3_half_mul1_4p5b"]
+gemv_sections = [["skel_exl3_half_imma.cuh", "exl3_half_common"], ["skel_exl3_half_imma.cuh", "exl3_half_gemv_impl"]]
+imma_sections = [["skel_exl3_half_imma.cuh", "exl3_half_common"], ["skel_exl3_half_imma.cuh", "exl3_half_imma_impl"]]
+gemv_primitives = ["dp4a_s8", "@ef_u32", "exl3_hash", "@warp_sum_i32", "ue8m7_to_f32", "f32_to_ue8m7"]
+imma_primitives = ["exl3_hash", "ue8m7_to_f32", "f32_to_ue8m7", "mma_imma_sm80", "swizzle_xor", "cp_async_base_sm80", "cp_async_l2_sm80", "ldmatrix_x4_sm75", "imma_r9_stage_x_k64", "imma_r9_epilogue_ue8m7"]

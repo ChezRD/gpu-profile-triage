@@ -1,0 +1,70 @@
+# Declarative multi-backend registry SSoT for `gpu-profile-triage`.
+# Eliminates hardcoded backend names, config roots, template directories, and verifier lists in Python.
+
+schema_version = 1
+default_backend = "cuda"
+backend_order = ["cuda", "xe"]
+
+[shared]
+config_files = [
+    "backends.toml",
+    "bundle_roles.toml",
+    "pipeline_graph.toml",
+    "domains_and_naming.toml",
+    "codecs.toml",
+    "profiles_and_perf.toml",
+    "abi_schema.toml",
+]
+common_runtime_templates = "templates/common/runtime"
+common_bindings_templates = "templates/common/bindings"
+
+[backends.cuda]
+display_name = "NVIDIA CUDA (PTX/SASS/IMMA/TC)"
+enabled = true
+status = "production"
+module = "gpu_diag_lib.backends.cuda"
+config_root = "config/cuda"
+target_prefix = "sm_"
+artifact_ext = ".fatbin"
+compiler = "nvcc"
+verifiers = ["ptxas", "faial", "hygiene", "sanitize"]
+runtime_loader = "cg_runtime_loader.c.tmpl"
+
+[backends.cuda.config_files]
+rungs = "rungs.toml"
+candidates = "candidates.toml"
+kernel_wiring = "kernel_wiring.toml"
+quant_catalog = "quant_catalog.toml"
+hw_pipe_model = "hw_pipe_model.toml"
+
+[backends.cuda.template_dirs]
+kernels = "templates/backends/cuda"
+runtime = "templates/backends/cuda/runtime"
+bench = "templates/backends/cuda/bench"
+bindings = "templates/common/bindings"
+
+[backends.xe]
+display_name = "Intel Arc / Xe (XMX ESIMD/JM/Level Zero)"
+enabled = false
+status = "planned"
+module = "gpu_diag_lib.backends.xe"
+config_root = "config/xe"
+target_prefix = "xe_"
+artifact_ext = ".bin"
+compiler = "ocloc"
+verifiers = ["ocloc", "xe_isa_audit"]
+runtime_loader = "cg_l0_loader.c.tmpl"
+
+[backends.xe.config_files]
+rungs = "rungs.toml"
+candidates = "candidates.toml"
+kernel_wiring = "kernel_wiring.toml"
+quant_catalog = "quant_catalog.toml"
+hw_pipe_model = "hw_pipe_model.toml"
+isa_gates = "isa_gates.toml"
+
+[backends.xe.template_dirs]
+kernels = "templates/backends/xe"
+runtime = "templates/backends/xe/runtime"
+bench = "templates/backends/xe/bench"
+bindings = "templates/common/bindings"

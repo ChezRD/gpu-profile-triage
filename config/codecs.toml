@@ -1,0 +1,2944 @@
+# Canonical SSoT for KV-cache codec ladder (`bmma_1b..q8`, primary `k5v5`),
+# weight codec normalization, Hadamard rotation policies, and op-mode aliases.
+
+kv_codec_order = [
+    "bmma_1b",
+    "k3v3",
+    "k4v2",
+    "k4v3",
+    "k4v4",
+    "k5v5_peel_hi4",
+    "k5v4",
+    "k5v5",
+    "q8",
+]
+
+[kv_codecs.bmma_1b]
+codec_id = "bmma_1b"
+tier = "coarse_prefilter"
+k_bits = 1
+v_bits = 1
+bits_per_el = 1.0
+split_plane = false
+peelable = false
+parent_storage = ""
+k_centering_supported = true
+default_scale_fmt = "ue8m7"
+supported_scale_fmts = ["ue8m7", "f16", "e8m0"]
+hadamard_policy = "optional"
+hadamard_kind = "fwht128"
+hadamard_axes = "k"
+op_modes = { attn_decode = "bmma_1b_screen", attn_verify = "bmma_prefilter" }
+[kv_codecs.bmma_1b.accuracy_invariants]
+ear_floor = 0.0
+cvar10_tv_max = 1.0
+coarse_screen_only = true
+v_min_bits_safe = false
+refit_required = false
+note = "1-bit sign coarse pre-filter (BMMA.168256.XOR.POPC / SWAR __popc); never sole attention output."
+
+[kv_codecs.k3v3]
+codec_id = "k3v3"
+tier = "emergency_vram"
+k_bits = 3
+v_bits = 3
+bits_per_el = 3.5
+split_plane = false
+peelable = false
+parent_storage = ""
+k_centering_supported = true
+default_scale_fmt = "ue8m7"
+supported_scale_fmts = ["ue8m7", "f16", "e8m0"]
+hadamard_policy = "required"
+hadamard_kind = "fwht128"
+hadamard_axes = "kv"
+op_modes = { attn_decode = "k3v3_kv", attn_verify = "k3v3_verify" }
+[kv_codecs.k3v3.accuracy_invariants]
+ear_floor = 0.85
+cvar10_tv_max = 0.25
+v_min_bits_safe = false
+refit_required = true
+k_mean_centering = true
+ue8m7_zero_subnormal_cliff = true
+ue5m3_1b_scale_supported = true
+norm_match_allowed = true
+qjl_residual_allowed = true
+soft_sqrt_whitening_supported = true
+warning = "3-bit K/V (~5x higher KL than k4v4); requires Hadamard rotation + refit or QJL residual sketch (emergency VRAM tier)."
+
+[kv_codecs.k4v2]
+codec_id = "k4v2"
+tier = "ultra_low_vram"
+k_bits = 4
+v_bits = 2
+bits_per_el = 3.5
+split_plane = false
+peelable = false
+parent_storage = ""
+k_centering_supported = true
+default_scale_fmt = "ue8m7"
+supported_scale_fmts = ["ue8m7", "f16", "e8m0"]
+hadamard_policy = "required"
+hadamard_kind = "fwht128"
+hadamard_axes = "kv"
+op_modes = { attn_decode = "k4v2_kv", attn_verify = "k4v2_verify" }
+[kv_codecs.k4v2.accuracy_invariants]
+ear_floor = 0.88
+cvar10_tv_max = 0.22
+v_min_bits_safe = false
+refit_required = true
+k_mean_centering = true
+ue8m7_zero_subnormal_cliff = true
+norm_match_allowed_k = true
+norm_match_allowed_v = false
+qjl_residual_allowed = false
+soft_sqrt_whitening_supported = true
+warning = "2-bit V suffers severe V_rL2 drift at long context unless paired with Hadamard rotation + Lloyd-Max (Prop 1.1: disable norm_match on 2-bit axis)."
+
+[kv_codecs.k4v3]
+codec_id = "k4v3"
+tier = "low_vram"
+k_bits = 4
+v_bits = 3
+bits_per_el = 4.0
+split_plane = false
+peelable = false
+parent_storage = ""
+k_centering_supported = true
+default_scale_fmt = "ue8m7"
+supported_scale_fmts = ["ue8m7", "f16", "e8m0"]
+hadamard_policy = "recommended"
+hadamard_kind = "fwht128"
+hadamard_axes = "kv"
+op_modes = { attn_decode = "k4v3_kv", attn_verify = "k4v3_verify" }
+[kv_codecs.k4v3.accuracy_invariants]
+ear_floor = 0.93
+cvar10_tv_max = 0.12
+v_min_bits_safe = false
+refit_required = true
+k_mean_centering = true
+ue8m7_zero_subnormal_cliff = true
+ue5m3_1b_scale_supported = true
+norm_match_allowed = true
+qjl_residual_allowed = false
+soft_sqrt_whitening_supported = true
+warning = "Asymmetric 4b K / 3b V: V < 4b risks 16K-64K repetition loops without Hadamard/Lloyd-Max/V-refit."
+
+[kv_codecs.k4v4]
+codec_id = "k4v4"
+tier = "fast_4b"
+k_bits = 4
+v_bits = 4
+bits_per_el = 4.5
+split_plane = false
+peelable = false
+parent_storage = ""
+k_centering_supported = true
+default_scale_fmt = "ue8m7"
+supported_scale_fmts = ["ue8m7", "f16", "e8m0"]
+hadamard_policy = "recommended"
+hadamard_kind = "fwht128"
+hadamard_axes = "kv"
+op_modes = { attn_decode = "k4v4_kv", attn_verify = "k4v4_verify" }
+[kv_codecs.k4v4.accuracy_invariants]
+ear_floor = 0.96
+cvar10_tv_max = 0.06
+v_min_bits_safe = true
+refit_required = false
+coherent_ctx_k = 32
+k_mean_centering = true
+ue8m7_zero_subnormal_cliff = true
+ue5m3_1b_scale_supported = true
+norm_match_allowed = true
+qjl_residual_allowed = false
+soft_sqrt_whitening_supported = true
+makespan_splitkv_6_5_gate = true
+lossless_softmax_vskip_neg18 = true
+
+[kv_codecs.k5v5_peel_hi4]
+codec_id = "k5v5_peel_hi4"
+tier = "runtime_trim"
+k_bits = 4
+v_bits = 4
+bits_per_el = 4.5
+split_plane = true
+peelable = true
+parent_storage = "k5v5"
+k_centering_supported = true
+default_scale_fmt = "ue8m7"
+supported_scale_fmts = ["ue8m7", "f16", "e8m0"]
+hadamard_policy = "optional"
+hadamard_kind = "fwht128"
+hadamard_axes = "kv"
+op_modes = { attn_decode = "k5v5_peel_hi4", attn_verify = "k5v5_peel_hi4_verify" }
+[kv_codecs.k5v5_peel_hi4.accuracy_invariants]
+ear_floor = 0.975
+cvar10_tv_max = 0.04
+v_min_bits_safe = true
+refit_required = false
+zero_repack_over = "k5v5"
+scale_multiplier = 0.5
+hi4_lo1_split_plane = true
+k_mean_centering = true
+ue8m7_zero_subnormal_cliff = true
+
+[kv_codecs.k5v4]
+codec_id = "k5v4"
+tier = "long_ctx_4k"
+k_bits = 5
+v_bits = 4
+bits_per_el = 5.0
+split_plane = true
+peelable = true
+parent_storage = ""
+k_centering_supported = true
+default_scale_fmt = "ue8m7"
+supported_scale_fmts = ["ue8m7", "f16", "e8m0"]
+hadamard_policy = "optional"
+hadamard_kind = "fwht128"
+hadamard_axes = "kv"
+op_modes = { attn_decode = "k5v4_kv", attn_verify = "k5v4_verify" }
+[kv_codecs.k5v4.accuracy_invariants]
+ear_floor = 0.985
+cvar10_tv_max = 0.03
+v_min_bits_safe = true
+refit_required = false
+coherent_ctx_k = 64
+page_4k_aligned = true
+hi4_lo1_split_plane = true
+k_mean_centering = true
+ue8m7_zero_subnormal_cliff = true
+
+[kv_codecs.k5v5]
+codec_id = "k5v5"
+tier = "primary_champion"
+k_bits = 5
+v_bits = 5
+bits_per_el = 5.5
+split_plane = true
+peelable = true
+parent_storage = ""
+k_centering_supported = true
+default_scale_fmt = "ue8m7"
+supported_scale_fmts = ["ue8m7", "f16", "e8m0"]
+hadamard_policy = "optional"
+hadamard_kind = "fwht128"
+hadamard_axes = "kv"
+op_modes = { attn_decode = "k5v5_kv", attn_verify = "k5v5_verify", norm_quant = "qknorm_rope_kvstore", repack = "k5v5_split" }
+[kv_codecs.k5v5.accuracy_invariants]
+ear_floor = 0.99
+cvar10_tv_max = 0.02
+primary_default = true
+kl_class = "primary_2.6e-3"
+coherent_ctx_k = 64
+hi4_lo1_split_plane = true
+runtime_peel_zero_repack = true
+peel_target = "k5v5_peel_hi4"
+k_mean_centering = true
+ue8m7_zero_subnormal_cliff = true
+ue5m3_1b_scale_supported = true
+k_b1_coarse_plane = true
+bmma_active_pages_supported = true
+split_kv_part_i16_ue8m7 = true
+makespan_splitkv_6_5_gate = true
+lossless_softmax_vskip_neg18 = true
+post_rope_reloc_k_b1_sync = true
+qjl_residual_allowed = false
+v_min_bits_safe = true
+refit_required = false
+
+[kv_codecs.q8]
+codec_id = "q8"
+tier = "reference"
+k_bits = 8
+v_bits = 8
+bits_per_el = 8.5
+split_plane = false
+peelable = false
+parent_storage = ""
+k_centering_supported = true
+default_scale_fmt = "ue8m7"
+supported_scale_fmts = ["ue8m7", "f16", "e8m0"]
+hadamard_policy = "optional"
+hadamard_kind = "fwht128"
+hadamard_axes = "kv"
+op_modes = { attn_decode = "q8_kv", attn_verify = "q8_verify", attn_prefill = "flash_i8", norm_quant = "qknorm_rope_kvstore" }
+[kv_codecs.q8.accuracy_invariants]
+ear_floor = 0.998
+cvar10_tv_max = 0.005
+kl_class = "reference_2e-5"
+coherent_ctx_k = 256
+k_mean_centering = true
+ue8m7_zero_subnormal_cliff = true
+k_b1_coarse_plane = true
+bmma_active_pages_supported = true
+split_kv_part_i16_ue8m7 = true
+v_min_bits_safe = true
+refit_required = false
+
+[kv_mode_to_codec]
+q8 = "q8"
+q8_kv = "q8"
+q8_verify = "q8"
+q8_paged_verify = "q8"
+flash_i8 = "q8"
+swa_i8 = "q8"
+mla_i8 = "q8"
+mla_decode = "q8"
+qknorm_rope_kvstore = "q8"
+k5v5 = "k5v5"
+k5v5_kv = "k5v5"
+swa_decode = "k5v5"
+k5v5_verify = "k5v5"
+k5v5_paged_verify = "k5v5"
+k5v5_imma_verify = "k5v5"
+k5v5_split = "k5v5"
+k5v5_peel_hi4 = "k5v5_peel_hi4"
+k5v5_peel_hi4_verify = "k5v5_peel_hi4"
+k5v4 = "k5v4"
+k5v4_kv = "k5v4"
+softcap_sinks = "k5v4"
+k5v4_verify = "k5v4"
+k5v4_paged_verify = "k5v4"
+k4v4 = "k4v4"
+k4v4_kv = "k4v4"
+k4v4_verify = "k4v4"
+k4v4_paged_verify = "k4v4"
+flash_s4 = "k4v4"
+k4v3 = "k4v3"
+k4v3_kv = "k4v3"
+k4v3_verify = "k4v3"
+k4v2 = "k4v2"
+k4v2_kv = "k4v2"
+k4v2_verify = "k4v2"
+k3v3 = "k3v3"
+k3v3_kv = "k3v3"
+k3v3_verify = "k3v3"
+bmma_1b = "bmma_1b"
+bmma_1b_screen = "bmma_1b"
+bmma_prefilter = "bmma_1b"
+retrieve_2stage = "bmma_1b"
+dsa_indexer = "q8"
+dsa_sparse_attn = "q8"
+
+[hadamard]
+producer_modes = [
+    "rmsnorm_fwht_quant",
+    "fwht128_quant",
+    "fwht128_quant_s4",
+    "kronecker_fwht_quant",
+    "flatquant_kron_quant",
+    "rhad256_quant",
+    "fwht128_out",
+]
+required_exact = [
+    "trellis_2b", "trellis_4b", "trellis_8b_pair",
+    "dict2d", "dict4d_sym64_12b", "dict4d_sym64_16b", "rdict4d", "dict8d_1p5b",
+    "vq2d_dup4", "vq2d_dup8", "sym64_12b", "sym64_16b",
+    "pq1_0", "pq2_0", "pq2_0m", "prog23_q2", "prog23_q3",
+    "q1_0_g128", "ptq1_0", "trit5",
+    "iq1_kt", "iq2_kt", "iq3_kt", "iq4_kt", "iq3_nt", "iq4_nt", "formau1",
+]
+required_prefixes = ["exl3_", "fq", "fitq_", "e8_nestquant_", "leech24_", "qtip_"]
+recommended_exact = [
+    "w4a4", "w2a4", "w158a4", "w158a8_dual", "w4a4_keeper",
+    "nvfp4", "nvfp4_k16", "nvfp4_2limb_f16", "nvfp4_macro128", "nvfp4_qmma",
+    "mxfp4", "mxfp4_s3", "mxfp4_prmt",
+    "int4_g128", "int3_g128", "awq_u4_zp_g128", "nf4", "nf4_planar",
+    "lut16", "sushi_e2m2", "q2_0", "q2_0_planar", "q2_k", "q3_k", "tq1_0", "tq2_0",
+]
+recommended_prefixes = ["iq1_", "iq2_", "iq3_"]
+s4_recommended = ["w4a4", "w2a4", "w158a4", "w158a8_dual", "w4a4_keeper"]
+none_exact = ["bf16_pass", "sp_2to4_s8"]
+
+[weight_mode_to_codec]
+int8_row = "int8"
+int8 = "int8"
+nvfp4 = "nvfp4"
+nvfp4_k16 = "nvfp4"
+nvfp4_2limb_f16 = "nvfp4"
+nvfp4_macro128 = "nvfp4"
+nvfp4_qmma = "nvfp4"
+omma_sf_nvfp4 = "nvfp4"
+tcgen05_utcomma_fp4 = "nvfp4"
+mxfp4 = "mxfp4"
+mxfp4_s3 = "mxfp4"
+mxfp4_prmt = "mxfp4"
+omma_sf_mxfp4 = "mxfp4"
+mxfp6_e2m3 = "mxfp6_e2m3"
+mxfp6_e2m3_planar = "mxfp6_e2m3"
+mxint8 = "mxint8"
+mxint8_planar = "mxint8"
+q4_1 = "q4_1"
+q4_1_planar = "q4_1"
+q2_0 = "q2_0"
+q2_0_planar = "q2_0"
+nf4 = "nf4"
+nf4_planar = "nf4"
+vq2d_dup4 = "vq2d"
+vq2d_dup8 = "vq2d"
+exl3_half_mcg = "exl3_half_mcg_1p5b"
+exl3_half_mul1 = "exl3_half_mul1_2p5b"
+
+[aliases.imma]
+int8_row = "int8"
+mxfp6_e2m3 = "mxfp6_e2m3_planar"
+mxint8 = "mxint8_planar"
+q4_1 = "q4_1_planar"
+q2_0 = "q2_0_planar"
+nf4 = "nf4_planar"
+vq2d_dup4 = "vq2d_dup8"
+vq2d = "vq2d_dup8"
+
+[aliases.gemv]
+nvfp4_qmma = "nvfp4"
+nvfp4_k16 = "nvfp4"
+nvfp4_macro128 = "nvfp4"
+nvfp4_2limb_f16 = "nvfp4"
+mxfp6_e2m3_planar = "mxfp6_e2m3"
+mxint8_planar = "mxint8"
+q4_1_planar = "q4_1"
+q2_0_planar = "q2_0"
+nf4_planar = "nf4"
+vq2d_dup8 = "vq2d_dup4"
+vq2d = "vq2d_dup4"
+
+[requant_rules]
+classes = ["LOSSLESS_REPACK", "ZERO_REPACK_PEEL", "NEAR_LOSSLESS_REPACK", "SAFE_DOWNQUANT", "LOSSY_TRANSCODE", "REDUNDANT_UPQUANT", "ENTROPY_LOSSLESS"]
+tier_order = ["T0", "T1", "T2", "T3", "T4", "T5", "T6"]
+entropy_lossless_pairs = [["bf16", "bf16_tca_tbe"], ["fp8_e4m3_b128", "fp8_e4m3_tca_tbe"]]
+lossless_repack_edges = [["tq1_0", "tq2_0"], ["tq2_0", "tq1_0"], ["tq1_0", "trit5"], ["tq2_0", "trit5"], ["plain8_g512", "plain8_g32"]]
+zero_repack_peel_edges = [["prog23_q3", "prog23_q2"], ["int7_g128_peel", "int6_g128_peel"], ["int7_g128_peel", "int4_g128"], ["int6_g128_peel", "int4_g128"]]
+near_lossless_repack_edges = [["fp16", "ozaki2_soa"], ["bf16", "ozaki2_soa"], ["fp8_e4m3_b128", "int8"], ["mxfp8", "int8"]]
+safe_downquant_max_src_tier = "T2"
+hessian_required_bpw_lt_x1000 = 3000
+hessian_required_tier_pairs = [["T1", "T3"], ["T2", "T3"]]
+double_quant_fp8_src_tiers = ["T1", "T2"]
+double_quant_fp8_dst_tiers = ["T3", "T4", "T5", "T6"]
+group_coarsen_is_lossy = true
+asym_preferred_tiers = ["T2", "T3", "T4", "T5"]
+two_pass_codecs = ["nvfp4", "aqlm_2cb_1p5b", "aqlm_2cb_2b", "bmf_nanoquant_0p5b", "bmf_nanoquant_0p75b", "bmf_nanoquant_1p0b", "bmf_nanoquant_1p25b"]
+idempotent_same_basis_layout_flag = "IDEMPOTENT_COPY"
+near_lossless_min_sqnr_db = 40.0
+supported_dst_codecs = [
+    "fp32", "fp16", "bf16", "fp8_e4m3_b128", "fp8_e4m3_row", "mxfp8",
+    "nvfp4", "mxfp4", "mxint8", "int8", "int8_row", "int8_g64", "int4_g128",
+    "bf16_tca_tbe", "fp8_e4m3_tca_tbe", "fq2", "q4_0", "q8_0", "q8_0p",
+    "plain8_g32", "plain8_g512", "int6_g128_peel", "int7_g128_peel",
+]
+
+[plan_tops_floors]
+sym_mse_penalty = 1.44
+asym_penalty_tiers = ["T2", "T3", "T4", "T5"]
+l24_codecs = ["fq3p5", "fq5p5"]
+l24_ear_bonus = 0.0025
+l24_max_dim = 4096
+dominated_pairs = [
+    ["q6_k", "int6_g128_peel"],
+    ["q6_0", "int6_g128_peel"],
+    ["fq6", "int6_g128_peel"],
+    ["q5_k", "int4_g128"],
+    ["q4_k", "int4_g128"],
+    ["fq4", "int4_g128"],
+    ["fq4p5", "int4_g128"],
+    ["fq5", "int4_g128"],
+]
+
+[weight_codecs.fp32]
+codec_id = 1
+bpw_x1000 = 32000
+block_elems = 1
+block_bytes = 4
+slab_row_align = 1
+k_align = 1
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "ROW_MAJOR"
+supported_layouts_mask = 3
+aux_streams_mask = 0
+min_sm = 61
+tier = "T0"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.fp16]
+codec_id = 2
+bpw_x1000 = 16000
+block_elems = 1
+block_bytes = 2
+slab_row_align = 1
+k_align = 1
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "ROW_MAJOR"
+supported_layouts_mask = 3
+aux_streams_mask = 0
+min_sm = 61
+tier = "T0"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.bf16]
+codec_id = 3
+bpw_x1000 = 16000
+block_elems = 1
+block_bytes = 2
+slab_row_align = 1
+k_align = 1
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "ROW_MAJOR"
+supported_layouts_mask = 3
+aux_streams_mask = 0
+min_sm = 80
+tier = "T0"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.bf16_pass]
+codec_id = 4
+bpw_x1000 = 16000
+block_elems = 8
+block_bytes = 16
+slab_row_align = 1
+k_align = 8
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "ROW_MAJOR"
+supported_layouts_mask = 3
+aux_streams_mask = 0
+min_sm = 80
+tier = "T0"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.ozaki2_soa]
+codec_id = 5
+bpw_x1000 = 16000
+block_elems = 128
+block_bytes = 256
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T0"
+is_asymmetric = false
+flags = 8
+
+[weight_codecs.fp8_e4m3_b128]
+codec_id = 6
+bpw_x1000 = 8063
+block_elems = 128
+block_bytes = 129
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "ROW_MAJOR"
+supported_layouts_mask = 3
+aux_streams_mask = 2
+min_sm = 89
+tier = "T1"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.fp8_e5m2_b128]
+codec_id = 7
+bpw_x1000 = 8063
+block_elems = 128
+block_bytes = 129
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "ROW_MAJOR"
+supported_layouts_mask = 3
+aux_streams_mask = 2
+min_sm = 89
+tier = "T1"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.fp8_e4m3_row]
+codec_id = 8
+bpw_x1000 = 8000
+block_elems = 16
+block_bytes = 16
+slab_row_align = 1
+k_align = 16
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "ROW_MAJOR"
+supported_layouts_mask = 3
+aux_streams_mask = 2
+min_sm = 89
+tier = "T1"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.fp8_e4m3fnuz_row]
+codec_id = 9
+bpw_x1000 = 8000
+block_elems = 16
+block_bytes = 16
+slab_row_align = 1
+k_align = 16
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "ROW_MAJOR"
+supported_layouts_mask = 3
+aux_streams_mask = 2
+min_sm = 89
+tier = "T1"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.mxfp8]
+codec_id = 10
+bpw_x1000 = 8250
+block_elems = 32
+block_bytes = 33
+slab_row_align = 1
+k_align = 32
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "ROW_MAJOR"
+supported_layouts_mask = 67
+aux_streams_mask = 2
+min_sm = 89
+tier = "T1"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.nvfp4]
+codec_id = 11
+bpw_x1000 = 4500
+block_elems = 16
+block_bytes = 9
+slab_row_align = 1
+k_align = 16
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 69
+aux_streams_mask = 2
+min_sm = 89
+tier = "T3"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.mxfp4]
+codec_id = 12
+bpw_x1000 = 4250
+block_elems = 32
+block_bytes = 17
+slab_row_align = 1
+k_align = 32
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 69
+aux_streams_mask = 2
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.mxfp6_e2m3]
+codec_id = 13
+bpw_x1000 = 6250
+block_elems = 32
+block_bytes = 25
+slab_row_align = 1
+k_align = 32
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 13
+aux_streams_mask = 2
+min_sm = 80
+tier = "T2"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.mxfp6_e3m2]
+codec_id = 14
+bpw_x1000 = 6250
+block_elems = 32
+block_bytes = 25
+slab_row_align = 1
+k_align = 32
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 13
+aux_streams_mask = 2
+min_sm = 80
+tier = "T2"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.nf4]
+codec_id = 15
+bpw_x1000 = 4250
+block_elems = 64
+block_bytes = 34
+slab_row_align = 1
+k_align = 64
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 13
+aux_streams_mask = 2
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 16
+
+[weight_codecs.mxint8]
+codec_id = 16
+bpw_x1000 = 8250
+block_elems = 32
+block_bytes = 33
+slab_row_align = 1
+k_align = 32
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 13
+aux_streams_mask = 2
+min_sm = 80
+tier = "T1"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.int8]
+codec_id = 17
+bpw_x1000 = 8125
+block_elems = 128
+block_bytes = 130
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "ROW_MAJOR"
+supported_layouts_mask = 7
+aux_streams_mask = 2
+min_sm = 75
+tier = "T1"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.int8_row]
+codec_id = 18
+bpw_x1000 = 8000
+block_elems = 32
+block_bytes = 32
+slab_row_align = 1
+k_align = 32
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "ROW_MAJOR"
+supported_layouts_mask = 7
+aux_streams_mask = 2
+min_sm = 61
+tier = "T1"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.int8_g64]
+codec_id = 19
+bpw_x1000 = 8250
+block_elems = 64
+block_bytes = 66
+slab_row_align = 1
+k_align = 64
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "FLAT_K16B"
+supported_layouts_mask = 5
+aux_streams_mask = 2
+min_sm = 80
+tier = "T1"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.int4_g128]
+codec_id = 20
+bpw_x1000 = 4125
+block_elems = 128
+block_bytes = 66
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "FLAT_K16B"
+supported_layouts_mask = 13
+aux_streams_mask = 2
+min_sm = 80
+tier = "T3"
+is_asymmetric = true
+flags = 1
+
+[weight_codecs.dp4a_tiled_gemm]
+codec_id = 21
+bpw_x1000 = 8000
+block_elems = 32
+block_bytes = 32
+slab_row_align = 1
+k_align = 32
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "ROW_MAJOR"
+supported_layouts_mask = 3
+aux_streams_mask = 2
+min_sm = 61
+tier = "T1"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.sushi_e2m2]
+codec_id = 22
+bpw_x1000 = 6250
+block_elems = 128
+block_bytes = 100
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T2"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.bf16_tca_tbe]
+codec_id = 23
+bpw_x1000 = 10600
+block_elems = 32
+block_bytes = 42
+slab_row_align = 1
+k_align = 32
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "TCA_TBE"
+supported_layouts_mask = 257
+aux_streams_mask = 1
+min_sm = 80
+tier = "T0"
+is_asymmetric = false
+flags = 10
+
+[weight_codecs.fp8_e4m3_tca_tbe]
+codec_id = 24
+bpw_x1000 = 6600
+block_elems = 128
+block_bytes = 106
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "TCA_TBE"
+supported_layouts_mask = 257
+aux_streams_mask = 1
+min_sm = 89
+tier = "T1"
+is_asymmetric = false
+flags = 10
+
+[weight_codecs.fq0p5]
+codec_id = 30
+bpw_x1000 = 500
+block_elems = 256
+block_bytes = 16
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T6"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.fq0p75]
+codec_id = 31
+bpw_x1000 = 750
+block_elems = 256
+block_bytes = 24
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T6"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.fq1]
+codec_id = 32
+bpw_x1000 = 1000
+block_elems = 256
+block_bytes = 32
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T6"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.fq1p25]
+codec_id = 33
+bpw_x1000 = 1250
+block_elems = 256
+block_bytes = 40
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T6"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.fq1p5]
+codec_id = 34
+bpw_x1000 = 1500
+block_elems = 256
+block_bytes = 48
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.fq1p75]
+codec_id = 35
+bpw_x1000 = 1750
+block_elems = 256
+block_bytes = 56
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.fq2]
+codec_id = 36
+bpw_x1000 = 2000
+block_elems = 256
+block_bytes = 64
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.fq2p5]
+codec_id = 37
+bpw_x1000 = 2500
+block_elems = 256
+block_bytes = 80
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T4"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.fq3]
+codec_id = 38
+bpw_x1000 = 3000
+block_elems = 256
+block_bytes = 96
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T4"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.fq3p5]
+codec_id = 39
+bpw_x1000 = 3500
+block_elems = 256
+block_bytes = 112
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T4"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.fq4]
+codec_id = 40
+bpw_x1000 = 4000
+block_elems = 256
+block_bytes = 128
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.fq4p5]
+codec_id = 41
+bpw_x1000 = 4500
+block_elems = 256
+block_bytes = 144
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.fq5]
+codec_id = 42
+bpw_x1000 = 5000
+block_elems = 256
+block_bytes = 160
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.fq5p5]
+codec_id = 43
+bpw_x1000 = 5500
+block_elems = 256
+block_bytes = 176
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T2"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.fq6]
+codec_id = 44
+bpw_x1000 = 6000
+block_elems = 256
+block_bytes = 192
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T2"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.fitq_t2]
+codec_id = 45
+bpw_x1000 = 2000
+block_elems = 256
+block_bytes = 64
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.fitq_t2p5]
+codec_id = 46
+bpw_x1000 = 2500
+block_elems = 256
+block_bytes = 80
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T4"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.fitq_t3]
+codec_id = 47
+bpw_x1000 = 3000
+block_elems = 256
+block_bytes = 96
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T4"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.exl3_bytesum_2b]
+codec_id = 50
+bpw_x1000 = 2000
+block_elems = 256
+block_bytes = 64
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.exl3_bytesum_3b]
+codec_id = 51
+bpw_x1000 = 3000
+block_elems = 256
+block_bytes = 96
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T4"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.exl3_bytesum_4b]
+codec_id = 52
+bpw_x1000 = 4000
+block_elems = 256
+block_bytes = 128
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.exl3_bytesum_5b]
+codec_id = 53
+bpw_x1000 = 5000
+block_elems = 256
+block_bytes = 160
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.exl3_bytesum_6b]
+codec_id = 54
+bpw_x1000 = 6000
+block_elems = 256
+block_bytes = 192
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T2"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.exl3_half_mcg_1p5b]
+codec_id = 55
+bpw_x1000 = 1500
+block_elems = 16
+block_bytes = 3
+slab_row_align = 1
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.exl3_half_mcg_2p5b]
+codec_id = 56
+bpw_x1000 = 2500
+block_elems = 16
+block_bytes = 5
+slab_row_align = 1
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T4"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.exl3_half_mcg_3p5b]
+codec_id = 57
+bpw_x1000 = 3500
+block_elems = 16
+block_bytes = 7
+slab_row_align = 1
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T4"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.exl3_half_mcg_4p5b]
+codec_id = 58
+bpw_x1000 = 4500
+block_elems = 16
+block_bytes = 9
+slab_row_align = 1
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.exl3_half_mul1_1p5b]
+codec_id = 59
+bpw_x1000 = 1500
+block_elems = 16
+block_bytes = 3
+slab_row_align = 1
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.exl3_half_mul1_2p5b]
+codec_id = 60
+bpw_x1000 = 2500
+block_elems = 16
+block_bytes = 5
+slab_row_align = 1
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T4"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.exl3_half_mul1_3p5b]
+codec_id = 61
+bpw_x1000 = 3500
+block_elems = 16
+block_bytes = 7
+slab_row_align = 1
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T4"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.exl3_half_mul1_4p5b]
+codec_id = 62
+bpw_x1000 = 4500
+block_elems = 16
+block_bytes = 9
+slab_row_align = 1
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.trellis_2b]
+codec_id = 63
+bpw_x1000 = 2000
+block_elems = 256
+block_bytes = 64
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.trellis_4b]
+codec_id = 64
+bpw_x1000 = 4000
+block_elems = 256
+block_bytes = 128
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.trellis_8b_pair]
+codec_id = 65
+bpw_x1000 = 8000
+block_elems = 256
+block_bytes = 256
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T1"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.qtip_hyb_2b]
+codec_id = 66
+bpw_x1000 = 2000
+block_elems = 256
+block_bytes = 64
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.qtip_hyb_3b]
+codec_id = 67
+bpw_x1000 = 3000
+block_elems = 256
+block_bytes = 96
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T4"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.qtip_hyb_4b]
+codec_id = 68
+bpw_x1000 = 4000
+block_elems = 256
+block_bytes = 128
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.qtip_3inst_2b]
+codec_id = 69
+bpw_x1000 = 2000
+block_elems = 256
+block_bytes = 64
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.qtip_3inst_3b]
+codec_id = 70
+bpw_x1000 = 3000
+block_elems = 256
+block_bytes = 96
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T4"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.qtip_3inst_4b]
+codec_id = 71
+bpw_x1000 = 4000
+block_elems = 256
+block_bytes = 128
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.xor_trellis_2b]
+codec_id = 72
+bpw_x1000 = 2000
+block_elems = 256
+block_bytes = 64
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.xor_trellis_3b]
+codec_id = 73
+bpw_x1000 = 3000
+block_elems = 256
+block_bytes = 96
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T4"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.xor_trellis_4b]
+codec_id = 74
+bpw_x1000 = 4000
+block_elems = 256
+block_bytes = 128
+slab_row_align = 16
+k_align = 16
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "TILE_16X16"
+supported_layouts_mask = 17
+aux_streams_mask = 2
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.q2_k]
+codec_id = 80
+bpw_x1000 = 2625
+block_elems = 256
+block_bytes = 84
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T5"
+is_asymmetric = true
+flags = 1
+
+[weight_codecs.q3_k]
+codec_id = 81
+bpw_x1000 = 3438
+block_elems = 256
+block_bytes = 110
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T4"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.q4_k]
+codec_id = 82
+bpw_x1000 = 4500
+block_elems = 256
+block_bytes = 144
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T3"
+is_asymmetric = true
+flags = 1
+
+[weight_codecs.q5_k]
+codec_id = 83
+bpw_x1000 = 5500
+block_elems = 256
+block_bytes = 176
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T3"
+is_asymmetric = true
+flags = 1
+
+[weight_codecs.q6_k]
+codec_id = 84
+bpw_x1000 = 6562
+block_elems = 256
+block_bytes = 210
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T2"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.iq1_s]
+codec_id = 85
+bpw_x1000 = 1562
+block_elems = 256
+block_bytes = 50
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T6"
+is_asymmetric = false
+flags = 16
+
+[weight_codecs.iq1_m]
+codec_id = 86
+bpw_x1000 = 1750
+block_elems = 256
+block_bytes = 56
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T6"
+is_asymmetric = false
+flags = 16
+
+[weight_codecs.iq2_xxs]
+codec_id = 87
+bpw_x1000 = 2062
+block_elems = 256
+block_bytes = 66
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T5"
+is_asymmetric = false
+flags = 16
+
+[weight_codecs.iq2_xs]
+codec_id = 88
+bpw_x1000 = 2312
+block_elems = 256
+block_bytes = 74
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T5"
+is_asymmetric = false
+flags = 16
+
+[weight_codecs.iq2_s]
+codec_id = 89
+bpw_x1000 = 2562
+block_elems = 256
+block_bytes = 82
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T5"
+is_asymmetric = false
+flags = 16
+
+[weight_codecs.iq3_xxs]
+codec_id = 90
+bpw_x1000 = 3062
+block_elems = 256
+block_bytes = 98
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T4"
+is_asymmetric = false
+flags = 16
+
+[weight_codecs.iq3_s]
+codec_id = 91
+bpw_x1000 = 3438
+block_elems = 256
+block_bytes = 110
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T4"
+is_asymmetric = false
+flags = 16
+
+[weight_codecs.iq4_nl]
+codec_id = 92
+bpw_x1000 = 4500
+block_elems = 32
+block_bytes = 18
+slab_row_align = 1
+k_align = 32
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T3"
+is_asymmetric = false
+flags = 16
+
+[weight_codecs.iq4_xs]
+codec_id = 93
+bpw_x1000 = 4250
+block_elems = 256
+block_bytes = 136
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T3"
+is_asymmetric = false
+flags = 16
+
+[weight_codecs.tq1_0]
+codec_id = 94
+bpw_x1000 = 1688
+block_elems = 256
+block_bytes = 54
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T5"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.tq2_0]
+codec_id = 95
+bpw_x1000 = 2062
+block_elems = 256
+block_bytes = 66
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T5"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.ptq1_0]
+codec_id = 96
+bpw_x1000 = 1750
+block_elems = 128
+block_bytes = 28
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T5"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.trit5]
+codec_id = 97
+bpw_x1000 = 1750
+block_elems = 128
+block_bytes = 28
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T5"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.q1_0_g128]
+codec_id = 98
+bpw_x1000 = 1125
+block_elems = 128
+block_bytes = 18
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T6"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.q2_0]
+codec_id = 99
+bpw_x1000 = 2250
+block_elems = 64
+block_bytes = 18
+slab_row_align = 1
+k_align = 64
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 13
+aux_streams_mask = 0
+min_sm = 61
+tier = "T5"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.q4_0]
+codec_id = 100
+bpw_x1000 = 4500
+block_elems = 32
+block_bytes = 18
+slab_row_align = 1
+k_align = 32
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T3"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.q4_1]
+codec_id = 101
+bpw_x1000 = 5000
+block_elems = 32
+block_bytes = 20
+slab_row_align = 1
+k_align = 32
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 13
+aux_streams_mask = 0
+min_sm = 61
+tier = "T3"
+is_asymmetric = true
+flags = 1
+
+[weight_codecs.q5_0]
+codec_id = 102
+bpw_x1000 = 5500
+block_elems = 32
+block_bytes = 22
+slab_row_align = 1
+k_align = 32
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T3"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.q5_1]
+codec_id = 103
+bpw_x1000 = 6000
+block_elems = 32
+block_bytes = 24
+slab_row_align = 1
+k_align = 32
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T3"
+is_asymmetric = true
+flags = 1
+
+[weight_codecs.q6_0]
+codec_id = 104
+bpw_x1000 = 6500
+block_elems = 32
+block_bytes = 26
+slab_row_align = 1
+k_align = 32
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T2"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.q8_0]
+codec_id = 105
+bpw_x1000 = 8500
+block_elems = 32
+block_bytes = 34
+slab_row_align = 1
+k_align = 32
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T1"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.q8_0p]
+codec_id = 106
+bpw_x1000 = 8500
+block_elems = 32
+block_bytes = 34
+slab_row_align = 1
+k_align = 32
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "FLAT_K16B"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 75
+tier = "T1"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.q8_1]
+codec_id = 107
+bpw_x1000 = 9000
+block_elems = 32
+block_bytes = 36
+slab_row_align = 1
+k_align = 32
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T1"
+is_asymmetric = true
+flags = 1
+
+[weight_codecs.q8_k]
+codec_id = 108
+bpw_x1000 = 9125
+block_elems = 256
+block_bytes = 292
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T1"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.q8_k64]
+codec_id = 109
+bpw_x1000 = 8500
+block_elems = 64
+block_bytes = 68
+slab_row_align = 1
+k_align = 64
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T1"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.q8_k128]
+codec_id = 110
+bpw_x1000 = 9000
+block_elems = 128
+block_bytes = 144
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 5
+aux_streams_mask = 0
+min_sm = 61
+tier = "T1"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.iq1_kt]
+codec_id = 111
+bpw_x1000 = 1250
+block_elems = 256
+block_bytes = 40
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 0
+min_sm = 80
+tier = "T6"
+is_asymmetric = false
+flags = 48
+
+[weight_codecs.iq2_kt]
+codec_id = 112
+bpw_x1000 = 2250
+block_elems = 256
+block_bytes = 72
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 0
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 48
+
+[weight_codecs.iq3_kt]
+codec_id = 113
+bpw_x1000 = 3250
+block_elems = 256
+block_bytes = 104
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 0
+min_sm = 80
+tier = "T4"
+is_asymmetric = false
+flags = 48
+
+[weight_codecs.iq4_kt]
+codec_id = 114
+bpw_x1000 = 4250
+block_elems = 256
+block_bytes = 136
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 0
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 48
+
+[weight_codecs.iq3_nt]
+codec_id = 115
+bpw_x1000 = 3250
+block_elems = 256
+block_bytes = 104
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 0
+min_sm = 80
+tier = "T4"
+is_asymmetric = false
+flags = 48
+
+[weight_codecs.iq4_nt]
+codec_id = 116
+bpw_x1000 = 4250
+block_elems = 256
+block_bytes = 136
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 0
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 48
+
+[weight_codecs.formau1]
+codec_id = 117
+bpw_x1000 = 4125
+block_elems = 256
+block_bytes = 132
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.dict2d]
+codec_id = 140
+bpw_x1000 = 2000
+block_elems = 128
+block_bytes = 32
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 48
+
+[weight_codecs.dict4d_sym64_12b]
+codec_id = 141
+bpw_x1000 = 3000
+block_elems = 128
+block_bytes = 48
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T4"
+is_asymmetric = false
+flags = 48
+
+[weight_codecs.dict4d_sym64_16b]
+codec_id = 142
+bpw_x1000 = 4000
+block_elems = 128
+block_bytes = 64
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 48
+
+[weight_codecs.rdict4d]
+codec_id = 143
+bpw_x1000 = 3000
+block_elems = 128
+block_bytes = 48
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T4"
+is_asymmetric = false
+flags = 48
+
+[weight_codecs.dict8d_1p5b]
+codec_id = 144
+bpw_x1000 = 1500
+block_elems = 128
+block_bytes = 24
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 48
+
+[weight_codecs.vq2d]
+codec_id = 145
+bpw_x1000 = 2000
+block_elems = 128
+block_bytes = 32
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 48
+
+[weight_codecs.sym64_12b]
+codec_id = 146
+bpw_x1000 = 3000
+block_elems = 128
+block_bytes = 48
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T4"
+is_asymmetric = false
+flags = 48
+
+[weight_codecs.sym64_16b]
+codec_id = 147
+bpw_x1000 = 4000
+block_elems = 128
+block_bytes = 64
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 48
+
+[weight_codecs.lut16]
+codec_id = 148
+bpw_x1000 = 4000
+block_elems = 128
+block_bytes = 64
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 16
+
+[weight_codecs.plain8_g32]
+codec_id = 149
+bpw_x1000 = 8500
+block_elems = 32
+block_bytes = 34
+slab_row_align = 1
+k_align = 32
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T1"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.plain8_g512]
+codec_id = 150
+bpw_x1000 = 8031
+block_elems = 512
+block_bytes = 514
+slab_row_align = 1
+k_align = 512
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T1"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.e8_nestquant_2b]
+codec_id = 151
+bpw_x1000 = 2125
+block_elems = 128
+block_bytes = 34
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.e8_nestquant_3b]
+codec_id = 152
+bpw_x1000 = 3125
+block_elems = 128
+block_bytes = 50
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T4"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.leech24_g24_2b]
+codec_id = 153
+bpw_x1000 = 2167
+block_elems = 24
+block_bytes = 7
+slab_row_align = 1
+k_align = 24
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.aqlm_2cb_1p5b]
+codec_id = 154
+bpw_x1000 = 1500
+block_elems = 128
+block_bytes = 24
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 16
+
+[weight_codecs.aqlm_2cb_2b]
+codec_id = 155
+bpw_x1000 = 2000
+block_elems = 128
+block_bytes = 32
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 16
+
+[weight_codecs.vptq_res_1p5b]
+codec_id = 156
+bpw_x1000 = 1500
+block_elems = 128
+block_bytes = 24
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 16
+
+[weight_codecs.vptq_res_2b]
+codec_id = 157
+bpw_x1000 = 2000
+block_elems = 128
+block_bytes = 32
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 16
+
+[weight_codecs.bmf_nanoquant_0p5b]
+codec_id = 158
+bpw_x1000 = 500
+block_elems = 256
+block_bytes = 16
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 75
+tier = "T6"
+is_asymmetric = false
+flags = 128
+
+[weight_codecs.bmf_nanoquant_0p75b]
+codec_id = 159
+bpw_x1000 = 750
+block_elems = 256
+block_bytes = 24
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 75
+tier = "T6"
+is_asymmetric = false
+flags = 128
+
+[weight_codecs.bmf_nanoquant_1p0b]
+codec_id = 160
+bpw_x1000 = 1000
+block_elems = 256
+block_bytes = 32
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 75
+tier = "T6"
+is_asymmetric = false
+flags = 128
+
+[weight_codecs.bmf_nanoquant_1p25b]
+codec_id = 161
+bpw_x1000 = 1250
+block_elems = 256
+block_bytes = 40
+slab_row_align = 1
+k_align = 256
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 75
+tier = "T6"
+is_asymmetric = false
+flags = 128
+
+[weight_codecs.w4a4]
+codec_id = 180
+bpw_x1000 = 4125
+block_elems = 128
+block_bytes = 66
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "FLAT_K16B"
+supported_layouts_mask = 5
+aux_streams_mask = 2
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.w2a4]
+codec_id = 181
+bpw_x1000 = 2125
+block_elems = 128
+block_bytes = 34
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "FLAT_K16B"
+supported_layouts_mask = 5
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.w158a4]
+codec_id = 182
+bpw_x1000 = 1625
+block_elems = 128
+block_bytes = 26
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "FLAT_K16B"
+supported_layouts_mask = 5
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.w158a8_dual]
+codec_id = 183
+bpw_x1000 = 1625
+block_elems = 128
+block_bytes = 26
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "FLAT_K16B"
+supported_layouts_mask = 5
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 0
+
+[weight_codecs.w4a4_keeper]
+codec_id = 184
+bpw_x1000 = 4250
+block_elems = 128
+block_bytes = 68
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "FLAT_K16B"
+supported_layouts_mask = 5
+aux_streams_mask = 3
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 8
+
+[weight_codecs.sp_2to4_s8]
+codec_id = 185
+bpw_x1000 = 4500
+block_elems = 64
+block_bytes = 36
+slab_row_align = 1
+k_align = 64
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 3
+min_sm = 80
+tier = "T3"
+is_asymmetric = false
+flags = 8
+
+[weight_codecs.prog23_q2]
+codec_id = 186
+bpw_x1000 = 2000
+block_elems = 16
+block_bytes = 4
+slab_row_align = 1
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "SPLIT_PLANE_PEEL"
+supported_layouts_mask = 129
+aux_streams_mask = 2
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 36
+
+[weight_codecs.prog23_q3]
+codec_id = 187
+bpw_x1000 = 3000
+block_elems = 16
+block_bytes = 6
+slab_row_align = 1
+k_align = 16
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "SPLIT_PLANE_PEEL"
+supported_layouts_mask = 129
+aux_streams_mask = 3
+min_sm = 80
+tier = "T4"
+is_asymmetric = false
+flags = 44
+
+[weight_codecs.pq1_0]
+codec_id = 188
+bpw_x1000 = 1250
+block_elems = 64
+block_bytes = 10
+slab_row_align = 1
+k_align = 64
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 0
+min_sm = 80
+tier = "T6"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.pq2_0]
+codec_id = 189
+bpw_x1000 = 2125
+block_elems = 128
+block_bytes = 34
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 0
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.pq2_0m]
+codec_id = 190
+bpw_x1000 = 2250
+block_elems = 128
+block_bytes = 36
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "FWHT_128"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 0
+min_sm = 80
+tier = "T5"
+is_asymmetric = false
+flags = 32
+
+[weight_codecs.awq_u4_zp_g128]
+codec_id = 191
+bpw_x1000 = 4250
+block_elems = 128
+block_bytes = 68
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T3"
+is_asymmetric = true
+flags = 1
+
+[weight_codecs.int3_g128]
+codec_id = 192
+bpw_x1000 = 3250
+block_elems = 128
+block_bytes = 52
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "DEFAULT"
+supported_layouts_mask = 1
+aux_streams_mask = 2
+min_sm = 80
+tier = "T4"
+is_asymmetric = true
+flags = 1
+
+[weight_codecs.int6_g128_peel]
+codec_id = 210
+bpw_x1000 = 6125
+block_elems = 128
+block_bytes = 98
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "SPLIT_PLANE_PEEL"
+supported_layouts_mask = 129
+aux_streams_mask = 3
+min_sm = 80
+tier = "T2"
+is_asymmetric = false
+flags = 12
+
+[weight_codecs.int7_g128_peel]
+codec_id = 211
+bpw_x1000 = 7125
+block_elems = 128
+block_bytes = 114
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "NONE"
+default_layout = "SPLIT_PLANE_PEEL"
+supported_layouts_mask = 129
+aux_streams_mask = 3
+min_sm = 80
+tier = "T2"
+is_asymmetric = false
+flags = 12
+
+[weight_codecs.w8_w4_ksplit_6p125b]
+codec_id = 212
+bpw_x1000 = 6125
+block_elems = 128
+block_bytes = 98
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "PERM_K_SORT"
+default_layout = "FLAT_K16B"
+supported_layouts_mask = 5
+aux_streams_mask = 3
+min_sm = 80
+tier = "T2"
+is_asymmetric = false
+flags = 104
+
+[weight_codecs.w8_w4_ksplit_7p125b]
+codec_id = 213
+bpw_x1000 = 7125
+block_elems = 128
+block_bytes = 114
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "PERM_K_SORT"
+default_layout = "FLAT_K16B"
+supported_layouts_mask = 5
+aux_streams_mask = 3
+min_sm = 80
+tier = "T2"
+is_asymmetric = false
+flags = 104
+
+[weight_codecs.w8_w4_ksplit_7p625b]
+codec_id = 214
+bpw_x1000 = 7625
+block_elems = 128
+block_bytes = 122
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "PERM_K_SORT"
+default_layout = "FLAT_K16B"
+supported_layouts_mask = 5
+aux_streams_mask = 3
+min_sm = 80
+tier = "T2"
+is_asymmetric = false
+flags = 104
+
+[weight_codecs.w8_fp4_ksplit_6p5b]
+codec_id = 215
+bpw_x1000 = 6500
+block_elems = 128
+block_bytes = 104
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "PERM_K_SORT"
+default_layout = "OMMA_SF_KMAJOR"
+supported_layouts_mask = 65
+aux_streams_mask = 3
+min_sm = 120
+tier = "T2"
+is_asymmetric = false
+flags = 104
+
+[weight_codecs.w8_fp4_ksplit_7p5b]
+codec_id = 216
+bpw_x1000 = 7500
+block_elems = 128
+block_bytes = 120
+slab_row_align = 1
+k_align = 128
+align_bytes = 16
+required_basis = "PERM_K_SORT"
+default_layout = "OMMA_SF_KMAJOR"
+supported_layouts_mask = 65
+aux_streams_mask = 3
+min_sm = 120
+tier = "T2"
+is_asymmetric = false
+flags = 104

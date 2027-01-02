@@ -1,0 +1,951 @@
+# Canonical SSoT for supported ops, mode catalogs, quant lattice specs,
+# SwapAB/S4/KV geometry specs, engine contracts, and layered proven mechanics.
+
+max_static_smem_bytes = 49152
+cg_ring_abi_version = 1
+
+supported_ops = [
+    "gemv",
+    "norm_quant",
+    "imma",
+    "imma_s4",
+    "attn_decode",
+    "moe_route",
+    "lm_head_screen",
+    "trellis_dp",
+    "repack",
+    "rung_isa",
+    "attn_prefill",
+    "attn_verify",
+    "gdn_ssm",
+    "moe_gemm",
+    "train_bwd",
+    "train_opt",
+    "sublayer_l2",
+    "embed",
+    "sample",
+    "spec_ctrl",
+    "vision",
+    "collective",
+    "dequant_tile",
+    "block_ldlq",
+]
+io_dtypes = ["fp32", "i16_ue8m7", "i8_ue8m7"]
+kv_packs = ["planar", "paged_4k"]
+scale_fmts = ["ue8m7", "ue5m3", "f16", "e8m0"]
+fast_exps = ["hw_ex2", "cody_waite"]
+
+[modes]
+vision = ["patch_embed_conv", "mrope_2d", "spatial_merge"]
+collective = [
+    "allreduce_1shot_2shot",
+    "moe_alltoall",
+]
+block_ldlq = [
+    "hessian_prep",
+    "chol_inv",
+    "step_scalar",
+    "step_tile16",
+]
+dequant_tile = [
+    "bf16",
+    "fp16",
+    "fp8_e4m3_b128",
+    "mxfp8",
+    "int8_row",
+    "q8_0",
+    "mxfp6_e2m3",
+    "q6_k",
+    "nvfp4",
+    "mxfp4",
+    "int4_g128",
+    "q4_0",
+    "q4_k",
+    "fq0p5",
+    "fq0p75",
+    "fq1",
+    "fq1p25",
+    "fq1p5",
+    "fq1p75",
+    "fq2",
+    "fq2p5",
+    "fq3",
+    "fq3p5",
+    "fq4",
+    "fq4p5",
+    "fq5",
+    "fq5p5",
+    "fq6",
+    "fitq_t2",
+    "fitq_t2p5",
+    "fitq_t3",
+    "exl3_bytesum_2b",
+    "exl3_bytesum_3b",
+    "exl3_bytesum_4b",
+    "exl3_bytesum_5b",
+    "exl3_bytesum_6b",
+    "dict4d_sym64_12b",
+    "tq1_0",
+    "trit5",
+    "q1_0_g128",
+]
+embed = ["embed_quant_lookup", "embed_lookup", "engram_lookup_gate"]
+sample = ["sample_topkp_minp", "gpu_sample", "diffusion_unmask_step"]
+spec_ctrl = ["spec_accept_reject"]
+sublayer_l2 = [
+    "cuda_graph_while",
+    "gate_up_act_i8out",
+    "down_resadd_norm",
+    "ring_poll_ctrl",
+    "ring_commit_ctrl",
+    "svd_residual_vx",
+    "svd_residual_uz_add",
+    "bmf_bitpack_x",
+    "bmf_bmma_gemm",
+    "bmf_epi_ue8m7",
+    "req_rt_dequant_tile",
+    "req_rt_basis_xform",
+    "req_rt_svd_sketch_slab",
+    "req_rt_svd_finalize_v",
+    "req_rt_svd_subtract_slab",
+    "req_rt_block_ldlq",
+    "req_rt_quant_encode",
+    "req_rt_trellis_dp",
+    "req_rt_repack",
+    "req_rt_stats_pass1_amax",
+    "req_rt_finalize_stats",
+    "req_rt_stats_slab",
+]
+attn_prefill = [
+    "flash_i8",
+    "swa_i8",
+    "mla_i8",
+    "flash_s4",
+    "flash_bidir_varlen",
+    "flash_state_no_q",
+    "flash_state_all_q",
+    "dp4a_flash_prefill",
+]
+attn_prefill_bidir = ["flash_bidir_varlen", "flash_state_no_q", "flash_state_all_q"]
+attn_mla_swa = ["mla_decode", "swa_decode", "softcap_sinks"]
+attn_verify = [
+    "q8_verify",
+    "k5v5_verify",
+    "k5v4_verify",
+    "k4v4_verify",
+    "bmma_prefilter",
+    "q8_paged_verify",
+    "k5v5_paged_verify",
+    "k5v5_peel_hi4_verify",
+    "k5v4_paged_verify",
+    "k4v4_paged_verify",
+    "k4v3_verify",
+    "k4v2_verify",
+    "k3v3_verify",
+    "k5v5_imma_verify",
+    "retrieve_2stage",
+    "dsa_indexer",
+]
+gdn_ssm = [
+    "delta_decode",
+    "kda_decode",
+    "wy_chunk",
+    "wy_chunk_ozaki2",
+    "deferred_rollback",
+    "mamba2_ssd_chunk_scan",
+]
+moe_gemm = [
+    "resident_grouped",
+    "cold_stream",
+    "router_plan_last_cta",
+    "moe_vram_ring_stream",
+    "bucket_slots",
+    "gather_basis_quant",
+    "scatter_weighted",
+]
+train_bwd = [
+    "ozaki2_crt_gemm",
+    "ozaki3_gemm",
+    "fp8_bwd_2lvl",
+    "rmsnorm_bwd",
+    "rope_bwd",
+    "swiglu_bwd",
+    "sqrelu_bwd",
+    "cross_entropy_bwd",
+    "flash_attn_bwd",
+    "gdn_bwd",
+    "trit5_bwd_dx",
+    "lora_fused_gemm",
+    "conv1d_bwd",
+    "embed_bwd",
+]
+train_opt = ["adamw_fused", "lion_fused", "adamw_8bit_ue8m7", "grad_norm_clip", "adamw_q7_24"]
+rung_isa = [
+    "dp4a_4row",
+    "hmma_884",
+    "imma_8816_s8",
+    "imma_8832_s4",
+    "bmma_88128_xor",
+    "bmma_168256_and",
+    "wgmma_fp8_ws",
+    "wgmma_s8_tma",
+    "tcgen05_utcimma",
+    "tcgen05_utcomma_fp4",
+    "tcgen05_s8_tma",
+    "omma_sf_nvfp4",
+    "omma_sf_mxfp4",
+    "transposed_imma_s8",
+]
+repack_ext = [
+    "q4_0_r8",
+    "q2_x8_block",
+    "planar_u4_p1",
+    "planar_u4_p2",
+    "planar_u4_p3",
+    "planar_u4_p4",
+    "planar_scales_u8",
+    "planar_scales_u16",
+]
+repack_base = ["flat_k16b", "w8a8_g128", "ozaki2_soa", "k5v5_split", "q8_inplace_xpose", "tile_page4k"]
+
+[quants]
+planar_imma = ["sp_2to4_s8", "mxfp6_e2m3_planar", "mxint8_planar", "q4_1_planar", "q2_0_planar", "nf4_planar"]
+vdict = [
+    "dict2d",
+    "dict4d_sym64_12b",
+    "dict4d_sym64_16b",
+    "rdict4d",
+    "dict8d_1p5b",
+    "plain8_g32",
+    "plain8_g512",
+    "mxfp4_prmt",
+]
+modern_gemv = ["nvfp4", "mxfp8", "fp8_e4m3_b128", "fp8_e5m2_b128"]
+modern_imma = [
+    "nvfp4_k16",
+    "nvfp4_2limb_f16",
+    "nvfp4_macro128",
+    "nvfp4_qmma",
+    "mxfp8",
+    "fp8_e4m3_b128",
+    "fp8_e5m2_b128",
+]
+gguf = [
+    "q2_k",
+    "q3_k",
+    "q4_k",
+    "q5_k",
+    "q6_k",
+    "iq4_nl",
+    "iq4_xs",
+    "iq3_xxs",
+    "iq3_s",
+    "iq2_xxs",
+    "iq2_xs",
+    "iq2_s",
+    "iq1_s",
+    "iq1_m",
+    "tq1_0",
+    "tq2_0",
+    "ptq1_0",
+    "trit5",
+    "q1_0_g128",
+]
+gemv_base = [
+    "q8_0",
+    "q8_0p",
+    "q4_0",
+    "mxfp4",
+    "int8_row",
+    "int8_g64",
+    "int4_g128",
+    "lut16",
+    "vq2d_dup4",
+    "sym64_12b",
+    "sym64_16b",
+    "mxfp4_s3",
+    "trellis_2b",
+    "trellis_4b",
+    "trellis_8b_pair",
+]
+imma_base = ["int8", "q8_0p", "q4_0", "mxfp4", "dp4a_tiled_gemm"]
+imma_swapab_only = [
+    "int8_g64",
+    "int4_g128",
+    "lut16",
+    "vq2d_dup8",
+    "sym64_12b",
+    "sym64_16b",
+    "mxfp4_s3",
+    "trellis_2b",
+    "trellis_4b",
+    "trellis_8b_pair",
+]
+pareto_r9 = [
+    "int6_g128_peel",
+    "int7_g128_peel",
+    "w8_w4_ksplit_6p125b",
+    "w8_w4_ksplit_7p125b",
+    "w8_w4_ksplit_7p625b",
+    "e8_nestquant_2b",
+    "e8_nestquant_3b",
+    "leech24_g24_2b",
+    "qtip_hyb_2b",
+    "qtip_hyb_3b",
+    "qtip_hyb_4b",
+    "qtip_3inst_2b",
+    "qtip_3inst_3b",
+    "qtip_3inst_4b",
+    "xor_trellis_2b",
+    "xor_trellis_3b",
+    "xor_trellis_4b",
+    "aqlm_2cb_1p5b",
+    "aqlm_2cb_2b",
+    "vptq_res_1p5b",
+    "vptq_res_2b",
+    "iq1_kt",
+    "iq2_kt",
+    "iq3_kt",
+    "iq4_kt",
+    "iq3_nt",
+    "iq4_nt",
+    "formau1",
+    "exl3_half_mcg_1p5b",
+    "exl3_half_mcg_2p5b",
+    "exl3_half_mcg_3p5b",
+    "exl3_half_mcg_4p5b",
+    "exl3_half_mul1_1p5b",
+    "exl3_half_mul1_2p5b",
+    "exl3_half_mul1_3p5b",
+    "exl3_half_mul1_4p5b",
+]
+imma_s4 = ["w4a4", "w2a4", "w158a4", "w158a8_dual", "w4a4_keeper"]
+attn_base = [
+    "q8_kv",
+    "k5v5_kv",
+    "k5v4_kv",
+    "k4v4_kv",
+    "k5v5_peel_hi4",
+    "k4v3_kv",
+    "k4v2_kv",
+    "k3v3_kv",
+    "bmma_1b_screen",
+    "dsa_sparse_attn",
+]
+lm_head_screen = ["q8_cert", "bitplane_screen"]
+
+[epilogues]
+imma_out = [
+    "plain",
+    "fwht128_out",
+    "resadd",
+    "sqrelu_i8out",
+    "gelu_i8out",
+    "i8_o8",
+    "argmax_partial",
+]
+imma_s4_out = [
+    "plain",
+    "fwht128_out",
+    "silu_i8out",
+    "resadd",
+    "sqrelu_i8out",
+    "gelu_i8out",
+    "i8_o8",
+    "argmax_partial",
+]
+norm = [
+    "rmsnorm_quant",
+    "rmsnorm_quant_fp8",
+    "rmsnorm_quant_fp4",
+    "rmsnorm_fwht_quant",
+    "swiglu_quant",
+    "silu_quant",
+    "fwht128_quant",
+    "fwht128_quant_s4",
+    "kronecker_fwht_quant",
+    "flatquant_kron_quant",
+    "qknorm_rope_kvstore",
+    "qknorm_rope_q_quant",
+    "k5v5_post_rope_reloc",
+    "conv1d_silu_quant",
+    "layernorm_quant",
+    "residual_bias_cast",
+    "rhad256_quant",
+    "rowstats_regcache",
+    "gated_attn_sigmoid",
+    "mhc_sinkhorn_mix",
+    "attn_res_depth",
+    "mtp_fuse_hidden_embed",
+    "ue8m7_to_row_i8",
+]
+moe = ["topk_softmax", "topk_sigmoid", "route_dedup_ballot", "topk_bias_zero_expert"]
+trellis_dp = ["prmt_fp32", "vabsdiff4_int"]
+
+[attn_mla_swa_kv_map]
+mla_decode = "q8_kv"
+swa_decode = "k5v5_kv"
+softcap_sinks = "k5v4_kv"
+
+[attn_verify_parity_map]
+q8_paged_verify = "q8_kv"
+k5v5_paged_verify = "k5v5_kv"
+k5v5_peel_hi4_verify = "k5v5_peel_hi4"
+k5v4_paged_verify = "k5v4_kv"
+k4v4_paged_verify = "k4v4_kv"
+k4v3_verify = "k4v3_kv"
+k4v2_verify = "k4v2_kv"
+k3v3_verify = "k3v3_kv"
+k5v5_imma_verify = "k5v5_kv"
+
+# [k_align, row_bytes_per_block, block_elems, default_broadcast_hdr]
+[ext_gemv_specs]
+q4_1 = [32, 20, 32, true]
+q5_0 = [32, 22, 32, false]
+q5_1 = [32, 24, 32, false]
+q6_0 = [32, 26, 32, false]
+q8_1 = [32, 36, 32, false]
+q8_k = [256, 292, 256, false]
+q8_k64 = [64, 68, 64, false]
+q8_k128 = [128, 144, 128, false]
+q2_0 = [64, 18, 64, false]
+pq1_0 = [64, 10, 64, false]
+pq2_0 = [128, 34, 128, true]
+pq2_0m = [128, 36, 128, false]
+mxfp6_e2m3 = [32, 25, 32, false]
+mxfp6_e3m2 = [32, 25, 32, false]
+mxint8 = [32, 33, 32, false]
+fp8_e4m3_row = [16, 16, 16, false]
+fp8_e4m3fnuz_row = [16, 16, 16, false]
+nf4 = [64, 34, 64, false]
+awq_u4_zp_g128 = [128, 68, 128, false]
+int3_g128 = [128, 52, 128, false]
+bf16_pass = [8, 16, 8, false]
+exl3_half_mcg = [16, 0, 16, false]
+exl3_half_mul1 = [16, 0, 16, false]
+prog23_q2 = [16, 4, 16, false]
+prog23_q3 = [16, 4, 16, false]
+sushi_e2m2 = [128, 100, 128, false]
+
+[exl3_bits]
+exl3_bytesum_2b = 2
+exl3_bytesum_3b = 3
+exl3_bytesum_4b = 4
+exl3_bytesum_5b = 5
+exl3_bytesum_6b = 6
+
+# [fam, V, L, kS_c, wc, wf, f_bits, sc, delta, c256, unit_hex, bpw]
+[fitq2_specs]
+fq0p5 = [0, 16, 32, 8, 4, 0, 0, 1, 0, 384, 0x3F40BFF2, 0.5]
+fq0p75 = [1, 16, 32, 12, 6, 0, 0, 1, 0, 256, 0x3FA43882, 0.75]
+fq1 = [2, 8, 32, 8, 8, 0, 0, 1, 0, 1920, 0x3E56958A, 1.0]
+fq1p25 = [3, 8, 32, 10, 10, 0, 0, 1, 0, 3840, 0x3E18AD25, 1.25]
+fq1p5 = [3, 8, 32, 12, 12, 0, 0, 1, 0, 3840, 0x3E19EED5, 1.5]
+fq1p75 = [3, 4, 32, 7, 14, 0, 0, 1, 0, 3840, 0x3E24ED9B, 1.75]
+fq2 = [4, 4, 32, 8, 16, 0, 0, 1, 0, 5760, 0x3E004030, 2.0]
+fq2p5 = [4, 4, 32, 10, 20, 0, 0, 1, 0, 5760, 0x3E05617A, 2.5]
+fq3 = [3, 4, 32, 8, 16, 8, 1, 1, 8, 4864, 0x3E18A01C, 3.0]
+fq3p5 = [3, 4, 24, 6, 12, 16, 2, 1, 4, 5376, 0x3E14F4B8, 3.5]
+fq4 = [4, 4, 32, 8, 16, 16, 2, 1, 4, 7296, 0x3DF62ACF, 4.0]
+fq4p5 = [4, 4, 32, 10, 20, 16, 2, 1, 4, 7296, 0x3DFCE181, 4.5]
+fq5 = [4, 4, 32, 8, 16, 24, 3, 4, 7, 29312, 0x3D073D59, 5.0]
+fq5p5 = [4, 4, 24, 6, 12, 32, 4, 3, 4, 24960, 0x3D1DDC2B, 5.5]
+fq6 = [5, 4, 32, 8, 16, 32, 4, 3, 4, 30720, 0x3D116618, 6.0]
+fitq_t2 = [6, 4, 32, 8, 16, 0, 0, 1, 0, 32347, 0x3C938F04, 2.0]
+fitq_t2p5 = [6, 4, 32, 10, 20, 0, 0, 1, 0, 32347, 0x3C938F04, 2.5]
+fitq_t3 = [6, 4, 32, 12, 24, 0, 0, 1, 0, 32347, 0x3C938F04, 3.0]
+
+[gguf_block_elems]
+q2_k = 256
+q3_k = 256
+q4_k = 256
+q5_k = 256
+q6_k = 256
+iq4_nl = 32
+iq4_xs = 256
+iq3_xxs = 256
+iq3_s = 256
+iq2_xxs = 256
+iq2_xs = 256
+iq2_s = 256
+iq1_s = 256
+iq1_m = 256
+tq1_0 = 256
+tq2_0 = 256
+ptq1_0 = 128
+trit5 = 128
+q1_0_g128 = 128
+
+[gguf_block_bytes]
+q2_k = 84
+q3_k = 110
+q4_k = 144
+q5_k = 176
+q6_k = 210
+iq4_nl = 18
+iq4_xs = 136
+iq3_xxs = 98
+iq3_s = 110
+iq2_xxs = 66
+iq2_xs = 74
+iq2_s = 82
+iq1_s = 50
+iq1_m = 56
+tq1_0 = 54
+tq2_0 = 66
+ptq1_0 = 28
+trit5 = 28
+q1_0_g128 = 18
+
+[scale_word_k_extra]
+int8_g64 = 64
+int4_g128 = 128
+w158a4 = 128
+w158a8_dual = 128
+nvfp4_k16 = 64
+nvfp4_2limb_f16 = 64
+nvfp4_macro128 = 128
+nvfp4_qmma = 64
+mxfp8 = 32
+fp8_e4m3_b128 = 128
+fp8_e5m2_b128 = 128
+plain8_g512 = 512
+plain8_g32 = 32
+mxfp4_prmt = 256
+sp_2to4_s8 = 64
+mxfp6_e2m3_planar = 32
+mxint8_planar = 32
+q4_1_planar = 32
+q2_0_planar = 64
+nf4_planar = 64
+q4_0 = 32
+q8_0p = 32
+
+# [bm, warps_m, warps_n, w_stage_u4, aux_words] (exl3/fitq2 derived dynamically from exl3_bits/fitq2_specs)
+[swapab_spec_static]
+int8 = [128, 2, 4, 512, 0]
+int8_g64 = [64, 1, 8, 512, 96]
+int4_g128 = [64, 1, 8, 256, 2048]
+q8_0p = [64, 1, 8, 512, 2048]
+q4_0 = [64, 1, 8, 256, 2048]
+lut16 = [128, 2, 4, 256, 0]
+vq2d_dup8 = [128, 2, 4, 256, 1024]
+sym64_12b = [128, 2, 4, 192, 64]
+sym64_16b = [128, 2, 4, 256, 1024]
+mxfp4_s3 = [128, 2, 4, 256, 2048]
+trellis_2b = [128, 2, 4, 128, 0]
+trellis_4b = [128, 2, 4, 256, 0]
+trellis_8b_pair = [64, 1, 8, 512, 0]
+dict2d = [128, 2, 4, 256, 0]
+dict4d_sym64_12b = [128, 2, 4, 192, 0]
+dict4d_sym64_16b = [128, 2, 4, 256, 0]
+rdict4d = [128, 2, 4, 256, 0]
+dict8d_1p5b = [128, 2, 4, 96, 0]
+plain8_g32 = [64, 1, 8, 512, 2048]
+plain8_g512 = [64, 1, 8, 512, 2048]
+mxfp4_prmt = [64, 1, 8, 256, 1024]
+
+# [bm, wm, wn, x_row_u4, w_stage_u4, aux_words, max_stages, note]
+[imma_s4_specs]
+w4a4 = [128, 2, 4, 4, 512, 0, 2, "Direct INT4xINT4 (349T peak / ~264T sm_89; 2 CTA/SM, 0-BC ldmatrix.x4)."]
+w2a4 = [128, 2, 4, 4, 256, 0, 3, "Signed 2-bit {-2,-1,0,+1} -> s4 1-IMAD zero-borrow unpack (0 LUT, 0 SHFL, 3-stage)."]
+w158a4 = [128, 2, 4, 4, 256, 96, 3, "Ternary {-1,0,+1} 1-IMAD unpack + per-128 uint8 int32 scale fold (0 I2F in K-loop)."]
+w158a8_dual = [64, 1, 8, 8, 256, 96, 2, "Exact dual-limb W1.58xA8 (x=16*hi4+lo4 in [-128,+119]) on 2x IMMA.16864.S4."]
+w4a4_keeper = [64, 1, 8, 4, 512, 0, 2, "Hybrid KEEPER=128: (K-128) in IMMA.S4 + 128 outlier cols in IMMA.S8 (shared SMEM, 0-bit exact outliers)."]
+
+# [k_bits_tag, v_bits_tag, k_p0_div, k_p1_div, v_p0_div, v_p1_div, bits_per_el, tier_note]
+[attn_kv_specs]
+q8_kv = ["8", "8", 1, 0, 1, 0, 8.5, "Reference accuracy (KL~2e-5); best for short SWA / MLA rope64."]
+k5v5_kv = ["5", "5", 2, 8, 2, 8, 5.5, "Primary universal Pure-INT KV (hi4+lo1, KL~0.0026, supports runtime peel-hi4)."]
+k5v4_kv = ["5", "4", 2, 8, 2, 0, 5.0, "Drops v_lo1: 4 KiB-aligned long-context champion (coherent 16K-64K, +4-7% vs k5v5)."]
+k4v4_kv = ["4", "4", 2, 0, 2, 0, 4.5, "Drops both lo1 planes: fastest single-plane 4-bit KV (+18% vs k5v3 at same bytes)."]
+k5v5_peel_hi4 = ["4_peel", "4_peel", 2, 8, 2, 8, 4.5, "Zero-repack runtime precision trim over k5v5 storage (reads hi4 only, 2x scale)."]
+k4v3_kv = ["4", "3", 2, 0, 4, 8, 4.0, "LOW-VRAM asymmetric (4b K / 3b V): KB WARN <4b V risks repetition loops at 16K-64K."]
+k4v2_kv = ["4", "2", 2, 0, 4, 0, 3.5, "ULTRA-LOW-VRAM (4b K / 2b V): KB WARN severe V_rL2 drift at long context without refit."]
+k3v3_kv = ["3", "3", 4, 8, 4, 8, 3.5, "ULTRA-LOW-VRAM (3b K / 3b V): KB WARN ~5x higher KL than k4v4; emergency VRAM tier only."]
+bmma_1b_screen = ["1b", "1b", 8, 0, 0, 0, 1.0, "1-bit coarse KV pre-filter (BMMA.168256.XOR.POPC sm_80..89 / SWAR __popc, 0 FP)."]
+
+[[engine_kernel_contract]]
+capability = "kv_producer_full_ladder"
+tier = "tier1_inference"
+status = "implemented"
+ops = ["norm_quant"]
+modes = ["qknorm_rope_kvstore"]
+required_kv_codecs = ["k4v2", "k4v3", "k4v4", "k5v4", "k5v5", "q8"]
+required_abi_fields = ["block_tables", "slot_mapping", "k_mean", "rotary_dim", "k_b1"]
+target_rungs = ["r0_dp4a", "r0b_volta", "r1_turing", "r2_ampere", "r2_ampere_dc", "r2b_ada", "r3_hopper", "r4_bw_dc", "r5_bw_rtx"]
+invariants = [
+    "Fused QKNorm + RoPE (incl. partial rotary_dim < head_dim) + K-mean centering + optional/required FWHT-32/128 + mix32 Rademacher sign fields.",
+    "Direct write to planar or contiguous 4 KiB page-first slab (all planes of one head/block in 1 DMA page + CoW prefix mirror) with ue8m7/ue5m3-1B/f16/e8m0 scales across k4v2..q8 (primary k5v5 hi4+lo1 + co-resident 1-bit k_b1 coarse plane) + prefix-fork indexed append.",
+    "Enforce sealed KV math guards: 4-class auto layer classifier (RECURRENT|SWA|GLOBAL_INDEXED|GLOBAL_SURROGATE), Prop 1.1 (norm_match disabled at 2-bit), host-side Theorem 1.1 validation (QJL residual restricted to <=3-bit K in validator; sketch kernel outside single-kernel producer), warp-register 2-step Lloyd-Max refinement (__shfl_sync, 0 LDC/BC), 150 MiB hybrid ROI gate, circular sink+2^p ring indexing (host-side dyadic compaction outside producer), and Uniform K5V5 post-RoPE relocation (`k_b1` __ballot_sync update mandatory, pure-RoPE layers only).",
+    "0 B STACK, 0 SMEM bank conflicts, <= 1.25x UA, 0 host syncs.",
+]
+
+[[engine_kernel_contract]]
+capability = "attn_varlen_paged_and_verify_parity"
+tier = "tier1_inference"
+status = "implemented"
+ops = ["attn_decode", "attn_prefill", "attn_verify"]
+modes = ["k5v5_kv", "k5v5_verify", "flash_i8"]
+required_kv_codecs = ["k4v2", "k4v3", "k4v4", "k5v5_peel_hi4", "k5v4", "k5v5", "q8"]
+required_abi_fields = ["block_tables", "cu_seqlens", "head_dim", "active_pages", "part_o_i16"]
+target_rungs = ["r0_dp4a", "r0b_volta", "r1_turing", "r2_ampere", "r2_ampere_dc", "r2b_ada", "r3_hopper", "r4_bw_dc", "r5_bw_rtx"]
+invariants = [
+    "attn_verify achieves 100% KV-ABI parity with attn_decode (paged_4k, D=64..512, scale_fmt, quantized Q, 1-Read k5v5 IMMA reuse across M<=24 x GQA, coalesced i16_ue8m7 `part_o_i16`/`part_o_sc` or Q15.16 `part_out_q16`/`part_lse_q16` deterministic Split-KV partials with 0 ATOM/RED).",
+    "Adaptive integer makespan Split-KV law J(S)=waves*(ceil(p_max/S)+p_pro) with 6/5 gate (`6*J(S) < 5*J(1)`, split only when SM-starved `Tq < 5/6*sm_count`), two-level lossless Softmax V-Skip (CTA-uniform `__syncthreads_or(score - m_i >= -18.0f)` + block `4*sigma_eff` bound, 0 ULP loss), and lazy binade softmax rebase (`sqrt(d_h)*ln2`).",
+    "Two-stage VRAM retrieval (`1b XNOR BMMA/SWAR -> 4b Q4 sub-block -> 257-bin histogram` preserving mandatory sink+recent pages with 0 duplicates) + prefix-fork bit-exact continuation.",
+    "attn_prefill supports D=64|128|256|512, ragged cu_seqlens, 3-mode bidirectional attention (`FULL_BIDIR`, `STATE_NO_Q` prefix-fork, `STATE_ALL_Q`) with Warp-Split-Q (`18.6 KB` SMEM, 2 barriers/iter, `kvh`-outer L2 grid) and last-layer `mask_cut` (`M = N_q`); keep hw `exp2f` on idle `xu_pipe` for GQA decode (reserve Cody-Waite for SFU-saturated backward/GDN).",
+]
+
+[[engine_kernel_contract]]
+capability = "attn_mla_swa_softcap_sinks"
+tier = "tier1_inference"
+status = "implemented"
+ops = ["attn_decode", "attn_verify"]
+modes = ["mla_decode", "swa_decode", "softcap_sinks"]
+required_kv_codecs = ["q8", "k5v5", "k5v4"]
+required_abi_fields = ["win_len", "softcap", "sinks_ptr"]
+target_rungs = ["r1_turing", "r2_ampere", "r2_ampere_dc", "r2b_ada", "r3_hopper", "r4_bw_dc", "r5_bw_rtx"]
+invariants = [
+    "Absorbed MLA decode (D_c=512 + rope64) in attn_decode/attn_verify (`q8` latent + decoupled RoPE key, 0 BAR.SYNC in KV loop; `attn=mla` bundle with `mla_i8` prefill requires `sm_80+`, while `swa_decode`/`softcap_sinks` target `sm_75+`).",
+    "Circular SWA ring-buffer (`pos % win_len`, pow2 bitmask + non-pow2 modulo, `k5v5`), Gemma-style tanh logit softcap (`tanh.approx.f32` on sm_75+, `tanhf` on sm_61/70), and single-counted virtual attention sinks (`sinks_ptr`, `k5v4`).",
+    "Split-KV reuses `attn_merge_warps_to_regs` and `attn_splitkv_reduce_impl` with 0 early returns before `__syncthreads()` (DRF=PASS, SYNC=PASS, BC=0, UA=1.0x, 0 B STACK across sm_61..sm_120a).",
+]
+
+[[engine_kernel_contract]]
+capability = "gpu_autonomy_embed_sample_spec_glue"
+tier = "tier1_inference"
+status = "implemented"
+ops = ["embed", "sample", "spec_ctrl", "norm_quant"]
+modes = ["embed_quant_lookup", "sample_topkp_minp", "spec_accept_reject", "layernorm_quant", "residual_bias_cast", "ue8m7_to_row_i8"]
+required_kv_codecs = []
+required_abi_fields = ["token_ids", "rng_seed", "d_m_ptr"]
+target_rungs = ["r0_dp4a", "r0b_volta", "r1_turing", "r2_ampere", "r2_ampere_dc", "r2b_ada", "r3_hopper", "r4_bw_dc", "r5_bw_rtx"]
+invariants = [
+    "0 D2H logits transfer: temperature, rep/freq/pres penalties, top-k/top-p/min-p + Philox RNG on GPU + optional zero-overhead L2-resident bitmask LogitRectifier epilogue (ScriptGuard + repeat-gated hesitation mask, no-op when null).",
+    "Quantized embedding lookup (q8_0/q4_k/q6_k/fp16 -> fp32/i16_ue8m7/i8_ue8m7) + Pure-INT32 block-exponent residual stream (`int32_t d_h[M,H]` + `int8_t d_h_shift[M]`, associative IADD).",
+    "GPU speculative accept/reject updates d_m_ptr, KV pos, and GDN rollback flags with 0 host sync while enforcing 4 unrolled MegaGraph safety invariants: (1) post-accept coarse-KV/summary update only, (2) SWA ring `cap >= window + M_VERIFY`, (3) indexer/PLE rollback on reject, (4) `eos_seen` no-op guard (`d_b_in=0, d_tree_m=0`).",
+    "Classic LayerNorm (mean+var) alongside RMSNorm; fused residual/bias/cast + pre-scaled SMEM `BlockQ81Pre` (`-8*xsum*xd` hoisted out of inner warp loops).",
+]
+
+[[engine_kernel_contract]]
+capability = "legacy_sm61_sm70_prefill_and_gemm"
+tier = "tier1_inference"
+status = "implemented"
+ops = ["imma", "attn_prefill"]
+modes = ["dp4a_tiled_gemm", "dp4a_flash_prefill"]
+required_kv_codecs = ["q8", "k5v5", "k5v4", "k4v4"]
+required_abi_fields = []
+target_rungs = ["r0_dp4a", "r0b_volta"]
+invariants = [
+    "Eliminates sm_61/sm_70 prefill/M>4 fallback gap via 64x64x32 tiled dp4a GEMM (0-BC XOR swizzle, int8_rowmajor_f32 ABI) and tiled dp4a FlashPrefill (q8/k5v5/k5v4/k4v4, D=64..512, float4 coalesced stores, ue8m7/ue5m3/f16/e8m0).",
+    "Compiles cleanly via cuda-legacy:12.4 across sm_61/sm_70 and natively across sm_75..sm_120a with 0 B STACK, 0 spills, dp4a_s8/dp4a_s8_sm70 SASS verified, faial DRF=PASS/SYNC=PASS/BC=0/UA<=1.0x.",
+]
+
+[[engine_kernel_contract]]
+capability = "train_flash_attn_bwd_and_lora"
+tier = "tier2_extended"
+status = "implemented"
+ops = ["train_bwd", "imma"]
+modes = ["flash_attn_bwd", "lora_fused_gemm", "embed_bwd", "gdn_bwd"]
+required_kv_codecs = []
+required_abi_fields = ["lse", "d_q", "d_k", "d_v"]
+target_rungs = ["r2_ampere", "r2_ampere_dc", "r2b_ada", "r3_hopper", "r4_bw_dc", "r5_bw_rtx"]
+invariants = [
+    "Pure-INT Ozaki-2 IMMA FlashAttention-2 backward (`fwd_lse`, `bwd_dq`, `bwd_dkv` with LPT cross-head schedule, 5 barriers/tile, `0x4B408080` magic Ozaki-2 pack, `Q15.16 -> Q10.21`, 0 B STACK, FP64 parity).",
+    "Pure-INT log-space chunked WY GDN/GDP backward (`2-limb Ozaki-2 IMMA.16832`, 2-way `split-DV`, 0 atomics; half-warp 2-row `LDS.128/STG.64` + 4-inst SWAR `split_s16x4_to_s8x4` + K/Q block-Hadamard basis `H_B` preserving `S'=S*H^T`).",
+    "Pure-INT 5-trit backward `dX` (pure-register SWAR base-3 unpack, 0 SMEM LUT, 2-SHFL 4x4 byte transpose, 0-BC paired STS.32), fused LoRA GEMM, RMSNorm/SwiGLU/Conv1D/RoPE/Embed VJPs, and `Q7.24` AdamW + `alignas(64) TrainBatchCtl` GPU batch-prep (PCG RNG, 0 host sync).",
+]
+
+[[engine_kernel_contract]]
+capability = "vlm_vision_multimodal"
+tier = "tier2_extended"
+status = "implemented"
+ops = ["vision", "attn_prefill"]
+modes = ["patch_embed_conv", "mrope_2d", "flash_bidir_varlen", "spatial_merge"]
+required_kv_codecs = []
+required_abi_fields = ["grid_thw", "cu_seqlens"]
+target_rungs = ["r1_turing", "r2_ampere", "r2_ampere_dc", "r2b_ada", "r3_hopper", "r4_bw_dc", "r5_bw_rtx"]
+invariants = [
+    "Non-causal bidirectional varlen FlashAttention, 2D/M-RoPE, patchify conv, and spatial pixel merge.",
+]
+
+[[engine_kernel_contract]]
+capability = "multigpu_collectives_and_mamba2_ssd"
+tier = "tier2_extended"
+status = "implemented"
+ops = ["collective", "gdn_ssm"]
+modes = ["allreduce_1shot_2shot", "moe_alltoall", "mamba2_ssd_chunk_scan"]
+required_kv_codecs = []
+required_abi_fields = ["peer_ptrs", "rank", "world_size"]
+target_rungs = ["r2_ampere", "r2_ampere_dc", "r2b_ada", "r3_hopper", "r4_bw_dc", "r5_bw_rtx"]
+invariants = [
+    "Low-latency 1-shot/2-shot All-Reduce (NVLink/PCIe posted-write), MoE All-to-All, and Mamba-2 SSD chunk scan.",
+]
+
+[[engine_kernel_contract]]
+capability = "autonomous_vram_ring_and_detached_graph"
+tier = "tier1_inference"
+status = "implemented"
+ops = ["sublayer_l2", "moe_gemm"]
+modes = ["ring_poll_ctrl", "ring_commit_ctrl", "moe_vram_ring_stream"]
+required_kv_codecs = []
+required_abi_fields = ["CgHostGpuRingHeader", "CgRingCmdSlot", "CgRingRespSlot", "CgTelemetryEvent", "CgMoeVramRingDesc", "CgKvPageXferSlot", "CgWorkspaceReq"]
+target_rungs = ["r0b_volta", "r1_turing", "r2_ampere", "r2_ampere_dc", "r2b_ada", "r3_hopper", "r4_bw_dc", "r5_bw_rtx"]
+invariants = [
+    "Pure C11/C++20 POD ABI (`common/cg_ring_abi.h`, `ring_abi_sha256` sealed in manifest, 0 CUDA runtime types, 64B cacheline-isolated CPU/GPU headers).",
+    "Lock-free SPSC CPU<->GPU command/response ring (`ld.acquire.sys`/`st.release.sys` + `__threadfence_system`) + unified watchdog (`CgRingFaultCode`), per-seq cancel (`CG_CMD_CANCEL_SEQ`), EOS, `CG_STATUS_NEED_PAGES`, and `CG_CMD_RESET_FAULT` recovery without graph re-capture.",
+    "Zero-cost telemetry (`telemetry_mask == 0` -> 0 writes/atomics/graph changes); when enabled, lossy 64B `CgTelemetryEvent` ring publishes step timing & MoE expert activations for GUI without GPU backpressure.",
+    "VRAM mailbox DMA ordering: `dma_stream` publishes `vram_mailbox->ready_seq[slot]` via `cuStreamWriteValue64` (or FIFO 8B H2D) strictly after H2D; compute graph reads via `ld.acquire.gpu` and releases `consumed_seq` via `st.release.sys` (0 `cudaEventSynchronize`).",
+    "Chunked 4-slot VRAM MoE staging ring (`ggml_to_soa` unpack + `O(n_tasks/256)` parallel `lru_plan` with fail-closed `-1` overflow & decode `num_anchor_slots=1` / prefill `0` + 1-warp `__ballot_sync/__popc` Tier Partition [0 SMEM, 0 ATOM, 0 BAR.SYNC] + `alignas(32)` 160B `MoeGroupTile` & 32B-aligned scale strides + single-`__umulhi` magic division + `group_coalesce` + 0-D2H `d_n_groups` + DRF structural `item_base`/`task_to_pos` + 0-ATOM combine) with honest starvation degradation to 0 slots/waves.",
+    "Inclusive 3-tier MoE cache contract (`GPU subset Host subset SSD`, `FREE->FILLING->VALID`, CUDA completion-event refcount, 0 D2H writeback, early-H2D overlap enqueuing host L2 hits before SSD O_DIRECT misses, `O(N)` `uint64_t (last_step<<16)|slot_id` victim partition, routed-only prefill waves, `ColdLaneOracle` NVMe||H2D vs DDR5 CPU cold lane, and `<50%` hit-rate prefetch circuit breaker).",
+    "Unified KV offload (`CG_CMD_KV_PREFETCH_PAGES` / `CG_CMD_KV_EVICT_PAGES`, 4 KiB-aligned `CgKvPageXferSlot` supporting layer-first & page-first coalescing + CoW prefix mirror) and `CG_CMD_INDEXED_PREFILL` (prefix-fork) over the same ring.",
+    "Static MegaGraph unrolled N-deep (e.g. 5x/8x flat rounds + 2-deep launch + `*d_m_ptr`; avoid un-unrolled nested WHILE+IF per micro-round which adds +1.76 ms/rnd firmware re-dispatch), FULL_DECODE_ONLY for M<=32, dual `bs=1` per-layer graphs in SSD-tiered MoE (never pad `bs>1`), 1x shared static workspace across power-of-2 buckets, polling CTAs strictly < sm_count.",
+]
+
+[[engine_kernel_contract]]
+capability = "c_launcher_workspace_and_autotune_bridge"
+tier = "tier1_inference"
+status = "implemented"
+ops = ["sublayer_l2"]
+modes = ["c_launcher_abi", "bundle_autotune"]
+required_kv_codecs = []
+required_abi_fields = ["cg_workspace_bytes", "table_sha256"]
+target_rungs = ["r0_dp4a", "r0b_volta", "r1_turing", "r2_ampere", "r2_ampere_dc", "r2b_ada", "r3_hopper", "r4_bw_dc", "r5_bw_rtx"]
+invariants = [
+    "Pure `extern \"C\"` launcher (`common/cg_bundle_api.h` + `common/cg_launcher.cu`) + pre-capture `cg_workspace_bytes_*` sizing functions for Rust/C++/Python MemoryGovernor + `LiveGpuProfile::probe()` (0 SKU hardcodes, dynamic L2-bounded `GROUP_M <= 0.5*L2/(BM*K*limbs)`, rung-safe `eff_min_blocks_per_sm` clamping on 32w `sm_75`).",
+    "Fail-closed `is_variant_feasible` checking `dyn_smem + reserved_smem_per_cta <= max_smem_optin` AND `IsaOpMask` (`IMMA_S4`, `BMMA_XOR`, `BMMA_AND`, `OMMA_SF`, `OZAKI2_WORTHY`), plus optional PTX forward-compatibility section inside `cg_fatbins` `.fatbin` artifacts.",
+    "Zero-boilerplate `gpu_diag.py bundle-autotune <dir>` running mirrored `AB..F / F..BA` timing rounds ONCE before MegaGraph capture across <=6 orthogonal variants (0 GROUP_M-only clones!) and persisting `table_sha256`-keyed cache with automatic `cg_select_variant` fallback.",
+]
+
+[[engine_kernel_contract]]
+capability = "frontier_llm_inference_patterns"
+tier = "tier1_inference"
+status = "implemented"
+ops = ["norm_quant", "gdn_ssm", "attn_verify", "attn_decode", "moe_route", "embed"]
+modes = [
+    "gated_attn_sigmoid",
+    "kda_decode",
+    "dsa_indexer",
+    "dsa_sparse_attn",
+    "topk_bias_zero_expert",
+    "mhc_sinkhorn_mix",
+    "attn_res_depth",
+    "engram_lookup_gate",
+    "mtp_fuse_hidden_embed",
+    "ue8m7_to_row_i8",
+]
+required_kv_codecs = ["q8", "k5v5"]
+required_abi_fields = ["decay_alpha_vec", "router_bias", "active_tok_ids", "h_res_logits", "v_blocks", "hash_coeffs"]
+target_rungs = ["r0_dp4a", "r0b_volta", "r1_turing", "r2_ampere", "r2_ampere_dc", "r2b_ada", "r3_hopper", "r4_bw_dc", "r5_bw_rtx"]
+invariants = [
+    "Covers all frontier LLM inference building blocks across all 9 CUDA rungs (sm_61..sm_121a): Qwen3-Next Gated Attention sigmoid output gate (FP32 & i8_ue8m7), Kimi Delta Attention (KDA channel-wise decay vector + delta rule + optional sigmoid gate), DeepSeek Sparse Attention (DSA dp4a ReLU Lightning Indexer + exact O(1)-state Top-K + register-resident sparse decode), DeepSeek aux-loss-free bias + LongCat-Flash Zero-Computation Experts (-1 skip + zero_weight passthrough), DeepSeek mHC (Birkhoff doubly-stochastic Sinkhorn-Knopp over n<=8 streams), Moonshot Block AttnRes (depth-wise RMSNorm softmax over B<=64 blocks), DeepSeek Engram (K-head N-gram hash lookup + RMSNorm context sigmoid gate), and DeepSeek MTP fused dual-RMSNorm concat.",
+    "Zero #if __CUDA_ARCH__, zero bare /, zero LDG.U8/LDS.U8, 0 B STACK, 0 SMEM bank conflicts, faial DRF+BC+UA PASS, CPU FP64 parity + --plant-fault + 4/4 compute-sanitizer PASS, multi-variant regime autotune via bundle-autotune.",
+]
+
+[[engine_kernel_contract]]
+capability = "diffusion_lm_block_unmask"
+tier = "tier1_inference"
+status = "implemented"
+ops = ["sample", "attn_prefill"]
+modes = ["diffusion_unmask_step", "flash_bidir_varlen"]
+required_kv_codecs = []
+required_abi_fields = ["mask_token_id", "conf_threshold", "max_unmask_per_step", "out_unmasked_count"]
+target_rungs = ["r0_dp4a", "r0b_volta", "r1_turing", "r2_ampere", "r2_ampere_dc", "r2b_ada", "r3_hopper", "r4_bw_dc", "r5_bw_rtx"]
+invariants = [
+    "0-D2H GPU block-diffusion parallel unmasking (LLaDA/Mercury/Fast-dLLM): computes per-position argmax/Philox-jittered token + softmax confidence over masked slots in block (L_blk <= 128), unmasks positions >= conf_threshold up to max_unmask_per_step (guaranteeing >=1 unmask while masks remain) paired with bidirectional block attention.",
+]
+
+[layered_proven_mechanics]
+L1_math_and_isa = [
+    "Pure-INT scales: `ue8m7_t` (top-16b FP32, 1-op shift, 1e38 range, ceil rounding) + optional 1B `ue5m3_ceil` ([6.1e-5..122880]) for ultra-low-VRAM KV.",
+    "Pure-INT32 block-exponent residual stream (`int32_t d_h[M,H]` + `int8_t d_h_shift[M]`, associative IADD, cos=1.0 across 64L) + fixed-point `Q15.16`/`Q10.21`/`Q7.24`.",
+    "SFU offload with workload split: `rcp_pos_magic2nr` (2-FFMA residual NR), `sigmoid_tanh_f32` (`0.5+0.5*tanh.approx.f32(0.5*x)`), single-`__umulhi` `div_pos_i32` (`den in [3..24]`, `u<=238M`); keep hardware `exp2f` on idle `xu_pipe` for GQA decode and use Cody-Waite Horner-5 strictly on SFU-saturated backward/GDN kernels.",
+    "4-inst SWAR Ozaki-2 packing (`0x4B408080` magic bias + `__byte_perm` + `^0x80808080`, 0 clamp/shift/sub; `split_s16x4_to_s8x4` replacing 44 scalar ops).",
+    "Floor-1 `IsaOpMask` + `+1024 B` `reserved_smem_per_cta` on `sm_89+` + rung-safe `eff_min_blocks_per_sm` clamping `__launch_bounds__` for 32-warp `sm_75`.",
+]
+L2_kv_storage_and_attn = [
+    "4-class auto layer classifier (`RECURRENT | SWA | GLOBAL_INDEXED | GLOBAL_SURROGATE`) + exact VRAM/RAM/PCIe cost model + 150 MiB hybrid quantization ROI gate.",
+    "4 KiB page-first KV slab packing all planes of one `(kv_head, block_B)` into 1 contiguous DMA page + pinned host mirror with refcounted CoW prefix sharing.",
+    "Sealed rotated KV invariants: `mix32` Rademacher sign fields + block-diag FWHT-32/128 + pre-RoPE `mu_K` centering + soft sqrt-whitening `alpha_sw` + warp-register 2-step Lloyd-Max refinement (`__shfl_sync`, 0 LDC/BC) + Prop 1.1 (`norm_match=0` at 2-bit) + host-side Theorem 1.1 validator guard.",
+    "Circular KV ring (`S=256` pinned sink + `R=2^p` `O(1)` bitmask `kv_phys_tok`) supporting bounded ring slot indexing.",
+    "Integer makespan Split-KV law `J(S) = waves*(ceil(p_max/S)+p_pro)` with `6/5` gate (`6*J(S) < 5*J(1)`, only split when SM-starved `Tq < 5/6*sm_count`).",
+    "Two-level lossless Softmax V-Skip (`score - m_i < -18.0f` via CTA-uniform `__syncthreads_or`, 0 ULP loss + block `4*sigma_eff` bound) + lazy binade softmax rebase (`sqrt(d_h)*ln2`).",
+    "Two-stage VRAM retrieval (`1b XNOR BMMA/SWAR -> 4b Q4 sub-block -> 257-bin histogram` preserving sink+recent, 0 duplicates) + 1-Read multi-query IMMA verify emitting `i16_ue8m7` (`32/32 B`, 0 BC) or `Q15.16` Split-KV partials.",
+    "Uniform `K5V5` post-RoPE relocation (`31r`, 0 SMEM, 0 barriers, mandatory `k_b1` `__ballot_sync` update, strictly guarded by `is_pure_rope_attention_layer()`).",
+    "Bidirectional single-shot prefill (`FULL_BIDIR`, `STATE_NO_Q` `--prefix-fork`, `STATE_ALL_Q`) with Warp-Split-Q (`18.6 KB` SMEM, 2 barriers/iter, `kvh`-outer L2 grid) and last-layer `mask_cut`.",
+]
+L3_compute_state_and_moe = [
+    "Single-copy 5-trit/byte weights (`0.203 B/w`) serving both verify (`IMMA.16832.S8`, `4 CTA/SM <= 64r`) and prefill (`IMMA.16864.S4` on `sm_80..89`, `S8` on `sm_90a+`); backward uses pure-register SWAR base-3 unpack (0 SMEM LUT) + 2-SHFL 4x4 transpose + 0-BC paired STS.32.",
+    "Pre-scaled SMEM `BlockQ81Pre` hoisting `-8*xsum*xd` once per activation stage out of inner warp loops.",
+    "Half-warp 2-row pattern (`16` lanes/row, `LDS.128/STG.64`, 4-step amax) + K/Q block-Hadamard basis (`H_B`, `S' = S*H^T`) + 1-copy 2-limb Ozaki-2 `3x IMMA` Tree-WY (mandatory over 1-limb int8 to prevent catastrophic cancellation in `v - g*S*k`).",
+    "1-warp `__ballot_sync + __popc` MoE Tier Partition (`0` SMEM, `0` ATOM, `0` BAR.SYNC, order-preserving for `top_k <= 32`) + `alignas(32)` 160B `MoeGroupTile` + 32B-aligned scale strides.",
+    "Inclusive 3-tier MoE cache (`GPU subset Host subset SSD`, `FREE->FILLING->VALID`, completion-event refcount, 0 D2H writeback, 1 decode anchor slot / 0 prefill, early-H2D overlap before SSD O_DIRECT, `O(N)` `uint64_t` victim partition, routed-only prefill waves, `ColdLaneOracle`, `<50%` prefetch circuit breaker).",
+]
+L4_runtime_spec_and_graphs = [
+    "Runtime Top-6 selector: `LiveGpuProfile::probe()` (0 SKU hardcodes, dynamic L2-bounded `GROUP_M`), fail-closed `is_variant_feasible` (`+reserved_smem_per_cta` + `IsaOpMask`), mirrored `AB..F/F..BA` probe ONCE before MegaGraph capture (0 GROUP_M-only clones).",
+    "Flat `N`-unrolled Static MegaGraph (e.g. 5x/8x + 2-deep launch + `*d_m_ptr`, `<0.3%` GPU idle) + dual `bs=1` per-layer graphs for SSD-tiered MoE.",
+    "4 mandatory speculative unrolled-graph safety invariants: (1) post-accept coarse-KV/summary update only, (2) SWA `ring_cap >= window + M_VERIFY`, (3) rollback indexer/PLE on reject, (4) `eos_seen` no-op guard (`d_b_in=0, d_tree_m=0`).",
+    "One-shot Pure-INT L2-resident bitmask `LogitRectifier` epilogue (`ScriptGuard` + repeat-gated hesitation penalty, zero overhead when null).",
+]
+L5_train_pure_int = [
+    "Pure-INT Ozaki-2 IMMA Causal GQA FlashAttention-2 backward (`fwd_lse`, `bwd_dq`, `bwd_dkv` with LPT cross-head schedule, 5 barriers/tile, `Q15.16 -> Q10.21`).",
+    "Pure-INT log-space chunked WY GDN/GDP backward (`2-limb Ozaki-2`, 2-way `split-DV`, 0 atomics) + `Q7.24` AdamW + `alignas(64) TrainBatchCtl` GPU batch-prep (PCG RNG, 0 host sync).",
+]
+proven_reject_list = [
+    "Un-unrolled nested `CUDA Graph WHILE + IF` / `SWITCH` per micro-round (+1.76 ms/rnd firmware re-dispatch).",
+    "1-limb `int8` GDN/GDP recurrent state (catastrophic cancellation in `v - g*S*k`) and `4`-split `64t` Tree-WY on 34-SM GPUs (+26.2% slower).",
+    "Cody-Waite Horner-5 `exp2` in GQA decode (+16..24% slower because hw `MUFU.EX2` runs on idle `xu_pipe`).",
+    "1-bit BMMA screen on ternary `lm_head` (32.6% zeros cap recall at cos=0.825), `S4.S4` verify on `M <= 24`, deferred multi-round GDN commit (`MaxM=24`), whole-head RHT256 on post-RoPE KV (6.7x KL jump), `LFU` (+78% slower), unconditional GDS on consumer ACS boards, and `bs > 1` padded graphs in SSD-tiered MoE.",
+]
+
+[catalog_ops.imma]
+description = "INT8 Tensor Core GEMM (classic sm_75+, 2-CTA/SM SwapAB sm_80+, and FlatK16B planar + 2:4 IMMA.SP sm_80+)"
+knobs = ["--io-dtype fp32|i16_ue8m7|i8_ue8m7", "--group-m 1..32", "--anti-licm"]
+
+[catalog_ops.imma_s4]
+description = "INT4xINT4 Tensor Core GEMM (IMMA.16864.S4.S4 sm_80..sm_89 ONLY; 2x TOPS vs S8, fail-closed on sm_90a+ per BAN-08)"
+knobs = ["--quant w4a4|w2a4|w158a4|w158a8_dual|w4a4_keeper", "--io-dtype fp32|i16_ue8m7|i8_ue8m7", "--group-m 1..32", "--anti-licm"]
+
+[catalog_ops.gemv]
+description = "Streaming M=1 dp4a GEMV (0 BAR.SYNC, LDG.E.EF, return-by-value DecPair, extended warp-cooperative quant ladder)"
+knobs = ["--quant <fmt>", "--threads 32..1024", "--max-regs 16..255"]
+
+[catalog_ops.norm_quant]
+description = "Fused Norm / Activation / FWHT-128 + Symmetric INT8/INT4 Quant (0 F2I, REDUX.MAX + cvt.pack.sat.s8 / s4)"
+knobs = ["--epilogue <mode>", "--io-dtype fp32|i16_ue8m7|i8_ue8m7 (for fwht128_quant / fwht128_quant_s4)"]
+
+[catalog_ops.attn_decode]
+description = "Pure-INT GQA, absorbed MLA (D_c=512 + rope64), circular SWA ring, Gemma tanh softcap, and virtual attention sinks (0 FP16 KV, 0 BAR.SYNC in KV loop)"
+knobs = [
+    "--quant q8_kv|k5v5_kv|k5v4_kv|k4v4_kv|k5v5_peel_hi4|k4v3_kv|k4v2_kv|k3v3_kv|bmma_1b_screen|mla_decode|swa_decode|softcap_sinks",
+    "--kv-pack planar|paged_4k",
+    "--page-tokens 16|32|64",
+    "--scale-fmt ue8m7|ue5m3|f16|e8m0",
+    "--fast-exp hw_ex2|cody_waite",
+    "--io-dtype fp32|i8_ue8m7",
+    "--head-dim 64|128|256|512",
+]
+
+[catalog_ops.moe_route]
+description = "MoE Top-K Router (softmax / tanh.approx sigmoid / 0-SMEM warp ballot dedup)"
+knobs = ["--epilogue <mode>", "--top-k 1..8"]
+
+[catalog_ops.lm_head_screen]
+description = "Certified Q8 argmax & FlatK16B 4-bit bit-plane vocabulary pre-screen"
+knobs = ["--quant q8_cert|bitplane_screen"]
+
+[catalog_ops.trellis_dp]
+description = "Warp-tiled Viterbi Trellis DP quantizer (FP32 PRMT & Pure-INT __vabsdiffu4+dp4a)"
+knobs = ["--epilogue prmt_fp32|vabsdiff4_int", "--states 16|32|64", "--steps 4..64"]
+
+[catalog_ops.repack]
+description = "Zero-LDG.U8 GPU on-device weight/KV repacking (FlatK16B, W8A8_G128, Ozaki2Soa, K5V5+BMMA split, in-place Q8 transpose, tile_page4k, q4_0_r8, q2_x8_block, planar u4/scales)"
+knobs = ["-N <rows>", "-K <cols>"]
+
+[catalog_ops.rung_isa]
+description = "Native per-rung ISA engines (sm_61 dp4a 4-row, sm_70 HMMA.884, sm_75 IMMA/BMMA, sm_90a WGMMA+TMA+setmaxnreg+PDL, sm_100a tcgen05+CLC+credux.f32 and tcgen05_s8_tma [ISA template], sm_120a OMMA.SF 1-warp+LDSM.8.MT1616+transposed IMMA [ISA template])"
+knobs = ["--quant <mode>", "--sm <sm>", "--experimental-capmerc-e0m3"]
+
+[catalog_ops.attn_prefill]
+description = "Pure-INT FlashPrefill (GQA head-in-M-tile IMMA.16832.S8 / sm_80..89 IMMA.16864.S4 flash_s4, SWA, MLA latent D_c+rope64, plus D=64..512 varlen cu_seqlens 3-mode bidir + Warp-Split-Q + mask_cut)"
+knobs = ["--head-dim 64|128|256|512"]
+
+[catalog_ops.attn_verify]
+description = "Multi-token speculative/tree-masked attention verify: legacy q8..k4v4/bmma_prefilter, full attn_decode-parity k4v2..q8 + k5v5_peel_hi4 + paged_4k + block_tables + active_pages + i16_ue8m7/Q15.16 partials, 1-Read k5v5 IMMA.16832.S8, and 2-stage VRAM page retrieval"
+knobs = ["--kv-pack planar|paged_4k", "--scale-fmt ue8m7|ue5m3|f16|e8m0", "--part-dtype fp32|i16_ue8m7|q15_16", "--split-kv off|auto|S", "--batch-invariant"]
+
+[catalog_ops.gdn_ssm]
+description = "Gated DeltaNet / SSM2 decode (split-dv wave balance), FP32 and Pure-INT Q10.21 Ozaki-2 log-depth (I+L')^-1 WY Binary Block Inversion, and non-mutating deferred rollback (D<=64)"
+knobs = ["--quant delta_decode|wy_chunk|wy_chunk_ozaki2|deferred_rollback", "--head-dim D"]
+
+[catalog_ops.moe_gemm]
+description = "Prefix-free grouped MoE dp4a warp-GEMV/GEMM (inline 2-ballot dedup S<=64; use imma --group-m for large-M tiled TC), cold LDG.E.EF streaming + MoeSplitPlaneRing H2D ring, and 4-to-1 last-CTA REDUX router plan"
+knobs = ["--quant resident_grouped|cold_stream|router_plan_last_cta|bucket_slots|gather_basis_quant|scatter_weighted"]
+
+[catalog_ops.train_bwd]
+description = "Training backward kernels (Ozaki-II CRT IMMA.S8, Ozaki-3, FP8 2-level, FlashAttn-2 Ozaki-2, GDN WY bwd, 5-trit SWAR dX, fused LoRA IMMA, RMSNorm/FP64-Horner-RoPE/SwiGLU/SqReLU/Conv1D/Embed/online-CE bwd)"
+knobs = []
+
+[catalog_ops.train_opt]
+description = "Fused optimizers (vectorized float4 AdamW/Lion, block-32 Pure-INT 8-bit UE8M7 AdamW with SR, Pure-INT Q7.24 AdamW + TrainBatchCtl PCG prep, and deterministic 2-step redux.sync grad-norm clip)"
+knobs = []
+
+[catalog_ops.sublayer_l2]
+description = "L2 device-autonomy & sublayer megakernels (CUDA Graph WHILE mapped-ring step+ctrl primitive, fused gate+up+act->int8x4, fused down+resadd+RMSNorm->int8x4 [N<=1024 1-pass reg cache])"
+knobs = []
+
+[catalog_ops.embed]
+description = "Quantized embedding row lookup (q8_0/q4_k/q6_k/fp16 -> fp32/i16_ue8m7/i8_ue8m7, 0 LDG.U8 loops, 1-warp-per-128 UE8M7 scaling)"
+knobs = ["--io-dtype fp32|i16_ue8m7|i8_ue8m7", "-K <d_dim>"]
+
+[catalog_ops.sample]
+description = "0-D2H GPU token sampler (rep/freq/pres penalties, optional L2 bitmask LogitRectifier, exact Top-K/Top-P/Min-P, Philox-4x32-10 RNG)"
+knobs = ["-N <vocab_size>"]
+
+[catalog_ops.spec_ctrl]
+description = "0-host-sync GPU speculative accept/reject controller (d_m_ptr, KV pos, GDN rollback + 4 unrolled-graph safety invariants)"
+knobs = []
+
+[catalog_ops.vision]
+description = "Portable vision/multimodal ops (ragged grid_thw + cu_seqlens Conv2D/3D patchify embed, 2D/3D M-RoPE, spatial pixel merge; pair with attn_prefill/flash_bidir_varlen)"
+knobs = []
+
+[catalog_ops.collective]
+description = "Multi-GPU collectives (deterministic 1-shot/2-shot All-Reduce with posted-write epoch fences, pull-gather MoE All-to-All; 0 ATOM/RED)"
+knobs = []
+
+[catalog_meta.imma_io_dtypes]
+fp32 = { bytes_per_el = 4.0, mantissa_bits = 24, note = "Reference FP32 residual / output." }
+i16_ue8m7 = { bytes_per_el = 2.016, mantissa_bits = 15, note = "Pure-INT 15-bit residual (2x smaller than FP32, 256x finer than BF16, 0 F2I/I2F)." }
+i8_ue8m7 = { bytes_per_el = 1.016, mantissa_bits = 7, note = "Pure-INT 7-bit low-VRAM residual (4x smaller than FP32, 2x smaller than BF16, fastest FULL_CHAIN)." }
+
+[catalog_meta.imma_s4_io_dtypes]
+fp32 = { bytes_per_el = 4.0, mantissa_bits = 24, note = "Reference FP32 output (or SiLU->int8+UE8M7 when --out-epilogue silu_i8out)." }
+i16_ue8m7 = { bytes_per_el = 2.016, mantissa_bits = 15, note = "Pure-INT 15-bit residual stream (pairs with norm_quant/fwht128_quant_s4)." }
+i8_ue8m7 = { bytes_per_el = 1.016, mantissa_bits = 7, note = "Pure-INT 7-bit low-VRAM residual stream (fastest S4.S4 FULL_CHAIN)." }
+
+[catalog_ops.dequant_tile]
+description = "Universal streaming slab dequantizer covering T0..T6 into coalesced float4 slabs with row_offset (0 clones, 0 LDG.E.U8, <= 64 REG)"
+knobs = ["--quant bf16|fp16|fp8_e4m3_b128|mxfp8|int8_row|q8_0|mxfp6_e2m3|q6_k|nvfp4|mxfp4|int4_g128|q4_0|q4_k|fq0p5..fq6|fitq_t2..t3|exl3_bytesum_2b..6b|dict4d_sym64_12b|tq1_0|trit5|q1_0_g128"]
+
+[catalog_ops.block_ldlq]
+description = "FP64-prepped BlockLDLQ + GPTAQ + FOEM + optional 2-sided YAQA calibration kernels (<= 64 REG, 0 B stack, 0 spills)"
+knobs = ["--quant hessian_prep|chol_inv|step_scalar|step_tile16"]
+
+[catalog_meta.attn_kv_packs]
+planar = "Separate [H_kv, S, ...] planes (natural for dense decode & zero-repack peel-hi4)."
+paged_4k = "Contiguous 4 KiB-aligned slot pages with static_assert alignment proof (23.9x faster PCIe DMA)."
+
+[catalog_meta.attn_scale_fmts]
+ue8m7 = "Unsigned BF16 scale (uint16_t, 1 shift, 8-bit FP32 exponent, 0 FP16 6.1e-5 subnormal cliff)."
+f16 = "IEEE FP16 block scale (legacy compatibility)."
+e8m0 = "Exact power-of-2 exponent byte (uint8_t, 1 shift)."
+
+[catalog_meta.attn_fast_exps]
+hw_ex2 = "Hardware __expf (MUFU.EX2)."
+cody_waite = "Degree-5 Horner FFMA + 0x4B400000 (0 MUFU.EX2; eliminates XU_PIPE softmax stall)."
+
+[catalog_meta.attn_io_dtypes]
+fp32 = "FP32 Q scales & FP32 head output."
+i8_ue8m7 = "Pure-INT UE8M7 Q scales & packed int8x4+UE8M7 head output (0 float* buffers, 0 F2I)."
+
+[catalog_meta]
+wave_balancing_knobs = [
+    "--rung auto|r0_dp4a|r1_turing|r2_ampere|r2b_ada|r3_hopper|r4_bw_dc|r5_bw_rtx",
+    "--sm-count <N> (default: live libcuda+cuda.h probe when host GPU matches target CC)",
+    "--l2-mb <MiB> (default: live libcuda+cuda.h probe; enables closed-form L2-bounded GROUP_M)",
+    "--batch-size <B> (default: 1; sizes Split-KV makespan against B * H_kv)",
+    "--split-kv off|auto|<1..64> + --split-size <tokens> + --batch-invariant (2-stage deterministic Split-KV, 0 ATOM/RED)",
+    "--split-k off|auto|<1..10> + --d-m-ptr (2-step deterministic Split-K for SwapAB IMMA & IMMA.S4, 0 ATOM/RED)",
+    "--emit-bundle <dir> --rungs all|r0_dp4a,... (portable 3-layer bundle: common/ + rungs/<rung>/ + dispatch.hpp + CMakeLists.txt)",
+]
+kb_optimizations_built_in = [
+    "Return-by-value register structs (SwapFragA / SwapGroupScale / GemvPair / BmmaD4) -> eliminates out-param 20 STL+20 LDL spills.",
+    "Optional --anti-licm (pin_reg_anti_hoist) to stop ptxas from hoisting SMEM pointers across phases.",
+    "Automatic --mma-throughput auto|on|off (CUDA 13.x+ `#pragma nv_mma_throughput` / PTX `.pragma \"mma_throughput\"` ptxas+audit A/B gate; adopts only with 0 spills, non-regressing occupancy, and improved SASS).",
+    "Pure-INT residual stream (--io-dtype i16_ue8m7 2.016B/el 15b & i8_ue8m7 1.016B/el 7b) with 0 F2I/I2F and 1 REDUX.MAX.",
+    "Full KV codec + lo-trim ladder (q8 -> k5v5 -> k5v4 -> k4v4 / peel-hi4 -> k4v3/k4v2/k3v3 -> bmma_1b_screen).",
+    "Contiguous paged_4k (static_assert 4 KiB alignment) + UE8M7 scales + Cody-Waite 0-MUFU exp2 + Pure-INT I8Ue8m7 attention I/O.",
+    "Exact CEIL UE8M7 scale rounding ((u + 0xFFFFu) >> 16) -> zero peak clipping (1.5e-5 rel err on i16_ue8m7).",
+]

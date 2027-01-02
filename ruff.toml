@@ -1,0 +1,30 @@
+target-version = "py311"
+line-length = 120
+
+[lint]
+select = [
+    "E4", "E7", "E9",
+    "F",
+    "B",
+    "W6",
+    "I",
+    "UP",
+    "C4",
+    "SIM",
+    "PIE",
+    "FURB",
+    "PLW1510",
+    "PLR1730",
+    "PLC0206",
+    "PERF102",
+    "PYI034", "PYI036",
+    "ISC004",
+    "EXE001",
+    "RUF",
+]
+ignore = [
+    "RUF001", # Intentional UTF-8 Cyrillic/Greek strings in test fixtures
+    "RUF002",
+    "RUF003",
+    "SIM105", # Explicit try/except/pass around optional cleanup/probes is clearer than contextlib.suppress
+]

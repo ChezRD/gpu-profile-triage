@@ -1,0 +1,72 @@
+# Canonical SSoT for operation domains, kernel naming grammar, KB/profiler op-matcher tokens,
+# and repository-wide naming standards for `gpu-profile-triage`.
+
+[naming]
+kernel_grammar = "k_<rung>_<op_domain>_<stage>[_<qualifiers>][_<variant>]"
+kernel_name_regex = "^k_(?:r\\d+[a-z]?|r2dc)_[a-z][a-z0-9_]*$"
+
+# Tokens recognized by `nsys`/`ncu`/`advise` KB matchers and `hygiene` NAMING-03.
+canonical_op_tokens = [
+    "attn", "attention", "kv", "sdpa", "flash", "split_?kv",
+    "gemm", "gemv", "syrk", "trsm", "trmm", "blas", "imma", "hmma", "qmma", "bmma",
+    "dp4a", "wgmma", "tcgen05", "omma", "ozaki\\d*", "matmul", "proj", "linear", "ffn", "mlp",
+    "moe", "expert", "router", "route",
+    "gdn", "ssm", "mamba", "conv1d", "wy", "recur", "delta",
+    "epi", "epilogue", "rmsnorm", "layernorm", "norm", "rope", "mrope", "vision",
+    "swiglu", "geglu", "silu", "gelu", "softmax", "argmax", "topk", "lm_head", "unembed", "embed", "vocab", "logits?",
+    "chol", "cholesky", "qr", "svd", "triu", "tril", "sym", "transpose", "permute",
+    "ldlq", "gptq", "hessian", "fisher", "bwd", "opt", "adamw?", "lion", "sgd", "optim",
+    "heal", "calib", "scale", "rescale", "smooth", "clip", "clamp", "round", "cast", "cvt",
+    "graph", "while", "cond", "dispatch", "act", "fwht", "hadamard", "splitk", "reduce", "merge",
+    "gather", "scatter", "sort", "scan", "prefix", "hist", "histogram",
+    "coll", "collective", "allreduce", "alltoall",
+    "quant", "dequant", "repack", "unpack", "pack", "bitpack", "bitunpack",
+    "copy", "fill", "zero", "init", "shadow", "crc", "hash", "rng", "rand",
+]
+
+forbidden_kernel_tokens = [
+    "l2", "phase\\d+", "wave\\d+", "cycle\\d+", "shard\\d+",
+    "plan\\d+", "task\\d+", "t\\d+_\\d+", "mod_\\d+", "wip",
+]
+
+workflow_filename_tokens = [
+    "phase\\d+", "wave\\d+", "cycle\\d+", "shard\\d+", "mod_\\d+",
+]
+
+test_workflow_tokens = [
+    "phase\\d+", "wave\\d+", "cycle\\d+", "shard\\d+", "v[34]",
+]
+
+[op_domains]
+# Maps each `codegen --op` identifier to its canonical `<op_domain>` prefix in `k_<rung>_<op_domain>_<stage>`.
+gemv = "gemv"
+imma = "imma"
+imma_s4 = "imma_s4"
+norm_quant = "epi"
+attn_decode = "attn"
+attn_prefill = "attn_prefill"
+attn_verify = "attn_verify"
+moe_route = "moe"
+moe_gemm = "moe_gemm"
+lm_head_screen = "argmax"
+trellis_dp = "quant_trellis"
+repack = "repack"
+rung_isa = "isa"
+gdn_ssm = "gdn"
+train_bwd = "bwd"
+train_opt = "opt"
+sublayer_l2 = "graph"
+embed = "embed"
+sample = "logits"
+spec_ctrl = "dispatch"
+vision = "vision"
+collective = "coll"
+dequant_tile = "dequant"
+block_ldlq = "ldlq"
+
+[style_standards]
+cuda_struct_case = "PascalCase"
+cuda_policy_param = "Policy"
+cuda_nttp_case = "kCamelCase"
+runtime_wrapper_section = "@tmpl:begin <op_domain>_<stage>"
+bench_template_pattern = "bench_<domain>.cu.tmpl"

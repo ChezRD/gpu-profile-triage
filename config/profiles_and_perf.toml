@@ -1,0 +1,671 @@
+# Canonical SSoT for model traits, engine profiles, regime bounds,
+# live performance gate matrix, and required self-gate ISA/CLI probes.
+
+fusion_levels = ["L0", "L1", "L2"]
+direct_out_epilogues = ["silu_i8out", "sqrelu_i8out", "gelu_i8out", "i8_o8", "argmax_partial"]
+
+profile_order = [
+    "llm_dense",
+    "llm_speculative",
+    "llm_mla",
+    "llm_hybrid_gdn",
+    "llm_moe",
+    "train_full",
+    "vlm",
+    "autonomous_ring",
+    "repack",
+    "requant",
+    "llm_frontier",
+    "llm_diffusion",
+]
+
+[model_traits.schema]
+act = ["swiglu", "sqrelu", "geglu", "silu"]
+attn = ["gqa", "mha", "mqa", "mla", "swa", "qsa", "dsa", "gated_gqa"]
+recur = ["none", "gdn", "kda", "ssm2", "rwkv"]
+moe = ["none", "dense_topk", "shared_plus_topk", "cold_offload", "zero_expert"]
+rot = ["none", "fwht128", "kronecker_fwht", "flatquant_kron"]
+norm = ["rmsnorm", "layernorm", "qk_norm"]
+resid = ["fp32", "i16_ue8m7", "i8_ue8m7", "bf16"]
+resid_arch = ["standard", "mhc", "attn_res"]
+memory = ["none", "engram"]
+decode_mode = ["ar", "mtp", "diffusion"]
+weight_quant = [
+    "int4_g128",
+    "int8",
+    "q8_0",
+    "q8_0p",
+    "q4_0",
+    "mxfp4",
+    "nvfp4",
+    "mxfp8",
+    "fp8_e4m3_b128",
+    "fp8_e5m2_b128",
+    "q4_k",
+    "q5_k",
+    "q6_k",
+    "q2_k",
+    "q3_k",
+    "iq4_nl",
+    "iq4_xs",
+    "tq1_0",
+    "tq2_0",
+    "ptq1_0",
+    "q1_0_g128",
+    "exl3_bytesum_2b",
+    "exl3_bytesum_3b",
+    "exl3_bytesum_4b",
+    "exl3_bytesum_5b",
+    "exl3_bytesum_6b",
+    "fq0p5",
+    "fq0p75",
+    "fq1",
+    "fq1p25",
+    "fq1p5",
+    "fq1p75",
+    "fq2",
+    "fq2p5",
+    "fq3",
+    "fq3p5",
+    "fq4",
+    "fq4p5",
+    "fq5",
+    "fq5p5",
+    "fq6",
+    "fitq_t2",
+    "fitq_t2p5",
+    "fitq_t3",
+    "dict2d",
+    "dict4d_sym64_12b",
+    "dict4d_sym64_16b",
+    "plain8_g32",
+    "plain8_g512",
+]
+kv_codec = [
+    "k5v5_kv",
+    "q8_kv",
+    "k5v4_kv",
+    "k4v4_kv",
+    "k5v5_peel_hi4",
+    "k4v3_kv",
+    "k4v2_kv",
+    "k3v3_kv",
+]
+
+[model_traits.defaults]
+act = "swiglu"
+attn = "gqa"
+recur = "none"
+moe = "none"
+rot = "none"
+norm = "rmsnorm"
+resid = "i8_ue8m7"
+resid_arch = "standard"
+memory = "none"
+decode_mode = "ar"
+weight_quant = "int4_g128"
+kv_codec = "k5v5_kv"
+
+[regimes]
+order = [
+    "prefill_large_m",
+    "mid_m",
+    "small_m",
+    "decode_low_m",
+    "sm_starved_splitk",
+    "low_smem_fallback",
+]
+
+[regimes.m_bounds]
+decode_low_m = [1, 16]
+small_m = [17, 64]
+mid_m = [65, 256]
+prefill_large_m = [257, 0]
+sm_starved_splitk = [1, 0]
+low_smem_fallback = [1, 0]
+
+[profile_requirements]
+llm_dense = [
+    { cap = "embed_lookup", ops = ["embed"], modes = ["embed_quant_lookup", "embed_lookup"] },
+    { cap = "norm_quant", ops = ["norm_quant"], modes = [] },
+    { cap = "linear_proj", ops = ["gemv", "imma", "imma_s4"], modes = [] },
+    { cap = "kv_producer", ops = ["norm_quant"], modes = ["qknorm_rope_kvstore"] },
+    { cap = "attn_decode", ops = ["attn_decode"], modes = [] },
+    { cap = "attn_prefill", ops = ["attn_prefill"], modes = [] },
+    { cap = "lm_head_screen", ops = ["lm_head_screen"], modes = [] },
+    { cap = "gpu_sample", ops = ["sample"], modes = ["sample_topkp_minp", "gpu_sample"] },
+]
+llm_speculative = [
+    { cap = "attn_decode", ops = ["attn_decode"], modes = [] },
+    { cap = "attn_verify", ops = ["attn_verify"], modes = [] },
+    { cap = "spec_accept_reject", ops = ["spec_ctrl"], modes = ["spec_accept_reject"] },
+    { cap = "lm_head_screen", ops = ["lm_head_screen"], modes = [] },
+]
+llm_mla = [
+    { cap = "attn_prefill_mla", ops = ["attn_prefill"], modes = ["mla_i8"] },
+    { cap = "attn_decode_mla", ops = ["attn_decode"], modes = ["mla_decode"] },
+]
+llm_hybrid_gdn = [
+    { cap = "gdn_delta_decode", ops = ["gdn_ssm"], modes = ["delta_decode"] },
+    { cap = "gdn_wy_chunk", ops = ["gdn_ssm"], modes = ["wy_chunk", "wy_chunk_ozaki2"] },
+    { cap = "gdn_rollback", ops = ["gdn_ssm"], modes = ["deferred_rollback"] },
+    { cap = "conv1d_silu", ops = ["norm_quant"], modes = ["conv1d_silu_quant"] },
+]
+llm_moe = [
+    { cap = "moe_route", ops = ["moe_route"], modes = [] },
+    { cap = "moe_gemm", ops = ["moe_gemm"], modes = [] },
+]
+train_full = [
+    { cap = "train_gemm_bwd", ops = ["train_bwd"], modes = ["ozaki2_crt_gemm", "ozaki3_gemm", "fp8_bwd_2lvl"] },
+    { cap = "train_flash_attn_bwd", ops = ["train_bwd"], modes = ["flash_attn_bwd"] },
+    { cap = "train_norm_bwd", ops = ["train_bwd"], modes = ["rmsnorm_bwd"] },
+    { cap = "train_ce_bwd", ops = ["train_bwd"], modes = ["cross_entropy_bwd"] },
+    { cap = "train_opt", ops = ["train_opt"], modes = [] },
+]
+vlm = [
+    { cap = "patch_embed", ops = ["vision"], modes = ["patch_embed_conv"] },
+    { cap = "mrope_2d", ops = ["vision", "norm_quant"], modes = ["mrope_2d"] },
+    { cap = "attn_prefill_bidir", ops = ["attn_prefill", "vision"], modes = ["flash_bidir_varlen"] },
+    { cap = "layernorm", ops = ["norm_quant"], modes = ["layernorm_quant"] },
+]
+autonomous_ring = [
+    { cap = "ring_poll_ctrl", ops = ["sublayer_l2"], modes = ["ring_poll_ctrl"] },
+    { cap = "ring_commit_ctrl", ops = ["sublayer_l2"], modes = ["ring_commit_ctrl"] },
+    { cap = "moe_vram_ring", ops = ["moe_gemm"], modes = ["moe_vram_ring_stream", "cold_stream"] },
+]
+repack = [
+    { cap = "repack_flat_k16b", ops = ["repack"], modes = ["flat_k16b"] },
+    { cap = "repack_w8a8_g128", ops = ["repack"], modes = ["w8a8_g128"] },
+    { cap = "repack_ozaki2_soa", ops = ["repack"], modes = ["ozaki2_soa"] },
+    { cap = "repack_k5v5_split", ops = ["repack"], modes = ["k5v5_split"] },
+    { cap = "repack_q8_inplace_xpose", ops = ["repack"], modes = ["q8_inplace_xpose"] },
+    { cap = "repack_tile_page4k", ops = ["repack"], modes = ["tile_page4k"] },
+    { cap = "repack_q4_0_r8", ops = ["repack"], modes = ["q4_0_r8"] },
+    { cap = "repack_q2_x8_block", ops = ["repack"], modes = ["q2_x8_block"] },
+    { cap = "repack_planar_u4", ops = ["repack"], modes = ["planar_u4_p1"] },
+    { cap = "repack_planar_scales_u8", ops = ["repack"], modes = ["planar_scales_u8"] },
+    { cap = "repack_planar_scales_u16", ops = ["repack"], modes = ["planar_scales_u16"] },
+]
+requant = [
+    { cap = "dequant_tile", ops = ["sublayer_l2"], modes = ["req_rt_dequant_tile"] },
+    { cap = "basis_xform", ops = ["sublayer_l2"], modes = ["req_rt_basis_xform"] },
+    { cap = "svd_sketch_slab", ops = ["sublayer_l2"], modes = ["req_rt_svd_sketch_slab"] },
+    { cap = "svd_finalize_v", ops = ["sublayer_l2"], modes = ["req_rt_svd_finalize_v"] },
+    { cap = "svd_subtract_slab", ops = ["sublayer_l2"], modes = ["req_rt_svd_subtract_slab"] },
+    { cap = "block_ldlq", ops = ["sublayer_l2"], modes = ["req_rt_block_ldlq"] },
+    { cap = "quant_encode", ops = ["sublayer_l2"], modes = ["req_rt_quant_encode"] },
+    { cap = "trellis_dp", ops = ["sublayer_l2"], modes = ["req_rt_trellis_dp"] },
+    { cap = "repack", ops = ["sublayer_l2"], modes = ["req_rt_repack"] },
+    { cap = "quant_stats_pass1_amax", ops = ["sublayer_l2"], modes = ["req_rt_stats_pass1_amax"] },
+    { cap = "requant_finalize_stats", ops = ["sublayer_l2"], modes = ["req_rt_finalize_stats"] },
+    { cap = "requant_stats_slab", ops = ["sublayer_l2"], modes = ["req_rt_stats_slab"] },
+]
+llm_frontier = [
+    { cap = "gated_attn_sigmoid", ops = ["norm_quant"], modes = ["gated_attn_sigmoid"] },
+    { cap = "kda_decode", ops = ["gdn_ssm"], modes = ["kda_decode"] },
+    { cap = "dsa_indexer", ops = ["attn_verify"], modes = ["dsa_indexer"] },
+    { cap = "dsa_sparse_attn", ops = ["attn_decode"], modes = ["dsa_sparse_attn"] },
+    { cap = "moe_zero_expert_route", ops = ["moe_route"], modes = ["topk_bias_zero_expert"] },
+    { cap = "mhc_sinkhorn_mix", ops = ["norm_quant"], modes = ["mhc_sinkhorn_mix"] },
+    { cap = "attn_res_depth", ops = ["norm_quant"], modes = ["attn_res_depth"] },
+    { cap = "engram_lookup_gate", ops = ["embed"], modes = ["engram_lookup_gate"] },
+    { cap = "mtp_fuse_hidden_embed", ops = ["norm_quant"], modes = ["mtp_fuse_hidden_embed"] },
+]
+llm_diffusion = [
+    { cap = "diffusion_unmask_step", ops = ["sample"], modes = ["diffusion_unmask_step"] },
+    { cap = "attn_prefill_bidir", ops = ["attn_prefill"], modes = ["flash_bidir_varlen"] },
+    { cap = "norm_quant", ops = ["norm_quant"], modes = [] },
+    { cap = "linear_proj", ops = ["gemv", "imma", "imma_s4"], modes = [] },
+]
+
+# Representative live roles spanning all 8 engine profiles.
+# Roles with `cold_l2 = true` run production L2-cold shapes with strict SOL% floors;
+# smaller parity-only harnesses are explicitly marked `smoke_shape_only = true`.
+[[live_perf_roles]]
+profile = "llm_dense"
+role = "proj"
+op = "imma"
+quant = "int4_g128"
+bound = "compute"
+floor_pct = 45.0
+cold_l2 = true
+smoke_shape_only = false
+args = ["--m", "512", "--n", "4096", "--k", "4096", "--layers", "16", "--iters", "10"]
+san_args = ["--m", "128", "--n", "256", "--k", "256", "--layers", "1", "--iters", "1"]
+
+[[live_perf_roles]]
+profile = "llm_dense"
+role = "proj_decode"
+op = "gemv"
+quant = "int4_g128"
+bound = "memory"
+floor_pct = 75.0
+cold_l2 = true
+smoke_shape_only = false
+args = ["--n", "4096", "--k", "4096", "--layers", "32", "--iters", "10"]
+san_args = ["--n", "256", "--k", "256", "--layers", "1", "--iters", "1"]
+
+[[live_perf_roles]]
+profile = "llm_dense"
+role = "proj_s4"
+op = "imma_s4"
+quant = "w4a4_keeper"
+bound = "compute"
+floor_pct = 45.0
+cold_l2 = true
+smoke_shape_only = false
+args = ["--m", "1024", "--n", "4096", "--k", "4096", "--layers", "16", "--iters", "10"]
+san_args = ["--m", "128", "--n", "256", "--k", "256", "--layers", "1", "--iters", "1"]
+
+[[live_perf_roles]]
+profile = "llm_dense"
+role = "norm_quant"
+op = "norm_quant"
+epilogue = "rmsnorm_quant"
+bound = "memory"
+floor_pct = 75.0
+cold_l2 = true
+smoke_shape_only = false
+args = ["--m", "8192", "--d", "4096", "--iters", "10"]
+san_args = ["--m", "16", "--d", "256", "--iters", "1"]
+
+[[live_perf_roles]]
+profile = "llm_dense"
+role = "attn_prefill"
+op = "attn_prefill"
+quant = "flash_i8"
+bound = "compute"
+floor_pct = 2.0
+cold_l2 = true
+smoke_shape_only = false
+args = ["--hq", "32", "--hkv", "8", "--sq", "2048", "--skv", "2048", "--d", "64", "--iters", "10"]
+san_args = ["--hq", "8", "--hkv", "2", "--sq", "40", "--skv", "40", "--d", "64", "--iters", "1"]
+
+[[live_perf_roles]]
+profile = "llm_speculative"
+role = "attn_verify"
+op = "attn_verify"
+quant = "k5v5_paged_verify"
+kv_pack = "paged_4k"
+split_kv = "auto"
+bound = "memory"
+floor_pct = 15.0
+cold_l2 = true
+smoke_shape_only = false
+args = ["--t", "8", "--hq", "32", "--hkv", "8", "--seq", "16384", "--splits", "8", "--iters", "10"]
+san_args = ["--t", "5", "--hq", "8", "--hkv", "2", "--seq", "32", "--splits", "2", "--iters", "1"]
+
+[[live_perf_roles]]
+profile = "llm_mla"
+role = "mla_decode"
+op = "attn_decode"
+quant = "mla_decode"
+split_kv = "auto"
+bound = "memory"
+floor_pct = 50.0
+cold_l2 = true
+smoke_shape_only = false
+args = ["--nq", "128", "--seq", "65536", "--splits", "16", "--iters", "10"]
+san_args = ["--nq", "8", "--seq", "64", "--splits", "4", "--iters", "1"]
+
+[[live_perf_roles]]
+profile = "llm_hybrid_gdn"
+role = "delta_decode"
+op = "gdn_ssm"
+quant = "delta_decode"
+bound = "memory"
+floor_pct = 70.0
+cold_l2 = true
+smoke_shape_only = false
+args = ["--h", "8192", "--d", "64", "--iters", "10"]
+san_args = ["--h", "4", "--d", "32", "--iters", "1"]
+
+[[live_perf_roles]]
+profile = "llm_moe"
+role = "moe_gemm_res"
+op = "moe_gemm"
+quant = "resident_grouped"
+bound = "compute"
+floor_pct = 1.2
+cold_l2 = true
+smoke_shape_only = false
+args = ["--t", "64", "--tk", "4", "--e", "8", "--n", "4096", "--k", "4096", "--iters", "10"]
+san_args = ["--t", "4", "--tk", "2", "--e", "4", "--n", "64", "--k", "128", "--iters", "1"]
+
+[[live_perf_roles]]
+profile = "train_full"
+role = "flash_attn_bwd"
+op = "train_bwd"
+quant = "flash_attn_bwd"
+bound = "compute"
+floor_pct = 0.8
+cold_l2 = true
+smoke_shape_only = false
+launch_skip = 9
+args = ["--bench-b", "2", "--bench-hq", "16", "--bench-hkv", "8", "--bench-seq", "1024", "--iters", "5"]
+san_args = ["--iters", "1"]
+
+[[live_perf_roles]]
+profile = "vlm"
+role = "vision_patch_embed"
+op = "vision"
+quant = "patch_embed_conv"
+bound = "compute"
+floor_pct = 2.5
+cold_l2 = true
+smoke_shape_only = false
+launch_skip = 2
+args = ["--bench-imgs", "4", "--bench-gh", "28", "--bench-gw", "28", "--bench-ph", "14", "--bench-pw", "14", "--bench-dout", "1152", "--iters", "10"]
+san_args = ["--iters", "1"]
+
+[[live_perf_roles]]
+profile = "autonomous_ring"
+role = "moe_vram_ring_stream"
+op = "moe_gemm"
+quant = "moe_vram_ring_stream"
+bound = "memory"
+floor_pct = 8.0
+cold_l2 = true
+smoke_shape_only = false
+launch_skip = 10
+args = ["--bench-t", "64", "--bench-n", "4096", "--bench-k", "2048", "--iters", "10"]
+san_args = ["--bench-t", "20", "--bench-n", "4096", "--bench-k", "64", "--iters", "1"]
+
+[[live_perf_roles]]
+profile = "llm_frontier"
+role = "kda_decode"
+op = "gdn_ssm"
+quant = "kda_decode"
+bound = "memory"
+floor_pct = 50.0
+cold_l2 = true
+smoke_shape_only = false
+args = ["--h", "4096", "--d", "64", "--iters", "10"]
+san_args = ["--h", "4", "--d", "32", "--iters", "1"]
+
+[[live_perf_roles]]
+profile = "llm_frontier"
+role = "mhc_sinkhorn_mix"
+op = "norm_quant"
+epilogue = "mhc_sinkhorn_mix"
+bound = "memory"
+floor_pct = 50.0
+cold_l2 = true
+smoke_shape_only = false
+args = ["--t", "1024", "--n-streams", "4", "--d", "4096", "--iters", "10"]
+san_args = ["--t", "8", "--n-streams", "4", "--d", "128", "--iters", "1"]
+
+[[live_perf_roles]]
+profile = "llm_frontier"
+role = "attn_res_depth"
+op = "norm_quant"
+epilogue = "attn_res_depth"
+bound = "memory"
+floor_pct = 50.0
+cold_l2 = true
+smoke_shape_only = false
+args = ["--blocks", "8", "--t", "512", "--d", "4096", "--iters", "10"]
+san_args = ["--blocks", "4", "--t", "8", "--d", "128", "--iters", "1"]
+
+[[live_perf_roles]]
+profile = "llm_frontier"
+role = "engram_lookup_gate"
+op = "embed"
+quant = "engram_lookup_gate"
+bound = "memory"
+floor_pct = 30.0
+cold_l2 = true
+smoke_shape_only = false
+args = ["--t", "1024", "--d", "4096", "--heads", "4", "--slots", "4096", "--iters", "10"]
+san_args = ["--t", "8", "--d", "128", "--heads", "4", "--slots", "64", "--iters", "1"]
+
+[[live_perf_roles]]
+profile = "llm_frontier"
+role = "dsa_indexer"
+op = "attn_verify"
+quant = "dsa_indexer"
+bound = "compute"
+floor_pct = 1.0
+cold_l2 = true
+smoke_shape_only = false
+args = ["--t", "128", "--hi", "32", "--seq", "2048", "--d", "128", "--topk", "32", "--iters", "10"]
+san_args = ["--t", "4", "--hi", "4", "--seq", "64", "--d", "32", "--topk", "8", "--iters", "1"]
+
+[[live_perf_roles]]
+profile = "llm_frontier"
+role = "dsa_sparse_attn"
+op = "attn_decode"
+quant = "dsa_sparse_attn"
+bound = "memory"
+floor_pct = 10.0
+cold_l2 = true
+smoke_shape_only = false
+args = ["--t", "32", "--hq", "32", "--hkv", "8", "--seq", "4096", "--topk", "128", "--d", "128", "--iters", "10"]
+san_args = ["--t", "2", "--hq", "4", "--hkv", "2", "--seq", "32", "--topk", "8", "--d", "64", "--iters", "1"]
+
+[[live_perf_roles]]
+profile = "llm_frontier"
+role = "gated_attn_sigmoid"
+op = "norm_quant"
+epilogue = "gated_attn_sigmoid"
+bound = "memory"
+floor_pct = 60.0
+cold_l2 = true
+smoke_shape_only = false
+args = ["--m", "8192", "--d", "4096", "--head-shift", "0", "--iters", "10"]
+san_args = ["--m", "16", "--d", "256", "--iters", "1"]
+
+[[live_perf_roles]]
+profile = "llm_frontier"
+role = "mtp_fuse_hidden_embed"
+op = "norm_quant"
+epilogue = "mtp_fuse_hidden_embed"
+bound = "memory"
+floor_pct = 60.0
+cold_l2 = true
+smoke_shape_only = false
+args = ["--t", "4096", "--d", "4096", "--iters", "10"]
+san_args = ["--t", "8", "--d", "256", "--iters", "1"]
+
+[[live_perf_roles]]
+profile = "llm_frontier"
+role = "topk_bias_zero_expert"
+op = "moe_route"
+epilogue = "topk_bias_zero_expert"
+bound = "memory"
+floor_pct = 50.0
+cold_l2 = true
+smoke_shape_only = false
+args = ["--t", "131072", "--e-total", "256", "--e-comp", "192", "--iters", "10"]
+san_args = ["--t", "16", "--e-total", "16", "--e-comp", "12", "--iters", "1"]
+
+[[live_perf_roles]]
+profile = "llm_diffusion"
+role = "diffusion_unmask_step"
+op = "sample"
+quant = "diffusion_unmask_step"
+bound = "memory"
+floor_pct = 20.0
+cold_l2 = true
+smoke_shape_only = false
+args = ["--b", "32", "--lblk", "32", "--v", "8192", "--iters", "10"]
+san_args = ["--b", "2", "--lblk", "8", "--v", "128", "--iters", "1"]
+
+[self_gates]
+required_multirung_cli_flags = [
+    "part_dtype",
+    "batch_invariant",
+    "d_m_ptr",
+    "page_tokens",
+    "split_size",
+    "n_q_heads",
+    "n_kv_heads",
+    "vram_gb",
+    "anti_licm",
+    "mma_throughput",
+    "group_m",
+    "top_k",
+]
+required_isa_tag_probes = [
+    ["imma", "dp4a_tiled_gemm", 61, "dp4a_tiled", "dp4a"],
+    ["rung_isa", "hmma_884", 70, "", "hmma_884"],
+    ["rung_isa", "imma_8816_s8", 75, "", "imma_s8"],
+    ["rung_isa", "bmma_88128_xor", 75, "", "bmma_xor"],
+    ["rung_isa", "bmma_168256_and", 89, "", "bmma_and"],
+    ["imma_s4", "w4a4_keeper", 89, "imma_s4", "imma_s4"],
+    ["imma", "fp8_e4m3_b128", 89, "", "qmma_fp8"],
+    ["imma", "fp8_e5m2_b128", 89, "", "qmma_fp8"],
+    ["attn_verify", "k5v5_imma_verify", 89, "", "imma_s8"],
+    ["train_bwd", "flash_attn_bwd", 89, "", "imma_s8"],
+    ["train_bwd", "gdn_bwd", 89, "", "imma_s8"],
+    ["train_bwd", "fp8_bwd_2lvl", 89, "", "qmma_fp8"],
+    ["moe_gemm", "resident_grouped", 89, "", "imma_s8"],
+    ["rung_isa", "wgmma_s8_tma", 90, "", "wgmma"],
+    ["rung_isa", "tcgen05_s8_tma", 100, "", "tcgen05"],
+    ["rung_isa", "tcgen05_utcomma_fp4", 100, "", "tcgen05"],
+    ["rung_isa", "omma_sf_nvfp4", 120, "", "omma_sf"],
+    ["rung_isa", "omma_sf_mxfp4", 120, "", "omma_sf"],
+]
+
+# Dual Quality x Speed Pareto Contract (0.5..16 bpw, 13 canonical rate points).
+# Single source of truth consumed by `codegen_perf_gate.load_dual_pareto_contract()`
+# and `evaluate_dual_pareto_gate()`. ZERO thresholds are hardcoded in Python.
+[dual_pareto_contract]
+contract_id = "dual_pareto_sm89_v1"
+reference_arch = "sm_89"
+reference_clock_mhz = 2535
+reference_shape = "4096x4096"
+cold_l2 = true
+rate_points_order = [
+    "0.5",
+    "1.0",
+    "1.5",
+    "2.0",
+    "2.5",
+    "3.0",
+    "4.0",
+    "4.25",
+    "4.5",
+    "6.125",
+    "7.125",
+    "8.125",
+    "10.6",
+]
+
+[dual_pareto_contract.schema]
+required_speed_keys = ["prefill_tops", "decode_us", "decode_gbs"]
+required_matrix_keys = [
+    "tail_p999_ratio",
+    "frac_broken_gt1",
+    "cos_sim",
+    "cos_noise_floor",
+    "val_e2e_n_lt_k",
+    "rtn_val_e2e_n_lt_k",
+    "val_e2e_n_ge_k",
+    "rtn_val_e2e_n_ge_k",
+]
+required_logit_keys = [
+    "ear",
+    "cvar10_tv",
+    "answer_nats",
+    "margin_ge1_flips",
+    "ldd_bf16_lm_head",
+    "divergence_300_at_32",
+    "thinking_token_inflation_pct",
+]
+
+[dual_pareto_contract.global_floors]
+cos_must_exceed_noise_floor = true
+val_e2e_holdout_must_not_regress_rtn = true
+thinking_token_inflation_pct_max = 15.0
+
+[dual_pareto_contract.points."0.5"]
+tier = "T6"
+codecs = ["fq0p5", "bmf_nanoquant_0p5b"]
+speed = { prefill_tops_min = 90.0, decode_us_max = 18.0, decode_gbs_min = 55.0 }
+matrix = { tail_p999_ratio_max = 1.35, frac_broken_gt1_max = 0.05 }
+logit = { ear_min = 0.95, cvar10_tv_max = 0.25, answer_nats_max = 0.35, margin_ge1_flips_max = 20, ldd_bf16_lm_head_max = 0.25, divergence_300_at_32_max = 0.15 }
+
+[dual_pareto_contract.points."1.0"]
+tier = "T6"
+codecs = ["fq1", "bmf_nanoquant_1p0b", "q1_0_g128"]
+speed = { prefill_tops_min = 90.0, decode_us_max = 20.0, decode_gbs_min = 100.0 }
+matrix = { tail_p999_ratio_max = 1.30, frac_broken_gt1_max = 0.04 }
+logit = { ear_min = 0.95, cvar10_tv_max = 0.22, answer_nats_max = 0.30, margin_ge1_flips_max = 16, ldd_bf16_lm_head_max = 0.22, divergence_300_at_32_max = 0.12 }
+
+[dual_pareto_contract.points."1.5"]
+tier = "T5"
+codecs = ["fq1p5", "exl3_half_mcg_1p5b", "aqlm_2cb_1p5b", "vptq_res_1p5b"]
+speed = { prefill_tops_min = 90.0, decode_us_max = 22.0, decode_gbs_min = 140.0 }
+matrix = { tail_p999_ratio_max = 1.25, frac_broken_gt1_max = 0.03 }
+logit = { ear_min = 0.95, cvar10_tv_max = 0.18, answer_nats_max = 0.22, margin_ge1_flips_max = 12, ldd_bf16_lm_head_max = 0.18, divergence_300_at_32_max = 0.10 }
+
+[dual_pareto_contract.points."2.0"]
+tier = "T5"
+codecs = ["fq2", "fitq_t2", "exl3_bytesum_2b", "leech24_g24_2b", "qtip_hyb_2b"]
+speed = { prefill_tops_min = 90.0, decode_us_max = 25.0, decode_gbs_min = 170.0 }
+matrix = { tail_p999_ratio_max = 1.20, frac_broken_gt1_max = 0.025 }
+logit = { ear_min = 0.95, cvar10_tv_max = 0.12, answer_nats_max = 0.16, margin_ge1_flips_max = 8, ldd_bf16_lm_head_max = 0.14, divergence_300_at_32_max = 0.08 }
+
+[dual_pareto_contract.points."2.5"]
+tier = "T4"
+codecs = ["fq2p5", "fitq_t2p5", "exl3_half_mcg_2p5b", "exl3_half_mul1_2p5b"]
+speed = { prefill_tops_min = 90.0, decode_us_max = 28.0, decode_gbs_min = 190.0 }
+matrix = { tail_p999_ratio_max = 1.18, frac_broken_gt1_max = 0.02 }
+logit = { ear_min = 0.95, cvar10_tv_max = 0.09, answer_nats_max = 0.12, margin_ge1_flips_max = 6, ldd_bf16_lm_head_max = 0.10, divergence_300_at_32_max = 0.06 }
+
+[dual_pareto_contract.points."3.0"]
+tier = "T4"
+codecs = ["fq3", "fitq_t3", "exl3_bytesum_3b", "e8_nestquant_3b", "qtip_hyb_3b"]
+speed = { prefill_tops_min = 90.0, decode_us_max = 31.0, decode_gbs_min = 210.0 }
+matrix = { tail_p999_ratio_max = 1.15, frac_broken_gt1_max = 0.015 }
+logit = { ear_min = 0.95, cvar10_tv_max = 0.06, answer_nats_max = 0.08, margin_ge1_flips_max = 4, ldd_bf16_lm_head_max = 0.08, divergence_300_at_32_max = 0.04 }
+
+[dual_pareto_contract.points."4.0"]
+tier = "T3"
+codecs = ["int4_g128", "fq4", "exl3_bytesum_4b", "w4a4"]
+speed = { prefill_tops_min = 90.0, prefill_w4a4_tops_min = 190.0, decode_us_max = 35.0, decode_gbs_min = 230.0 }
+matrix = { tail_p999_ratio_max = 1.10, frac_broken_gt1_max = 0.01 }
+logit = { ear_min = 0.99, cvar10_tv_max = 0.04, answer_nats_max = 0.05, margin_ge1_flips_max = 2, ldd_bf16_lm_head_max = 0.05, divergence_300_at_32_max = 0.02 }
+
+[dual_pareto_contract.points."4.25"]
+tier = "T3"
+codecs = ["mxfp4", "nf4", "iq4_xs", "iq4_kt", "iq4_nt", "formau1"]
+speed = { prefill_tops_min = 70.0, decode_us_max = 38.0, decode_gbs_min = 235.0 }
+matrix = { tail_p999_ratio_max = 1.08, frac_broken_gt1_max = 0.008 }
+logit = { ear_min = 0.99, cvar10_tv_max = 0.035, answer_nats_max = 0.04, margin_ge1_flips_max = 2, ldd_bf16_lm_head_max = 0.045, divergence_300_at_32_max = 0.02 }
+
+[dual_pareto_contract.points."4.5"]
+tier = "T3"
+codecs = ["nvfp4", "fq4p5", "exl3_half_mcg_4p5b", "q4_k"]
+speed = { prefill_tops_min = 41.0, decode_us_max = 40.0, decode_gbs_min = 235.0 }
+matrix = { tail_p999_ratio_max = 1.06, frac_broken_gt1_max = 0.006 }
+logit = { ear_min = 0.99, cvar10_tv_max = 0.03, answer_nats_max = 0.035, margin_ge1_flips_max = 1, ldd_bf16_lm_head_max = 0.04, divergence_300_at_32_max = 0.015 }
+
+[dual_pareto_contract.points."6.125"]
+tier = "T2"
+codecs = ["int6_g128_peel", "w8_w4_ksplit_6p125b"]
+speed = { prefill_tops_min = 85.0, prefill_per_row_tops_min = 115.0, prefill_g128_tops_min = 85.0, decode_us_max = 58.0, decode_gbs_min = 240.0 }
+matrix = { tail_p999_ratio_max = 1.04, frac_broken_gt1_max = 0.004 }
+logit = { ear_min = 0.99, cvar10_tv_max = 0.02, answer_nats_max = 0.02, margin_ge1_flips_max = 0, ldd_bf16_lm_head_max = 0.02, divergence_300_at_32_max = 0.005 }
+
+[dual_pareto_contract.points."7.125"]
+tier = "T2"
+codecs = ["int7_g128_peel", "w8_w4_ksplit_7p125b"]
+speed = { prefill_tops_min = 75.0, prefill_per_row_tops_min = 100.0, prefill_g128_tops_min = 75.0, decode_us_max = 58.0, decode_gbs_min = 240.0 }
+matrix = { tail_p999_ratio_max = 1.03, frac_broken_gt1_max = 0.003 }
+logit = { ear_min = 0.99, cvar10_tv_max = 0.015, answer_nats_max = 0.015, margin_ge1_flips_max = 0, ldd_bf16_lm_head_max = 0.015, divergence_300_at_32_max = 0.003 }
+
+[dual_pareto_contract.points."8.125"]
+tier = "T1"
+codecs = ["int8", "int8_row", "fp8_e4m3_b128", "mxfp8"]
+speed = { prefill_tops_min = 135.0, decode_us_max = 62.0, decode_gbs_min = 240.0 }
+matrix = { tail_p999_ratio_max = 1.02, frac_broken_gt1_max = 0.002 }
+logit = { ear_min = 0.99, cvar10_tv_max = 0.01, answer_nats_max = 0.01, margin_ge1_flips_max = 0, ldd_bf16_lm_head_max = 0.01, divergence_300_at_32_max = 0.001 }
+
+[dual_pareto_contract.points."10.6"]
+tier = "T0"
+codecs = ["bf16_tca_tbe"]
+speed = { prefill_tops_min = 40.0, decode_us_max = 82.0, decode_gbs_min = 240.0 }
+matrix = { tail_p999_ratio_max = 1.005, frac_broken_gt1_max = 0.001 }
+logit = { ear_min = 0.99, cvar10_tv_max = 0.005, answer_nats_max = 0.002, margin_ge1_flips_max = 0, ldd_bf16_lm_head_max = 0.002, divergence_300_at_32_max = 0.0 }

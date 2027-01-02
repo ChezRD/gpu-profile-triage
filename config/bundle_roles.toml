@@ -1,0 +1,497 @@
+# Declarative SSoT for bundle role planning, weight/KV codec routing, and C11 linear ABI bindings.
+# Eliminates hardcoded role/quant/ABI tables from `codegen_bundle.py` and `codegen_pipeline_api.py`.
+
+schema_version = 1
+
+[kv_verify_mode_map]
+k5v5_kv = "k5v5_paged_verify"
+k5v4_kv = "k5v4_paged_verify"
+k4v4_kv = "k4v4_paged_verify"
+q8_kv = "q8_paged_verify"
+k5v5_peel_hi4 = "k5v5_peel_hi4_verify"
+k4v3_kv = "k4v3_verify"
+k4v2_kv = "k4v2_verify"
+k3v3_kv = "k3v3_verify"
+
+[bmf]
+codecs = [
+    "bmf_nanoquant_0p5b",
+    "bmf_nanoquant_0p75b",
+    "bmf_nanoquant_1p0b",
+    "bmf_nanoquant_1p25b",
+]
+roles = ["bmf_bitpack_x", "bmf_bmma_gemm", "bmf_epi_ue8m7"]
+dispatch_role = "bmf_bmma_gemm"
+
+[[requant_runtime_roles]]
+role = "dequant_tile"
+mode = "req_rt_dequant_tile"
+
+[[requant_runtime_roles]]
+role = "basis_xform"
+mode = "req_rt_basis_xform"
+
+[[requant_runtime_roles]]
+role = "svd_sketch_slab"
+mode = "req_rt_svd_sketch_slab"
+
+[[requant_runtime_roles]]
+role = "svd_finalize_v"
+mode = "req_rt_svd_finalize_v"
+
+[[requant_runtime_roles]]
+role = "svd_subtract_slab"
+mode = "req_rt_svd_subtract_slab"
+
+[[requant_runtime_roles]]
+role = "block_ldlq"
+mode = "req_rt_block_ldlq"
+
+[[requant_runtime_roles]]
+role = "quant_encode"
+mode = "req_rt_quant_encode"
+
+[[requant_runtime_roles]]
+role = "trellis_dp"
+mode = "req_rt_trellis_dp"
+
+[[requant_runtime_roles]]
+role = "repack"
+mode = "req_rt_repack"
+
+[[requant_runtime_roles]]
+role = "quant_stats_pass1_amax"
+mode = "req_rt_stats_pass1_amax"
+
+[[requant_runtime_roles]]
+role = "requant_finalize_stats"
+mode = "req_rt_finalize_stats"
+
+[[requant_runtime_roles]]
+role = "requant_stats_slab"
+mode = "req_rt_stats_slab"
+
+[[autonomous_ring_roles]]
+role = "ring_poll_ctrl"
+op = "sublayer_l2"
+quant = "ring_poll_ctrl"
+
+[[autonomous_ring_roles]]
+role = "ring_commit_ctrl"
+op = "sublayer_l2"
+quant = "ring_commit_ctrl"
+
+[[autonomous_ring_roles]]
+role = "moe_vram_ring_stream"
+op = "moe_gemm"
+quant = "moe_vram_ring_stream"
+
+[role_layouts]
+weight_ops = ["imma", "imma_s4", "gemv", "rung_isa", "moe_gemm"]
+kv_ops = ["attn_decode", "attn_verify", "attn_prefill"]
+
+[role_layouts.weight_overrides]
+int4_g128 = "int4_g128_nibble_f16"
+
+[norm_routing]
+rot_bases = ["FWHT_128", "FLATQUANT_KRON", "KRONECKER_FWHT", "RHAD_256"]
+fp8_quants = ["mxfp8", "fp8_e4m3_b128", "fp8_e5m2_b128"]
+fp8_min_sm = 89
+fp4_quants = ["nvfp4", "mxfp4"]
+fp4_min_sm = 100
+
+[norm_routing.rot_epilogues.kronecker_fwht]
+epilogue = "kronecker_fwht_quant"
+k_dim = 768
+
+[norm_routing.rot_epilogues.flatquant_kron]
+epilogue = "flatquant_kron_quant"
+k_dim = 256
+
+[profile_trait_overrides.llm_mla]
+force = { attn = "mla" }
+
+[profile_trait_overrides.llm_hybrid_gdn]
+when_default = { recur = ["none", "gdn"] }
+
+[profile_trait_overrides.llm_moe]
+when_default = { moe = ["none", "dense_topk"] }
+
+[profile_trait_overrides.llm_frontier]
+when_default = { attn = ["gqa", "dsa"], recur = ["none", "kda"], moe = ["none", "zero_expert"], resid_arch = ["standard", "mhc"], memory = ["none", "engram"], decode_mode = ["ar", "mtp"] }
+
+[profile_trait_overrides.llm_diffusion]
+force = { decode_mode = "diffusion" }
+
+[profile_trait_overrides.train_full]
+include_training = true
+
+[profile_trait_overrides.vlm]
+include_vision = true
+
+[s8_mode_by_sm]
+default = "transposed_imma_s8"
+
+[s8_mode_by_sm.exact]
+61 = "dp4a_4row"
+70 = "hmma_884"
+75 = "imma_8816_s8"
+90 = "wgmma_s8_tma"
+100 = "tcgen05_s8_tma"
+103 = "tcgen05_s8_tma"
+
+[weight_quant_routing]
+gemv_i8_ue8m7_base = ["int4_g128", "nvfp4", "q4_0", "q8_0p", "int8_row"]
+swapab_base = ["int4_g128", "int8", "mxfp4_prmt"]
+imma_i8_ue8m7_extra = ["nvfp4_k16", "fp8_e4m3_b128", "q4_0", "q8_0p"]
+svd_residual_roles = ["svd_residual_vx", "svd_residual_uz_add"]
+
+[weight_quant_routing.gemv_input_aliases]
+int8 = "int8_row"
+
+[weight_quant_routing.extra_gemv_input_aliases]
+int8 = "int8_row"
+mxfp4 = "mxfp4_prmt"
+
+[weight_quant_routing.imma_input_aliases]
+q8_0 = "q8_0p"
+
+[weight_quant_routing.extra_imma_input_aliases]
+q8_0 = "q8_0p"
+mxfp4 = "mxfp4_prmt"
+
+[weight_quant_routing.imma_force_overrides]
+nvfp4 = "nvfp4_k16"
+
+[weight_quant_routing.imma_group_m_overrides]
+int8 = 8
+
+[attn_prefill_modes]
+default = "flash_i8"
+mla = "mla_i8"
+swa = "swa_i8"
+
+[kv_layer_policy]
+recurrent_traits = ["gdn", "kda", "ssm2"]
+attn_all_traits = ["gqa", "mha", "mqa", "mla", "swa", "qsa", "dsa", "gated_gqa"]
+indexer_attn_traits = ["gqa", "mha", "mqa", "mla", "qsa", "dsa", "gated_gqa"]
+q8_attn_traits = ["mla", "dsa"]
+
+[[static_role_groups.moe_grouped]]
+role = "moe_gemm_res"
+op = "moe_gemm"
+quant = "resident_grouped"
+
+[[static_role_groups.moe_grouped]]
+role = "moe_bucket_slots"
+op = "moe_gemm"
+quant = "bucket_slots"
+
+[[static_role_groups.moe_grouped]]
+role = "moe_gather_basis"
+op = "moe_gemm"
+quant = "gather_basis_quant"
+
+[[static_role_groups.moe_grouped]]
+role = "moe_scatter_weighted"
+op = "moe_gemm"
+quant = "scatter_weighted"
+
+[[static_role_groups.vision]]
+role = "vision_patch_embed"
+op = "vision"
+quant = "patch_embed_conv"
+
+[[static_role_groups.vision]]
+role = "vision_mrope_2d"
+op = "vision"
+quant = "mrope_2d"
+head_dim = 64
+
+[[static_role_groups.vision]]
+role = "vision_spatial_merge"
+op = "vision"
+quant = "spatial_merge"
+
+[[static_role_groups.vision]]
+role = "vision_flash_bidir"
+op = "attn_prefill"
+quant = "flash_bidir_varlen"
+head_dim = 128
+
+[[static_role_groups.vision]]
+role = "vision_layernorm"
+op = "norm_quant"
+epilogue = "layernorm_quant"
+
+[[static_role_groups.collective]]
+role = "coll_allreduce"
+op = "collective"
+quant = "allreduce_1shot_2shot"
+
+[[static_role_groups.collective]]
+role = "coll_moe_alltoall"
+op = "collective"
+quant = "moe_alltoall"
+
+[[static_role_groups.training_sm80]]
+role = "train_crt_gemm"
+op = "train_bwd"
+quant = "ozaki2_crt_gemm"
+
+[[static_role_groups.training_sm80]]
+role = "train_ozaki3_gemm"
+op = "train_bwd"
+quant = "ozaki3_gemm"
+
+[[static_role_groups.training_sm80]]
+role = "train_flash_attn_bwd"
+op = "train_bwd"
+quant = "flash_attn_bwd"
+head_dim = 128
+
+[[static_role_groups.training_sm80]]
+role = "train_lora_fused"
+op = "train_bwd"
+quant = "lora_fused_gemm"
+
+[[static_role_groups.training_base]]
+role = "train_rmsnorm_bwd"
+op = "train_bwd"
+quant = "rmsnorm_bwd"
+
+[[static_role_groups.training_base]]
+role = "train_ce_bwd"
+op = "train_bwd"
+quant = "cross_entropy_bwd"
+
+[[static_role_groups.training_base]]
+role = "train_trit5_bwd_dx"
+op = "train_bwd"
+quant = "trit5_bwd_dx"
+
+[[static_role_groups.training_base]]
+role = "train_conv1d_bwd"
+op = "train_bwd"
+quant = "conv1d_bwd"
+
+[[static_role_groups.training_base]]
+role = "train_embed_bwd"
+op = "train_bwd"
+quant = "embed_bwd"
+
+[pipeline_api]
+aux_non_dispatch_proj_roles = [
+    "proj_splitk",
+    "proj_ffn_act",
+    "proj_s4",
+    "proj_dp4a",
+    "proj_s8",
+    "proj_s8_tiled",
+    "proj_fp4_omma",
+    "proj_fp4_tcgen05",
+]
+
+[pipeline_api.scalar_c11_map]
+bool = "int32_t"
+i8 = "int8_t"
+u8 = "uint8_t"
+i16 = "int16_t"
+u16 = "uint16_t"
+i32 = "int32_t"
+u32 = "uint32_t"
+i64 = "int64_t"
+u64 = "uint64_t"
+f32 = "float"
+f64 = "double"
+
+[pipeline_api.linear_contract]
+x_fp8_params = ["x_e4m3_u32", "x_e4m3", "x_e5m2_u32"]
+x_fp4_params = ["a_fp4", "desc_a"]
+x_f32_params = ["x_f32"]
+x_ue8m7_params = ["x_scales_u16"]
+x_row_f32_scale_params = ["scale_a", "x_scale_row", "x_scales"]
+x_sum_params = ["x_sum", "x_sum_row"]
+y_i8_params = ["d_out_q", "d_out_i8"]
+w_scale_params = [
+    "scale_b_f16",
+    "w_scales_f16",
+    "w_row_scales_f16",
+    "row_scales",
+    "w_scales",
+    "scale_b",
+    "w_scales_u16",
+    "w8_scales_u16",
+    "sb_planar",
+    "d_planar",
+    "dm_planar",
+]
+dyn_smem_hi4_bytes = 56320
+
+[pipeline_api.ext_gemv_row_bytes]
+q4_1 = [5, 20]
+q5_0 = [5, 22]
+q5_1 = [5, 24]
+q6_0 = [5, 26]
+q8_1 = [5, 36]
+q8_k = [8, 292]
+q8_k64 = [6, 68]
+q8_k128 = [7, 144]
+q2_0 = [6, 18]
+pq1_0 = [6, 10]
+pq2_0 = [7, 34]
+pq2_0m = [7, 36]
+mxfp6_e2m3 = [5, 25]
+mxfp6_e3m2 = [5, 25]
+mxint8 = [5, 33]
+nf4 = [6, 34]
+awq_u4 = [7, 68]
+int3 = [7, 52]
+sushi_e2m2 = [7, 100]
+
+[pipeline_api.linear_bind_map]
+x_u4 = "x->data_ptr"
+a_u4 = "x->data_ptr"
+x_i8 = "x->data_ptr"
+x_q_u4 = "x->data_ptr"
+x_u32 = "x->data_ptr"
+x_f32 = "x->data_ptr"
+x_e4m3_u32 = "x->data_ptr"
+x_e4m3 = "x->data_ptr"
+a_fp4 = "x->data_ptr"
+desc_a = "x->data_ptr"
+w_raw = "w->data_ptr"
+b_raw = "w->data_ptr"
+w_blocks = "w->data_ptr"
+w_q4_u4 = "w->data_ptr"
+w_data = "w->data_ptr"
+w_u4 = "w->data_ptr"
+w_u32 = "w->data_ptr"
+w_words = "w->data_ptr"
+w_tiles = "w->data_ptr"
+w_tiles_u4 = "w->data_ptr"
+w_planar = "w->data_ptr"
+w_lo8_u2 = "w->data_ptr"
+w_base = "w->data_ptr"
+w_fp8_u32 = "w->data_ptr"
+w_e4m3_u32 = "w->data_ptr"
+w_hi4_u32 = "w->data_ptr"
+w_lo2_u32 = "w->aux_ptr"
+w_lo1_u32 = "(w->lut_ptr != 0u ? w->lut_ptr : (w->aux_ptr != 0u ? (w->aux_ptr + (uint64_t)w->n_rows * (uint64_t)(w->k_cols >> 2)) : 0u))"
+w_scales_u16 = "w->scales_ptr"
+x_scales_u16 = "x->scales_ptr"
+w8_u32 = "w->data_ptr"
+w8_scales_u16 = "w->scales_ptr"
+w4_u32 = "w->aux_ptr"
+w4_scales_u16 = "w->lut_ptr"
+k_split = "w->k_split"
+w_packed = "w->data_ptr"
+w_codes = "w->data_ptr"
+aux_ptr = "w->aux_ptr"
+w_gsc_u8 = "w->aux_ptr"
+e_off_u8 = "w->aux_ptr"
+res_shift_num = "(w->cb_entries > 0 ? w->cb_entries : 8)"
+b_fp4 = "w->data_ptr"
+desc_b = "w->data_ptr"
+g_lut = "w->lut_ptr"
+g_lut64 = "w->lut_ptr"
+w_aux = "w->aux_ptr"
+g_scales = "w->aux_ptr"
+scale_a = "x->scales_ptr"
+x_scale_row = "x->scales_ptr"
+x_scales = "x->scales_ptr"
+sfa_words = "x->scales_ptr"
+x_sum = "x->row_sum_ptr"
+x_sum_row = "x->row_sum_ptr"
+x_sum32 = "0u"
+x_sum64 = "0u"
+scale_b_f16 = "w->scales_ptr"
+scale_b = "w->scales_ptr"
+w_scales_f16 = "w->scales_ptr"
+w_scales = "w->scales_ptr"
+w_row_scales_f16 = "w->scales_ptr"
+row_scales = "w->scales_ptr"
+sb_planar = "w->scales_ptr"
+d_planar = "w->scales_ptr"
+dm_planar = "w->scales_ptr"
+sfb_words = "w->scales_ptr"
+res_q_in = "(res_opt != NULL ? res_opt->data_ptr : 0u)"
+res_scales_in = "(res_opt != NULL ? res_opt->scales_ptr : 0u)"
+res_in = "(res_opt != NULL ? res_opt->data_ptr : 0u)"
+d_out_q = "y->data_ptr"
+d_out_i8 = "y->data_ptr"
+d_out_scales = "y->scales_ptr"
+d_out = "y->data_ptr"
+d_c = "y->data_ptr"
+y_out = "y->data_ptr"
+d_y = "y->data_ptr"
+mix_scale = "mix_scale"
+tensor_scale = "(opts != NULL && opts->tensor_scale != 0.0f ? opts->tensor_scale : 1.0f)"
+m_dim = "x->m_tokens"
+n_dim = "w->n_rows"
+n_out = "w->n_rows"
+k_dim = "w->k_cols"
+
+[pipeline_api.role_has_flags]
+CG_PIPE_HAS_NORM_QUANT = "norm_quant"
+CG_PIPE_HAS_NORM_QUANT_FP4 = "norm_quant_fp4"
+CG_PIPE_HAS_NORM_ROT_QUANT = "norm_rot_quant"
+CG_PIPE_HAS_UE8M7_TO_ROW = "ue8m7_to_row"
+CG_PIPE_HAS_PROJ = "proj"
+CG_PIPE_HAS_PROJ_DECODE = "proj_decode"
+CG_PIPE_HAS_PROJ_DP4A = "proj_dp4a"
+CG_PIPE_HAS_PROJ_SPLITK = "proj_splitk"
+CG_PIPE_HAS_PROJ_FFN_ACT = "proj_ffn_act"
+CG_PIPE_HAS_PROJ_S4 = "proj_s4"
+CG_PIPE_HAS_PROJ_FP4_TCGEN05 = "proj_fp4_tcgen05"
+CG_PIPE_HAS_PROJ_FP4_OMMA = "proj_fp4_omma"
+CG_PIPE_HAS_PROJ_S8 = "proj_s8"
+CG_PIPE_HAS_ACT_SWIGLU = "act_swiglu"
+CG_PIPE_HAS_ACT_SILU = "act_silu"
+CG_PIPE_HAS_QK_ROPE_KV = "norm_qk_rope_kv"
+CG_PIPE_HAS_QK_ROPE_Q = "norm_qk_rope_q"
+CG_PIPE_HAS_ATTN_DECODE = "attn_decode"
+CG_PIPE_HAS_ATTN_PREFILL = "attn_prefill"
+CG_PIPE_HAS_ATTN_PREFILL_DP4A = "attn_prefill_dp4a"
+CG_PIPE_HAS_ATTN_VERIFY = "attn_verify"
+CG_PIPE_HAS_ATTN_VERIFY_IMMA = "attn_verify_imma"
+CG_PIPE_HAS_MOE_ROUTE = "moe_route"
+CG_PIPE_HAS_MOE_ROUTER_LAST_CTA = "moe_router_last_cta"
+CG_PIPE_HAS_MOE_GEMM_RES = "moe_gemm_res"
+CG_PIPE_HAS_RECUR_CONV1D = "recur_conv1d_silu"
+CG_PIPE_HAS_RECUR_DECODE = "recur_decode"
+CG_PIPE_HAS_RECUR_WY_CHUNK = "recur_wy_chunk"
+CG_PIPE_HAS_RECUR_ROLLBACK = "recur_rollback"
+CG_PIPE_HAS_VIS_PATCH = "vision_patch_embed"
+CG_PIPE_HAS_VIS_MROPE = "vision_mrope_2d"
+CG_PIPE_HAS_VIS_MERGE = "vision_spatial_merge"
+CG_PIPE_HAS_VIS_LAYERNORM = "vision_layernorm"
+CG_PIPE_HAS_VIS_FLASH_BIDIR = "vision_flash_bidir"
+CG_PIPE_HAS_TRAIN_CE_BWD = "train_ce_bwd"
+CG_PIPE_HAS_TRAIN_GRAD_CLIP = "train_grad_norm_clip"
+CG_PIPE_HAS_TRAIN_FLASH_ATTN_BWD = "train_flash_attn_bwd"
+CG_PIPE_HAS_TRAIN_RMSNORM_BWD = "train_rmsnorm_bwd"
+CG_PIPE_HAS_TRAIN_ACT_BWD = "train_act_bwd"
+CG_PIPE_HAS_TRAIN_OPT_8BIT = "train_opt_8bit"
+CG_PIPE_HAS_ENGRAM = "engram_lookup_gate"
+CG_PIPE_HAS_DSA_INDEXER = "dsa_indexer"
+CG_PIPE_HAS_DSA_SPARSE = "dsa_sparse_attn"
+CG_PIPE_HAS_KDA_DECODE = "recur_kda_decode"
+CG_PIPE_HAS_GATED_ATTN = "gated_attn_sigmoid"
+CG_PIPE_HAS_MHC_SINKHORN = "mhc_sinkhorn_mix"
+CG_PIPE_HAS_ATTN_RES = "attn_res_depth"
+CG_PIPE_HAS_MOE_ZERO_EXPERT = "moe_zero_expert_route"
+CG_PIPE_HAS_MTP_FUSE = "mtp_fuse_hidden_embed"
+CG_PIPE_HAS_ATTN_BIDIR = "attn_prefill_bidir"
+CG_PIPE_HAS_DIFF_UNMASK = "diffusion_unmask_step"
+CG_PIPE_HAS_L2_GRAPH_WHILE = "l2_graph_while"
+CG_PIPE_HAS_L2_GATE_UP_ACT = "l2_gate_up_act"
+CG_PIPE_HAS_L2_DOWN_RESADD_NORM = "l2_down_resadd_norm"
+CG_PIPE_HAS_RING_POLL_CTRL = "ring_poll_ctrl"
+CG_PIPE_HAS_RING_COMMIT_CTRL = "ring_commit_ctrl"
+CG_PIPE_HAS_MOE_VRAM_RING = "moe_vram_ring_stream"
+CG_PIPE_HAS_EMBED_LOOKUP = "embed_lookup"
+CG_PIPE_HAS_LM_HEAD_SCREEN = "lm_head_screen"
+CG_PIPE_HAS_GPU_SAMPLE = "gpu_sample"
+CG_PIPE_HAS_SPEC_ACCEPT_REJECT = "spec_accept_reject"
+CG_PIPE_HAS_RETRIEVE_2STAGE = "retrieve_2stage"

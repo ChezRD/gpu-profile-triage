@@ -1,0 +1,218 @@
+# Declarative SSoT for Intel Xe ISA verification rules, `.ze_info` parser keys,
+# tool search paths, and DPAS integer bitwidth tables (`xe_isa_audit.py`).
+
+schema_version = 1
+
+[tools]
+bin_search_dirs = [
+    "/opt/intel/oneapi/vtune/latest/bin64",
+    "/opt/intel/oneapi/advisor/latest/bin64",
+    "/opt/intel/oneapi/compiler/latest/bin",
+    "/opt/intel/oneapi/debugger/latest/opt/debugger/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+]
+ze_info_fields = [
+    "grf_count",
+    "eu_thread_count",
+    "simd_size",
+    "has_dpas",
+    "spill_mem_size",
+    "spill_size",
+    "slm_size",
+    "private_mem_size",
+    "private_size",
+    "actual_kernel_start_offset",
+]
+
+[dpas_int_bits]
+b = 8
+ub = 8
+s4 = 4
+u4 = 4
+s2 = 2
+u2 = 2
+
+[rules.zero_spill]
+desc = "Zero scratch/register spill instructions or spill_size/spill_mem_size in Xe ISA"
+kind = "forbid_field_gt0"
+field = "spills"
+
+[rules.no_private_mem]
+desc = "Zero per-thread private/scratch memory allocation (private_size > 0 in .ze_info)"
+kind = "forbid_field_gt0"
+field = "private_mem_bytes"
+
+[rules.no_d16_slm]
+desc = "Zero narrow 16-bit SLM loads/stores (load.slm.d16 / store.slm.d16; pack uint/uint4)"
+kind = "forbid_field_gt0"
+field = "slm_d16_ops"
+
+[rules.dpas]
+desc = "Uses XMX systolic matrix instructions (dpas/dpasw)"
+kind = "require_field_gt0"
+field = "dpas"
+
+[rules.dpasw]
+desc = "Uses split XMX dpasw instructions (halves A-matrix GRF footprint at 100% throughput)"
+kind = "require_field_gt0"
+field = "dpasw"
+
+[rules.dpas_int8]
+desc = "Uses native INT8 XMX dpas/dpasw (:b/:ub, 2x FP16 throughput)"
+kind = "require_field_gt0"
+field = "dpas_int8"
+
+[rules.dpas_int4]
+desc = "Uses native INT4 XMX dpas/dpasw (:s4/:u4, 4x FP16 throughput)"
+kind = "require_field_gt0"
+field = "dpas_int4"
+
+[rules.dpas_int2]
+desc = "Uses native INT2 XMX dpas/dpasw (:s2/:u2, 4x FP16 throughput with 2x smaller GRFs)"
+kind = "require_field_gt0"
+field = "dpas_int2"
+
+[rules.dpas_fp16]
+desc = "Uses native FP16 XMX dpas/dpasw (:hf)"
+kind = "require_field_gt0"
+field = "dpas_fp16"
+
+[rules.dpas_bf16]
+desc = "Uses native BF16 XMX dpas/dpasw (:bf)"
+kind = "require_field_gt0"
+field = "dpas_bf16"
+
+[rules.dpas_tf32]
+desc = "Uses native TF32 XMX dpas (:tf32, Xe2/PVC SIMD16 only)"
+kind = "require_field_gt0"
+field = "dpas_tf32"
+
+[rules.dp4a]
+desc = "Uses INT8 4-way dot-product instructions (dp4a)"
+kind = "require_field_gt0"
+field = "dp4a"
+
+[rules.no_dp4a_without_dpas]
+desc = "Forbids scalar/packed XVE dp4a without XMX dpas (10x slower than XMX on DG2)"
+kind = "forbid_dp4a_only"
+field = "dp4a"
+
+[rules.no_fp64]
+desc = "Zero FP64 (:df / double) instructions (required for Alchemist acm-g10/g11)"
+kind = "forbid_field_gt0"
+field = "fp64_ops"
+
+[rules.simd16]
+desc = "Compiled with SIMD16 or wider subgroup width (note: Alchemist DG2 XMX dpas is natively SIMD8 — use simd8_xmx for DG2 XMX kernels)"
+kind = "require_min"
+field = "simd"
+min = 16
+
+[rules.simd8_xmx]
+desc = "Alchemist-aware subgroup width: allows SIMD8 for native DG2 XMX (dpas/dpasw) kernels and requires SIMD16+ for XVE kernels"
+kind = "simd8_xmx"
+field = "simd"
+
+[rules.grf128]
+desc = "Fits in standard 128-GRF register mode (8 hw threads/XVE)"
+kind = "require_max"
+field = "grf"
+max = 128
+
+[rules.no_byte_slm]
+desc = "Zero byte-wide SLM/local memory accesses (pack uint/uint4; uchar SLM is 4.7x slower on Xe1)"
+kind = "forbid_field_gt0"
+field = "byte_slm_ops"
+
+[rules.no_int32_mul_emul]
+desc = "Zero emulated 32x32 INT32 multiply (mach via acc0, 4.9 TOPS vs 23.5 TOPS INT16 on Xe1)"
+kind = "forbid_field_gt0"
+field = "int32_mul_emul_ops"
+
+[rules.low_swsb_sync]
+desc = "SWSB sync.nop ratio <= 15% of instructions (avoids scoreboard latency stalls)"
+kind = "require_max"
+field = "swsb_sync_ratio"
+max = 0.15
+
+[rules.no_system_atomic_or]
+desc = "Zero atomic_or.ugm instructions (IGC lowers system atomic_load to atomic_or PCIe RMW, hanging hosts without PCIe AtomicOps)"
+kind = "forbid_field_gt0"
+field = "atomic_or_ops"
+
+[rules.no_xmx_d32x8t_slm]
+desc = "Zero narrow load.slm.d32x8t in XMX kernels (indicates non-VNNI B-matrix stride padding like BN_LD=65; pack VNNI-tile for d32x32t +14.3%)"
+kind = "forbid_field_gt0"
+field = "xmx_slm_d32x8t_ops"
+
+[rules.no_store_ugm_wt_uc]
+desc = "Zero store.ugm.*.(wt|uc).uc instructions (breaks Xe1 write-combining: 71-72 GB/s vs 236 GB/s wb.wb, 3.3x slower)"
+kind = "forbid_field_gt0"
+field = "store_ugm_wt_uc_ops"
+
+[rules.no_fence_ugm_evict]
+desc = "Zero fence.ugm.(evict|invalidate) global cache flushes (+45 us/launch penalty in hot loops on Xe1)"
+kind = "forbid_field_gt0"
+field = "fence_ugm_evict_ops"
+
+[rules.no_ieee_div_slowpath]
+desc = "Zero IGC IEEE FP32 division slowpath wrappers (0x64000000:ud + math.inv, 24 ops/div = 2.48x slower than native_divide)"
+kind = "forbid_field_gt0"
+field = "ieee_div_slowpath_ops"
+
+[rules.no_atomic_icas]
+desc = "Zero atomic_icas.(ugm|slm) CAS spin loops (4.1-297x slower than hardware atomic_fadd.ugm; IGC also emulates SLM atomic_fetch_add(float) via atomic_icas.slm)"
+kind = "forbid_field_gt0"
+field = "atomic_icas_ops"
+
+[rules.no_scalar_ugm_byte_d16]
+desc = "Zero byte/16-bit global LSC loads/stores (load/store.ugm.d8u32 or d16u32: 3.1-11.3x slower than uint4 on DG2 GDDR6)"
+kind = "forbid_field_gt0"
+field = "scalar_ugm_byte_d16_ops"
+
+[rules.no_slm_pow2_cliff]
+desc = "Avoid wasted DG2 power-of-2 SLM hardware rounding cliffs (8/16/32 KiB + 4B halves WGs/Xe-core; >32 KiB drops to 1 WG/XC)"
+kind = "forbid_field_gt0"
+field = "slm_pow2_cliff"
+
+[rules.no_indirect_grf]
+desc = "Zero IGC indirect GRF register-file indexing (r[a0.*], 5.9-7.2x slower even with spill_size=0; use full #pragma unroll)"
+kind = "forbid_field_gt0"
+field = "indirect_grf_ops"
+
+[rules.no_low_rcount_dpas]
+desc = "Zero low repeat-count dpas.8x1/8x2 ops in tiled GEMMs (wastes systolic depth & risks IGC 26.44 Atomic-chain hangs; use dpas.8x8/dpasw.8x8)"
+kind = "forbid_field_gt0"
+field = "dpas_low_rcount_ops"
+
+[rules.no_opencl_xmx_scalar_slm]
+desc = "Zero >=8 scalar load.slm.d32 ops in XMX kernels (use cl_intel_subgroup_local_block_io intel_sub_group_block_read4/8 for 4x fewer SLM sends)"
+kind = "forbid_field_gt0"
+field = "xmx_scalar_slm_d32_ops"
+
+[rules.no_dummy_dpas_null_src]
+desc = "At most 1 prologue phantom self-referencing dpas rX null rX rX op (>=2 indicates Xe1 IGC 26.44 20% dummy-macro bloat; transpose to narrow-A or use 2x2 tiles)"
+kind = "require_max"
+field = "dpas_dummy_null_src_ops"
+max = 1
+
+[rules.no_asymmetric_wide_a_dpas]
+desc = "Zero Xe1 SIMD8 asymmetric dpas ops with bits(A) > bits(B) (i8_i4/i8_i2/i4_i2 suffer -17..26% IGC phantom-dpas bloat & 4x2 spills; transpose to i4_i8/i2_i8/i2_i4)"
+kind = "forbid_field_gt0"
+field = "dpas_asymmetric_wide_a_ops"
+
+[rules.no_xmx_sfu_clash]
+desc = "Zero XMX kernels with >=8 dpas and >=4 math.* SFU ops (Xe1 SFU clashes +32..45% with dpasw.8x8; use FP32 mad polynomials or bfe/TMU instead)"
+kind = "forbid_field_gt0"
+field = "xmx_sfu_clash_ops"
+
+[rules.no_dpas_int_scale_mach]
+desc = "Zero XMX kernels with >=4 dpas and >=8 emulated 32x32 mach ops (CUDA int16 scale fold & mad24 crash 5.35-10.64x on Xe1; use convert_float8(c)*sc = 254.6 TOPS)"
+kind = "forbid_field_gt0"
+field = "dpas_int_scale_mach_ops"
+
+[rules.no_dg2_block2d]
+desc = "Zero load_block2d.ugm/store_block2d.ugm ops (unsupported on Alchemist DG2; IGC 26.44 compiles ESIMD lsc_load_2d silently and hangs CCS0)"
+kind = "forbid_field_gt0"
+field = "block2d_ops"

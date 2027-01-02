@@ -1,0 +1,815 @@
+# Declarative SSoT for logical layer tensor/step/edge pipeline graph and graph-contract checks.
+# Replaces hardcoded step/edge/alignment tables in `codegen_bundle_graph.py` and `graph_checks.py`.
+
+schema_version = 1
+
+[ptr_compatibility]
+fp32_vec = ["float", "float2", "float4"]
+packed_i8 = ["uint32_t", "int32_t", "uint4", "int4", "int8_t", "uint8_t"]
+
+[graph_checks]
+readonly_rung_input_params = ["x_i8", "w_i8", "x_in", "w_in", "scale_a", "row_scales"]
+aux_orphan_roles_exempt = ["proj_s8_tiled", "proj_nvfp4_qmma"]
+l2_ctrl_producers = ["gpu_sample", "spec_accept_reject", "retrieve_2stage", "diffusion_unmask_step"]
+fp8_name_tokens = ["e4m3", "e5m2", "fp8"]
+int_act_consumer_params = ["x_u4", "x_q_u4", "x_i8", "q_i8", "q_q", "k_q_in", "v_q_in"]
+aligned_256b_tensors = [
+    "norm_act",
+    "hidden_res",
+    "qkv_out",
+    "proj_out",
+    "l2_act",
+    "ffn_act",
+    "attn_out",
+    "grad_buf",
+    "scratch_splitk",
+    "scratch_splitkv",
+]
+
+[[graph_checks.edge_ptr_families]]
+name = "fp32"
+types = ["float", "float2", "float4"]
+
+[[graph_checks.edge_ptr_families]]
+name = "fp16"
+types = ["half", "__half"]
+
+[[graph_checks.edge_ptr_families]]
+name = "u16"
+types = ["uint16_t"]
+
+[[graph_checks.edge_ptr_families]]
+name = "i16"
+types = ["int16_t", "uint2"]
+
+[[graph_checks.edge_ptr_families]]
+name = "packed_i8"
+types = ["uint32_t", "int32_t", "uint4", "int4", "int8_t", "uint8_t"]
+
+[[graph_checks.edge_ptr_families]]
+name = "raw_void"
+types = ["void"]
+
+[graph_checks.ptr_base_align]
+int8_t = 1
+uint8_t = 1
+char = 1
+int16_t = 2
+uint16_t = 2
+short = 2
+half = 2
+__half = 2
+int = 4
+int32_t = 4
+uint32_t = 4
+float = 4
+int2 = 8
+uint2 = 8
+float2 = 8
+int64_t = 8
+uint64_t = 8
+double = 8
+int4 = 16
+uint4 = 16
+float4 = 16
+
+[role_selectors]
+norm_roles = ["norm_quant", "norm_rot_quant", "norm_quant_fp8", "norm_quant_fp4"]
+proj_reserved = [
+    "proj_s8",
+    "proj_s8_tiled",
+    "proj_s4",
+    "proj_ffn_act",
+    "proj_splitk",
+    "proj_dp4a",
+    "proj_nvfp4_qmma",
+    "proj_fp4_tcgen05",
+    "proj_fp4_omma",
+]
+verify_consumers = ["attn_verify", "attn_verify_imma", "retrieve_2stage"]
+kv_planar_pairs = [
+    ["k_p0", "k_data"],
+    ["k_p1", "k_lo"],
+    ["k_scales", "k_scales"],
+    ["v_p0", "v_data"],
+    ["v_p1", "v_lo"],
+    ["v_scales", "v_scales"],
+]
+train_step_order = [
+    "train_ce_bwd",
+    "train_crt_gemm",
+    "train_ozaki3_gemm",
+    "train_fp8_bwd",
+    "train_flash_attn_bwd",
+    "train_gdn_bwd",
+    "train_lora_fused",
+    "train_rmsnorm_bwd",
+    "train_act_bwd",
+    "train_rope_bwd",
+    "train_conv1d_bwd",
+    "train_trit5_bwd_dx",
+    "train_embed_bwd",
+    "train_grad_norm_clip",
+    "train_opt_8bit",
+    "train_opt_fp32",
+    "train_opt_q7_24",
+]
+requant_step_order = [
+    "dequant_tile",
+    "basis_xform",
+    "svd_sketch_slab",
+    "svd_finalize_v",
+    "svd_subtract_slab",
+    "block_ldlq",
+    "quant_encode",
+    "trellis_dp",
+    "repack",
+    "quant_stats_pass1_amax",
+    "requant_finalize_stats",
+    "requant_stats_slab",
+]
+
+# Static base tensors (dynamic tensors `hidden_res`, `qkv_out`, `kv_pages`, `block_tables`,
+# `slot_mapping`, `attn_out`, `ffn_act` derive dtype/scale_fmt/layout/page_tokens from traits & kv_contract).
+[base_tensors.norm_act]
+dtype = "i8_packed"
+scale_fmt = "f32_row"
+layout = "rowmajor"
+role_group = "activation"
+
+[base_tensors.kv_k_b1]
+dtype = "u32_bitplane"
+scale_fmt = "none"
+layout = "planar"
+role_group = "kv_cache"
+
+[base_tensors.logits]
+dtype = "fp32"
+scale_fmt = "none"
+layout = "rowmajor"
+role_group = "output"
+
+[base_tensors.sampled_tokens]
+dtype = "i32"
+scale_fmt = "none"
+layout = "vector"
+role_group = "output"
+
+[base_tensors.scratch_splitk]
+dtype = "fp32"
+scale_fmt = "none"
+layout = "split_partial"
+role_group = "scratch"
+
+[base_tensors.scratch_splitkv]
+dtype = "fp32"
+scale_fmt = "none"
+layout = "split_partial"
+role_group = "scratch"
+
+# Domain-scoped optional tensors emitted only when their phase is active.
+[domain_tensors.l2.l2_ring]
+dtype = "u32"
+scale_fmt = "none"
+layout = "ring_header"
+role_group = "control"
+
+[domain_tensors.moe.moe_routing]
+dtype = "i32"
+scale_fmt = "none"
+layout = "rowmajor"
+role_group = "metadata"
+
+[domain_tensors.moe.moe_weights]
+dtype = "fp32"
+scale_fmt = "none"
+layout = "rowmajor"
+role_group = "metadata"
+
+[domain_tensors.moe.moe_expert_counts]
+dtype = "i32"
+scale_fmt = "none"
+layout = "rowmajor"
+role_group = "metadata"
+
+[domain_tensors.moe.moe_expert_slots]
+dtype = "i32"
+scale_fmt = "none"
+layout = "rowmajor"
+role_group = "metadata"
+
+[domain_tensors.frontier.dsa_topk_ids]
+dtype = "i32"
+scale_fmt = "none"
+layout = "rowmajor"
+role_group = "metadata"
+
+[domain_tensors.frontier.frontier_hidden]
+dtype = "fp32"
+scale_fmt = "none"
+layout = "rowmajor"
+role_group = "residual"
+
+[domain_tensors.diffusion.diff_tokens]
+dtype = "i32"
+scale_fmt = "none"
+layout = "rowmajor"
+role_group = "metadata"
+
+[domain_tensors.recur.recur_state]
+dtype = "fp32"
+scale_fmt = "none"
+layout = "rowmajor"
+role_group = "state"
+
+[domain_tensors.vision.vision_tokens]
+dtype = "fp32"
+scale_fmt = "none"
+layout = "rowmajor"
+role_group = "activation"
+
+[domain_tensors.train.grad_buf]
+dtype = "fp32"
+scale_fmt = "none"
+layout = "rowmajor"
+role_group = "gradient"
+
+[domain_tensors.ring.ring_ctrl]
+dtype = "u32"
+scale_fmt = "none"
+layout = "ring_header"
+role_group = "control"
+
+[domain_tensors.repack.weight_repack]
+dtype = "u8"
+scale_fmt = "none"
+layout = "packed"
+role_group = "weight"
+
+[domain_tensors.requant.requant_slab]
+dtype = "fp32"
+scale_fmt = "none"
+layout = "rowmajor"
+role_group = "scratch"
+
+[domain_tensors.requant.requant_stats]
+dtype = "fp32"
+scale_fmt = "none"
+layout = "vector"
+role_group = "scratch"
+
+[domain_tensors.requant.requant_raw]
+dtype = "u8"
+scale_fmt = "none"
+layout = "packed"
+role_group = "weight"
+
+# Declarative role port bindings (inputs/outputs filtered by actual `c_abi_params`).
+[role_ports.embed_lookup]
+inputs = { token_ids = "sampled_tokens" }
+outputs = { y_out = "hidden_res", y_scales = "hidden_res" }
+
+[role_ports."$norm"]
+inputs = { x_in = "hidden_res", x_q_in = "hidden_res", x_scales_in = "hidden_res" }
+outputs = { y_q_u32 = "norm_act", y_e4m3_u32 = "norm_act", y_fp4_u32 = "norm_act", y_scales_ue4m3 = "norm_act", y_scale = "norm_act", y_sum = "norm_act" }
+
+[role_ports."$proj"]
+inputs = { x_u4 = "norm_act", x_i8 = "norm_act", x_e4m3_u32 = "norm_act", scale_a = "norm_act", x_sum = "norm_act", res_in = "hidden_res", res_q_in = "hidden_res", res_scales_in = "hidden_res" }
+outputs = { d_c = "qkv_out", d_out_q = "qkv_out", d_out_scales = "qkv_out" }
+
+[role_ports."$proj_decode"]
+inputs = { x_q_u4 = "norm_act", x_u32 = "norm_act", x_i8 = "norm_act", x_scale_row = "norm_act", x_scales = "norm_act", x_scales_u16 = "norm_act", scale_a = "norm_act", x_sum = "norm_act", x_f32 = "hidden_res", res_q_in = "hidden_res", res_scales_in = "hidden_res" }
+outputs = { d_out = "qkv_out", y_out = "qkv_out", d_out_q = "qkv_out", d_out_scales = "qkv_out" }
+
+[role_ports.proj_nvfp4_qmma]
+inputs = { x_e4m3 = "norm_act", scale_a = "norm_act" }
+outputs = { d_c = "qkv_out" }
+
+[role_ports.proj_dp4a]
+inputs = { x_i8 = "norm_act", scale_a = "norm_act" }
+outputs = { d_c = "qkv_out" }
+
+[role_ports.proj_splitk]
+inputs = { x_u4 = "norm_act", scale_a = "norm_act", x_sum = "norm_act" }
+outputs = { d_part = "scratch_splitk" }
+
+[role_ports.proj_fp4_tcgen05]
+inputs = { scale_a = "norm_act" }
+outputs = { d_c = "qkv_out", d_out_q = "qkv_out", d_out_scales = "qkv_out", d_row_max = "scratch_splitk" }
+
+[role_ports.proj_fp4_omma]
+inputs = { a_fp4 = "norm_act", sfa_words = "norm_act", res_q_in = "hidden_res", res_scales_in = "hidden_res" }
+outputs = { d_c = "qkv_out", d_out_q = "qkv_out", d_out_scales = "qkv_out" }
+
+[role_ports.ue8m7_to_row]
+inputs = { x_q_in = "attn_out", x_scales_in = "attn_out" }
+outputs = { y_q_u32 = "norm_act", y_scale = "norm_act", y_sum = "norm_act" }
+
+[role_ports.residual_bias_cast]
+inputs = { x_in = "hidden_res" }
+outputs = { y_q_u32 = "norm_act", y_scales = "norm_act" }
+
+[role_ports.proj_s8]
+inputs = { x_i8 = "norm_act", scale_a = "norm_act" }
+outputs = { d_c = "qkv_out" }
+
+[role_ports.proj_s8_tiled]
+inputs = { x_u4 = "norm_act", scale_a = "norm_act" }
+outputs = { d_c = "qkv_out", d_out_q = "qkv_out", d_out_scales = "qkv_out" }
+
+[role_ports."$rung_isa"]
+inputs = { x_i8 = "norm_act", x_in = "norm_act", a_fp4 = "norm_act", a_bits = "norm_act", scale_a = "norm_act", sfa_words = "norm_act" }
+outputs = { d_c = "qkv_out", d_out_q = "qkv_out", d_out_scales = "qkv_out", y_out = "qkv_out", d_out = "qkv_out" }
+
+[role_ports.svd_residual_vx]
+inputs = { x_i8 = "norm_act", x_scales_ptr = "norm_act" }
+outputs = { z_i8 = "scratch_splitk", z_sc_f32 = "scratch_splitk" }
+
+[role_ports.svd_residual_uz_add]
+inputs = { z_i8 = "scratch_splitk", z_sc_f32 = "scratch_splitk" }
+outputs = { y_q = "qkv_out", y_sc_ue8m7 = "qkv_out" }
+
+[role_ports.bmf_bitpack_x]
+inputs = { x_i8_u32 = "norm_act" }
+outputs = { x_bits_out = "scratch_splitk" }
+
+[role_ports.bmf_bmma_gemm]
+inputs = { x_bits = "scratch_splitk" }
+outputs = { y_int_out = "scratch_splitk" }
+
+[role_ports.bmf_epi_ue8m7]
+inputs = { y_int = "scratch_splitk", x_sc = "norm_act" }
+outputs = { y_q_out = "qkv_out", y_sc_ue8m7_out = "qkv_out" }
+
+[role_ports.norm_qk_rope_q]
+inputs = { q_in = "qkv_out", q_q_in = "qkv_out", q_scales_in = "qkv_out" }
+outputs = { q_q = "norm_act", q_scales_ue8m7 = "norm_act" }
+
+[role_ports.norm_qk_rope_kv]
+inputs = { k_in = "qkv_out", v_in = "qkv_out", k_q_in = "qkv_out", k_scales_in = "qkv_out", v_q_in = "qkv_out", v_scales_in = "qkv_out", slot_mapping = "slot_mapping", block_tables = "block_tables" }
+outputs = { kv_pages = "kv_pages", k_p0 = "kv_pages", k_p1 = "kv_pages", k_scales = "kv_pages", k_b1 = "kv_k_b1", v_p0 = "kv_pages", v_p1 = "kv_pages", v_scales = "kv_pages" }
+
+[role_ports.attn_prefill]
+inputs = { q_i8 = "norm_act", k_i8 = "norm_act", v_i8 = "norm_act" }
+outputs = { out_f32 = "attn_out", d_out_q = "attn_out", d_out_scales = "attn_out" }
+
+[role_ports.attn_prefill_dp4a]
+inputs = { q_i8 = "norm_act", q_scales = "norm_act", k_data = "kv_pages", k_lo = "kv_pages", k_scales = "kv_pages", v_data = "kv_pages", v_lo = "kv_pages", v_scales = "kv_pages" }
+outputs = { d_o = "attn_out" }
+
+[role_ports."$ffn_proj"]
+inputs = { x_u4 = "norm_act", scale_a = "norm_act", x_sum = "norm_act" }
+outputs = { d_out_i8 = "ffn_act", d_out_scales = "ffn_act", d_out_q = "ffn_act", d_c = "ffn_act" }
+
+[role_ports."$act_role"]
+inputs = { x_in = "qkv_out", w_or_up = "qkv_out" }
+outputs = { y_q_u32 = "ffn_act", y_scale = "ffn_act" }
+
+[role_ports.attn_decode]
+inputs = { q_q = "norm_act", q_scales = "norm_act", q_scales_ue8m7 = "norm_act", q_nope_i8 = "norm_act", q_rope_i8 = "norm_act", kv_pages = "kv_pages", block_tables = "block_tables", k_data = "kv_pages", k_lo = "kv_pages", k_scales = "kv_pages", v_data = "kv_pages", v_lo = "kv_pages", v_scales = "kv_pages", c_kv_i8 = "kv_pages", k_rope_i8 = "kv_pages" }
+outputs = { part_o = "scratch_splitkv", part_m = "scratch_splitkv", part_l = "scratch_splitkv", d_out = "attn_out", d_out_q = "attn_out", d_out_scales = "attn_out" }
+
+[role_ports.lm_head_screen]
+inputs = { x_q_u4 = "norm_act", x_scales = "norm_act" }
+outputs = { out_cta_val = "logits", out_cta_idx = "logits" }
+
+[role_ports.gpu_sample]
+inputs = { logits = "logits" }
+outputs = { out_token_ids = "sampled_tokens" }
+
+[role_ports.retrieve_2stage]
+inputs = { k_b1 = "kv_k_b1" }
+outputs = { out_page_ids = "block_tables", out_n_selected = "block_tables" }
+
+[role_ports."$attn_verify"]
+inputs = { q_nope_i8 = "norm_act", q_rope_i8 = "norm_act", kv_pages = "kv_pages", block_tables = "block_tables", k_data = "kv_pages", k_lo = "kv_pages", k_scales = "kv_pages", v_data = "kv_pages", v_lo = "kv_pages", v_scales = "kv_pages", c_kv_i8 = "kv_pages", k_rope_i8 = "kv_pages" }
+outputs = { d_out = "attn_out", out_f32 = "attn_out", d_out_q = "attn_out", d_out_scales = "attn_out", part_o_f32 = "scratch_splitkv" }
+
+[role_ports.spec_accept_reject]
+inputs = { d_m_ptr = "block_tables", d_kv_pos = "slot_mapping", d_n_accepted = "block_tables" }
+outputs = { out_token_ids = "sampled_tokens" }
+
+[role_ports.l2_graph_while]
+inputs = { d_m_ptr = "block_tables" }
+outputs = { d_ring_out = "l2_ring" }
+
+[role_ports.l2_gate_up_act]
+inputs = { x_q = "norm_act", x_scale = "norm_act" }
+outputs = { out_q = "ffn_act", out_scales = "ffn_act" }
+
+[role_ports.l2_down_resadd_norm]
+inputs = { x_q = "ffn_act", x_scale = "ffn_act", x_scales = "ffn_act", res_io = "hidden_res", res_q_io = "hidden_res", res_scales_io = "hidden_res" }
+outputs = { out_q = "norm_act", out_scale = "norm_act", res_io = "hidden_res", res_q_io = "hidden_res", res_scales_io = "hidden_res" }
+
+[role_ports."$moe_route"]
+inputs = { logits = "logits" }
+outputs = { out_ids = "moe_routing", out_weights = "moe_weights" }
+
+[role_ports.moe_router_last_cta]
+inputs = {}
+outputs = { d_top_ids = "moe_routing", d_top_weights = "moe_weights" }
+
+[role_ports.moe_gemm_res]
+inputs = { slot_experts = "moe_routing", route_weights = "moe_weights" }
+outputs = { out_slots = "attn_out" }
+
+[role_ports.moe_bucket_slots]
+inputs = { slot_experts = "moe_routing" }
+outputs = { d_expert_counts = "moe_expert_counts", d_expert_slots = "moe_expert_slots" }
+
+[role_ports.moe_gather_basis]
+inputs = { d_expert_counts = "moe_expert_counts", d_expert_slots = "moe_expert_slots" }
+outputs = { x_gather_u32 = "norm_act", scale_a_out = "norm_act", x_sum_out = "norm_act" }
+
+[role_ports.moe_scatter_weighted]
+inputs = { d_expert_counts = "moe_expert_counts", d_expert_slots = "moe_expert_slots", route_weights = "moe_weights" }
+outputs = { y_slots_raw = "attn_out", y_slots_scales = "attn_out" }
+
+[role_ports.engram_lookup_gate]
+inputs = { h_state = "frontier_hidden" }
+outputs = { out_h = "frontier_hidden" }
+
+[role_ports.dsa_indexer]
+inputs = {}
+outputs = { out_topk_idx = "dsa_topk_ids" }
+
+[role_ports.dsa_sparse_attn]
+inputs = { active_tok_ids = "dsa_topk_ids" }
+outputs = { out_y = "attn_out" }
+
+[role_ports.recur_kda_decode]
+inputs = {}
+outputs = { out_y = "attn_out" }
+
+[role_ports.gated_attn_sigmoid]
+inputs = { attn_out = "attn_out" }
+outputs = { y_out = "frontier_hidden", y_q_u32 = "norm_act", y_scales = "norm_act" }
+
+[role_ports.mhc_sinkhorn_mix]
+inputs = { f_out = "frontier_hidden" }
+outputs = { x_in_out = "frontier_hidden", x_next_out = "frontier_hidden" }
+
+[role_ports.attn_res_depth]
+inputs = {}
+outputs = { out_h = "frontier_hidden" }
+
+[role_ports.mtp_fuse_hidden_embed]
+inputs = { h_prev = "frontier_hidden" }
+outputs = { out_cat = "frontier_hidden", out_q_u32 = "norm_act", out_scales = "norm_act" }
+
+[role_ports.attn_prefill_bidir]
+inputs = { q_i8 = "norm_act", q_scales = "norm_act" }
+outputs = { out_f32 = "attn_out" }
+
+[role_ports.diffusion_unmask_step]
+inputs = { logits = "logits", token_ids = "diff_tokens" }
+outputs = { token_ids = "diff_tokens" }
+
+[role_ports."$recur"]
+inputs = { state_base = "recur_state", v_in = "recur_state", k_chunk = "recur_state", k_in = "recur_state" }
+outputs = { conv_state = "recur_state", state_s = "recur_state", u_out = "recur_state", out_y = "attn_out" }
+
+[role_ports."$vision"]
+inputs = { x_in = "vision_tokens", src_tokens = "vision_tokens", q_i8 = "norm_act" }
+outputs = { out_tokens = "vision_tokens", x_out = "vision_tokens", out_f32 = "vision_tokens", out_merged = "vision_tokens" }
+
+[role_ports."$train"]
+inputs = { g = "grad_buf", logits = "grad_buf" }
+outputs = { dlogits = "grad_buf", dk_ptr = "grad_buf", dv_ptr = "grad_buf", dq_out = "grad_buf", dk_out = "grad_buf", dv_out = "grad_buf", dx = "grad_buf", dx_out = "grad_buf", dgate = "grad_buf", dup = "grad_buf", d_embed = "grad_buf", c_f32 = "grad_buf", y_out = "grad_buf", part_sq = "grad_buf" }
+
+[role_ports."$ring"]
+inputs = { hdr = "ring_ctrl", d_fault_out = "ring_ctrl" }
+outputs = { hdr = "ring_ctrl", d_fault_out = "ring_ctrl" }
+
+[role_ports."$requant"]
+inputs = { src_ptr = "requant_raw", scratch_ptr = "requant_slab", stats_accum_ptr = "requant_stats", v_ptr = "requant_slab", v_scales_ptr = "requant_stats", h_ptr = "requant_slab", chol_ptr = "requant_slab", dxxt_ptr = "requant_stats", dst_ptr = "requant_raw" }
+outputs = { scratch_ptr = "requant_slab", stats_accum_ptr = "requant_stats", svd_v_ptr = "requant_slab", svd_v_scales_ptr = "requant_stats", u_ptr = "requant_slab", u_scales_ptr = "requant_stats", dst_ptr = "requant_raw", dst_sc_ptr = "requant_stats", d_stats = "requant_stats" }
+
+# Ordered step lists per core phase (`prefill`, `decode`, `verify`).
+[core_phases.prefill]
+items = [
+    ["embed_lookup", "embed_lookup"],
+    ["$norm", "$norm"],
+    ["$proj", "$proj"],
+    ["proj_nvfp4_qmma", "proj_nvfp4_qmma"],
+    ["proj_dp4a", "proj_dp4a"],
+    ["proj_splitk", "proj_splitk"],
+    ["proj_fp4_tcgen05", "proj_fp4_tcgen05"],
+    ["proj_fp4_omma", "proj_fp4_omma"],
+    ["ue8m7_to_row", "ue8m7_to_row"],
+    ["residual_bias_cast", "residual_bias_cast"],
+    ["proj_s8", "proj_s8"],
+    ["proj_s8_tiled", "proj_s8_tiled"],
+    ["$rung_isa", "$rung_isa"],
+    ["svd_residual_vx", "svd_residual_vx"],
+    ["svd_residual_uz_add", "svd_residual_uz_add"],
+    ["bmf_bitpack_x", "bmf_bitpack_x"],
+    ["bmf_bmma_gemm", "bmf_bmma_gemm"],
+    ["bmf_epi_ue8m7", "bmf_epi_ue8m7"],
+    ["norm_qk_rope_q", "norm_qk_rope_q"],
+    ["norm_qk_rope_kv", "norm_qk_rope_kv"],
+    ["attn_prefill", "attn_prefill"],
+    ["attn_prefill_dp4a", "attn_prefill_dp4a"],
+    ["proj_ffn_act", "$ffn_proj"],
+    ["proj_s4", "$ffn_proj"],
+    ["act_swiglu", "$act_role"],
+    ["act_silu", "$act_role"],
+]
+
+[core_phases.decode]
+items = [
+    ["embed_lookup", "embed_lookup"],
+    ["$norm", "$norm"],
+    ["residual_bias_cast", "residual_bias_cast"],
+    ["proj_s8", "proj_s8"],
+    ["$proj_decode", "$proj_decode"],
+    ["$proj", "$proj"],
+    ["proj_ffn_act", "$ffn_proj"],
+    ["act_swiglu", "$act_role"],
+    ["act_silu", "$act_role"],
+    ["norm_qk_rope_q", "norm_qk_rope_q"],
+    ["norm_qk_rope_kv", "norm_qk_rope_kv"],
+    ["ue8m7_to_row", "ue8m7_to_row"],
+    ["attn_decode", "attn_decode"],
+    ["lm_head_screen", "lm_head_screen"],
+    ["gpu_sample", "gpu_sample"],
+]
+
+[core_phases.verify]
+items = [
+    ["norm_qk_rope_kv", "norm_qk_rope_kv", "has_verify_consumer"],
+    ["retrieve_2stage", "retrieve_2stage"],
+    ["ue8m7_to_row", "ue8m7_to_row"],
+    ["attn_verify", "$attn_verify"],
+    ["attn_verify_imma", "$attn_verify"],
+    ["spec_accept_reject", "spec_accept_reject"],
+]
+
+# Domain-specific phases (emitted only when trigger roles are present in `roles_spec`).
+[[domain_phases]]
+name = "l2"
+trigger_roles = ["l2_graph_while", "l2_gate_up_act", "l2_down_resadd_norm"]
+items = [
+    ["l2_graph_while", "l2_graph_while"],
+    ["l2_gate_up_act", "l2_gate_up_act"],
+    ["l2_down_resadd_norm", "l2_down_resadd_norm"],
+]
+edges = [
+    ["gpu_sample", "out_token_ids", "l2_graph_while", "d_m_ptr", "sampled_tokens"],
+    ["spec_accept_reject", "d_n_accepted", "l2_graph_while", "d_m_ptr", "block_tables"],
+    ["retrieve_2stage", "out_n_selected", "l2_graph_while", "d_m_ptr", "block_tables"],
+    ["diffusion_unmask_step", "out_unmasked_count", "l2_graph_while", "d_m_ptr", "diff_tokens"],
+    ["l2_gate_up_act", "out_q", "l2_down_resadd_norm", "x_q", "ffn_act"],
+    ["l2_gate_up_act", "out_scales", "l2_down_resadd_norm", "x_scales", "ffn_act"],
+    ["l2_down_resadd_norm", "out_q", "l2_gate_up_act", "x_q", "norm_act"],
+    ["l2_down_resadd_norm", "out_scale", "l2_gate_up_act", "x_scale", "norm_act"],
+]
+
+[[domain_phases]]
+name = "moe"
+trigger_roles = [
+    "moe_route",
+    "moe_zero_expert_route",
+    "moe_router_last_cta",
+    "moe_gemm_res",
+    "moe_bucket_slots",
+    "moe_gather_basis",
+    "moe_scatter_weighted",
+]
+items = [
+    ["moe_route", "$moe_route"],
+    ["moe_zero_expert_route", "$moe_route"],
+    ["moe_router_last_cta", "moe_router_last_cta"],
+    ["moe_gemm_res", "moe_gemm_res"],
+    ["moe_bucket_slots", "moe_bucket_slots"],
+    ["moe_gather_basis", "moe_gather_basis"],
+    ["moe_scatter_weighted", "moe_scatter_weighted"],
+]
+edges = [
+    ["moe_route", "out_ids", "moe_gemm_res", "slot_experts", "moe_routing"],
+    ["moe_route", "out_weights", "moe_gemm_res", "route_weights", "moe_weights"],
+    ["moe_zero_expert_route", "out_ids", "moe_gemm_res", "slot_experts", "moe_routing"],
+    ["moe_zero_expert_route", "out_weights", "moe_gemm_res", "route_weights", "moe_weights"],
+    ["moe_router_last_cta", "d_top_ids", "moe_gemm_res", "slot_experts", "moe_routing"],
+    ["moe_router_last_cta", "d_top_weights", "moe_gemm_res", "route_weights", "moe_weights"],
+    ["moe_route", "out_ids", "moe_bucket_slots", "slot_experts", "moe_routing"],
+    ["moe_zero_expert_route", "out_ids", "moe_bucket_slots", "slot_experts", "moe_routing"],
+    ["moe_router_last_cta", "d_top_ids", "moe_bucket_slots", "slot_experts", "moe_routing"],
+    ["moe_bucket_slots", "d_expert_counts", "moe_gather_basis", "d_expert_counts", "moe_expert_counts"],
+    ["moe_bucket_slots", "d_expert_slots", "moe_gather_basis", "d_expert_slots", "moe_expert_slots"],
+    ["moe_bucket_slots", "d_expert_counts", "moe_scatter_weighted", "d_expert_counts", "moe_expert_counts"],
+    ["moe_bucket_slots", "d_expert_slots", "moe_scatter_weighted", "d_expert_slots", "moe_expert_slots"],
+    ["moe_route", "out_weights", "moe_scatter_weighted", "route_weights", "moe_weights"],
+    ["moe_zero_expert_route", "out_weights", "moe_scatter_weighted", "route_weights", "moe_weights"],
+    ["moe_router_last_cta", "d_top_weights", "moe_scatter_weighted", "route_weights", "moe_weights"],
+]
+
+[[domain_phases]]
+name = "frontier"
+trigger_roles = [
+    "dsa_indexer",
+    "dsa_sparse_attn",
+    "gated_attn_sigmoid",
+    "mhc_sinkhorn_mix",
+    "attn_res_depth",
+    "engram_lookup_gate",
+    "mtp_fuse_hidden_embed",
+    "recur_kda_decode",
+]
+items = [
+    ["engram_lookup_gate", "engram_lookup_gate"],
+    ["dsa_indexer", "dsa_indexer"],
+    ["dsa_sparse_attn", "dsa_sparse_attn"],
+    ["recur_kda_decode", "recur_kda_decode"],
+    ["gated_attn_sigmoid", "gated_attn_sigmoid"],
+    ["mhc_sinkhorn_mix", "mhc_sinkhorn_mix"],
+    ["attn_res_depth", "attn_res_depth"],
+    ["mtp_fuse_hidden_embed", "mtp_fuse_hidden_embed"],
+]
+edges = [
+    ["dsa_indexer", "out_topk_idx", "dsa_sparse_attn", "active_tok_ids", "dsa_topk_ids"],
+    ["dsa_sparse_attn", "out_y", "gated_attn_sigmoid", "attn_out", "attn_out"],
+    ["recur_kda_decode", "out_y", "gated_attn_sigmoid", "attn_out", "attn_out"],
+    ["engram_lookup_gate", "out_h", "mhc_sinkhorn_mix", "f_out", "frontier_hidden"],
+    ["attn_res_depth", "out_h", "mtp_fuse_hidden_embed", "h_prev", "frontier_hidden"],
+    ["mhc_sinkhorn_mix", "x_in_out", "mtp_fuse_hidden_embed", "h_prev", "frontier_hidden"],
+]
+
+[[domain_phases]]
+name = "diffusion"
+trigger_roles = ["attn_prefill_bidir", "diffusion_unmask_step"]
+items = [
+    ["attn_prefill_bidir", "attn_prefill_bidir"],
+    ["diffusion_unmask_step", "diffusion_unmask_step"],
+]
+edges = [
+    ["norm_quant", "y_q_u32", "attn_prefill_bidir", "q_i8", "norm_act"],
+    ["norm_quant", "y_scale", "attn_prefill_bidir", "q_scales", "norm_act"],
+    ["lm_head_screen", "out_cta_val", "diffusion_unmask_step", "logits", "logits"],
+]
+
+[[domain_phases]]
+name = "recur"
+trigger_roles = ["recur_conv1d_silu", "recur_decode", "recur_wy_chunk", "recur_rollback", "recur_mamba2_ssd"]
+items = [
+    ["recur_conv1d_silu", "$recur"],
+    ["recur_wy_chunk", "$recur"],
+    ["recur_decode", "$recur"],
+    ["recur_rollback", "$recur"],
+    ["recur_mamba2_ssd", "$recur"],
+]
+edges = [
+    ["recur_conv1d_silu", "conv_state", "recur_wy_chunk", "k_chunk", "recur_state"],
+    ["recur_conv1d_silu", "conv_state", "recur_decode", "k_in", "recur_state"],
+    ["recur_wy_chunk", "u_out", "recur_decode", "v_in", "recur_state"],
+    ["recur_decode", "state_s", "recur_rollback", "state_base", "recur_state"],
+    ["recur_mamba2_ssd", "y_out", "residual_bias_cast", "x_in", "attn_out"],
+    ["recur_mamba2_ssd", "y_out", "$active_norm", "x_in", "attn_out"],
+    ["recur_kda_decode", "out_y", "residual_bias_cast", "x_in", "attn_out"],
+    ["recur_kda_decode", "out_y", "$active_norm", "x_in", "attn_out"],
+]
+
+[[domain_phases]]
+name = "vision"
+trigger_roles = ["vision_patch_embed", "vision_mrope_2d", "vision_flash_bidir", "vision_spatial_merge"]
+items = [
+    ["vision_patch_embed", "$vision"],
+    ["vision_layernorm", "$vision"],
+    ["vision_mrope_2d", "$vision"],
+    ["vision_flash_bidir", "$vision"],
+    ["vision_spatial_merge", "$vision"],
+]
+edges = [
+    ["vision_patch_embed", "out_tokens", "vision_mrope_2d", "x_in", "vision_tokens"],
+    ["vision_mrope_2d", "x_out", "vision_spatial_merge", "src_tokens", "vision_tokens"],
+    ["vision_layernorm", "y_q_u32", "vision_flash_bidir", "q_i8", "norm_act"],
+    ["vision_layernorm", "y_scale", "vision_flash_bidir", "q_scales", "norm_act"],
+    ["vision_flash_bidir", "out_f32", "vision_spatial_merge", "src_tokens", "vision_tokens"],
+]
+
+[[domain_phases]]
+name = "train"
+trigger_prefix = "train_"
+items_from_selector = ["train_step_order", "$train"]
+edges = [
+    ["train_ce_bwd", "dlogits", "train_grad_norm_clip", "g", "grad_buf"],
+    ["train_flash_attn_bwd", "dk_ptr", "train_grad_norm_clip", "g", "grad_buf"],
+    ["train_flash_attn_bwd", "dv_ptr", "train_grad_norm_clip", "g", "grad_buf"],
+    ["train_gdn_bwd", "dq_out", "train_grad_norm_clip", "g", "grad_buf"],
+    ["train_gdn_bwd", "dk_out", "train_grad_norm_clip", "g", "grad_buf"],
+    ["train_gdn_bwd", "dv_out", "train_grad_norm_clip", "g", "grad_buf"],
+    ["train_rmsnorm_bwd", "dx", "train_grad_norm_clip", "g", "grad_buf"],
+    ["train_act_bwd", "dgate", "train_grad_norm_clip", "g", "grad_buf"],
+    ["train_act_bwd", "dup", "train_grad_norm_clip", "g", "grad_buf"],
+    ["train_rope_bwd", "dx", "train_grad_norm_clip", "g", "grad_buf"],
+    ["train_conv1d_bwd", "dx", "train_grad_norm_clip", "g", "grad_buf"],
+    ["train_trit5_bwd_dx", "dx_out", "train_grad_norm_clip", "g", "grad_buf"],
+    ["train_embed_bwd", "d_embed", "train_grad_norm_clip", "g", "grad_buf"],
+    ["train_ozaki3_gemm", "c_f32", "train_ce_bwd", "logits", "grad_buf"],
+    ["train_fp8_bwd", "c_f32", "train_ce_bwd", "logits", "grad_buf"],
+    ["train_lora_fused", "y_out", "train_ce_bwd", "logits", "grad_buf"],
+    ["train_ce_bwd", "dlogits", "train_opt_8bit", "g", "grad_buf"],
+    ["train_ce_bwd", "dlogits", "train_opt_fp32", "g", "grad_buf"],
+    ["train_ce_bwd", "dlogits", "train_opt_q7_24", "g", "grad_buf"],
+    ["train_ozaki3_gemm", "tile_slices_out", "train_crt_gemm", "a_i32", "grad_buf"],
+    ["train_crt_gemm", "c_i32", "train_trit5_bwd_dx", "dy_isum", "grad_buf"],
+]
+
+[[domain_phases]]
+name = "ring"
+trigger_roles = ["ring_poll_ctrl", "ring_commit_ctrl", "moe_vram_ring_stream"]
+items = [
+    ["ring_poll_ctrl", "$ring"],
+    ["moe_vram_ring_stream", "$ring"],
+    ["ring_commit_ctrl", "$ring"],
+]
+edges = [
+    ["ring_poll_ctrl", "hdr", "ring_commit_ctrl", "hdr", "ring_ctrl"],
+    ["ring_poll_ctrl", "d_fault_out", "moe_vram_ring_stream", "d_fault_out", "ring_ctrl"],
+]
+
+[[domain_phases]]
+name = "requant"
+trigger_selector = "requant_step_order"
+items_from_selector = ["requant_step_order", "$requant"]
+edges = [
+    ["dequant_tile", "scratch_ptr", "basis_xform", "scratch_ptr", "requant_slab"],
+    ["basis_xform", "scratch_ptr", "svd_subtract_slab", "scratch_ptr", "requant_slab"],
+    ["svd_subtract_slab", "scratch_ptr", "block_ldlq", "scratch_ptr", "requant_slab"],
+    ["block_ldlq", "scratch_ptr", "quant_encode", "scratch_ptr", "requant_slab"],
+    ["block_ldlq", "scratch_ptr", "trellis_dp", "scratch_ptr", "requant_slab"],
+    ["svd_sketch_slab", "stats_accum_ptr", "svd_finalize_v", "stats_accum_ptr", "requant_stats"],
+    ["svd_finalize_v", "svd_v_ptr", "svd_subtract_slab", "v_ptr", "requant_slab"],
+    ["svd_finalize_v", "svd_v_scales_ptr", "svd_subtract_slab", "v_scales_ptr", "requant_stats"],
+    ["quant_stats_pass1_amax", "stats_accum_ptr", "requant_finalize_stats", "stats_accum_ptr", "requant_stats"],
+    ["requant_finalize_stats", "dst_sc_ptr", "block_ldlq", "dxxt_ptr", "requant_stats"],
+    ["quant_encode", "dst_ptr", "requant_stats_slab", "dst_ptr", "requant_raw"],
+    ["trellis_dp", "dst_ptr", "requant_stats_slab", "dst_ptr", "requant_raw"],
+    ["repack", "dst_ptr", "requant_stats_slab", "dst_ptr", "requant_raw"],
+    ["repack", "dst_ptr", "dequant_tile", "src_ptr", "requant_raw"],
+]
+
+# Declarative core-phase edge rules evaluated across `$norm`, `$proj`, `$proj_decode`, `$rung_isa`, etc.
+[core_edges]
+norm_to_proj_fp8 = [["y_e4m3_u32", "x_e4m3_u32"], ["y_scale", "scale_a"]]
+norm_to_proj_int = [["y_q_u32", "x_u4"], ["y_q_u32", "x_i8"], ["y_scale", "scale_a"], ["y_sum", "x_sum"]]
+norm_to_proj_decode = [
+    ["y_q_u32", "x_q_u4"],
+    ["y_q_u32", "x_u32"],
+    ["y_q_u32", "x_i8"],
+    ["y_scale", "x_scale_row"],
+    ["y_scale", "x_scales"],
+    ["y_scale", "scale_a"],
+    ["y_sum", "x_sum"],
+]
+norm_to_rung_isa = [
+    ["y_q_u32", "x_i8"],
+    ["y_q_u32", "x_in"],
+    ["y_q_u32", "a_fp4"],
+    ["y_q_u32", "a_bits"],
+    ["y_scale", "scale_a"],
+]
+rbc_to_proj_decode = [
+    ["y_q_u32", "x_i8", "norm_act"],
+    ["y_scales", "x_scales_u16", "norm_act"],
+    ["y_q_u32", "res_q_in", "hidden_res"],
+    ["y_scales", "res_scales_in", "hidden_res"],
+]
+ue8m7_to_proj = [["y_q_u32", "x_u4"], ["y_q_u32", "x_i8"], ["y_scale", "scale_a"], ["y_sum", "x_sum"]]
+ue8m7_to_proj_decode = [["y_q_u32", "x_q_u4"], ["y_scale", "x_scale_row"]]
+ue8m7_to_proj_s8 = [["y_q_u32", "x_i8"], ["y_scale", "scale_a"]]
+non_fp8_norm_fanout = [
+    { modes = ["prefill"], to = "proj_dp4a", pairs = [["y_q_u32", "x_i8"], ["y_scale", "scale_a"]] },
+    { modes = ["prefill"], to = "proj_splitk", pairs = [["y_q_u32", "x_u4"], ["y_scale", "scale_a"], ["y_sum", "x_sum"]] },
+    { modes = ["prefill", "decode"], to = "proj_ffn_act", pairs = [["y_q_u32", "x_u4"], ["y_scale", "scale_a"], ["y_sum", "x_sum"]] },
+    { modes = ["prefill"], to = "proj_s4", pairs = [["y_q_u32", "x_u4"], ["y_scale", "scale_a"]] },
+    { modes = ["prefill", "decode"], to = "proj_s8", pairs = [["y_q_u32", "x_i8"], ["y_scale", "scale_a"]] },
+    { modes = ["prefill"], to = "svd_residual_vx", pairs = [["y_q_u32", "x_i8"], ["y_scale", "x_scales_ptr"]] },
+    { modes = ["prefill"], to = "bmf_bitpack_x", pairs = [["y_q_u32", "x_i8_u32"]] },
+    { modes = ["decode"], to = "lm_head_screen", pairs = [["y_q_u32", "x_q_u4"], ["y_scale", "x_scales"]] },
+]
+static_core_edges = [
+    ["prefill", "svd_residual_vx", "z_i8", "svd_residual_uz_add", "z_i8", "scratch_splitk"],
+    ["prefill", "svd_residual_vx", "z_sc_f32", "svd_residual_uz_add", "z_sc_f32", "scratch_splitk"],
+    ["prefill", "bmf_bitpack_x", "x_bits_out", "bmf_bmma_gemm", "x_bits", "scratch_splitk"],
+    ["prefill", "bmf_bmma_gemm", "y_int_out", "bmf_epi_ue8m7", "y_int", "scratch_splitk"],
+    ["decode", "lm_head_screen", "out_cta_val", "gpu_sample", "logits", "logits"],
+    ["decode", "gpu_sample", "out_token_ids", "embed_lookup", "token_ids", "sampled_tokens"],
+    ["prefill", "proj_splitk", "d_part", "residual_bias_cast", "x_in", "scratch_splitk"],
+    ["decode", "norm_qk_rope_q", "q_q", "attn_decode", "q_q", "norm_act"],
+    ["decode", "norm_qk_rope_q", "q_scales_ue8m7", "attn_decode", "q_scales_ue8m7", "norm_act"],
+    ["prefill", "residual_bias_cast", "y_q_u32", "proj", "res_q_in", "hidden_res"],
+    ["prefill", "residual_bias_cast", "y_scales", "proj", "res_scales_in", "hidden_res"],
+    ["decode", "residual_bias_cast", "y_q_u32", "proj", "res_q_in", "hidden_res"],
+    ["decode", "residual_bias_cast", "y_scales", "proj", "res_scales_in", "hidden_res"],
+    ["decode", "proj", "d_out_q", "attn_decode", "c_kv_i8", "qkv_out"],
+    ["verify", "proj", "d_out_q", "attn_verify", "c_kv_i8", "qkv_out"],
+    ["verify", "norm_qk_rope_kv", "k_b1", "retrieve_2stage", "k_b1", "kv_k_b1"],
+    ["verify", "retrieve_2stage", "out_page_ids", "attn_verify", "block_tables", "block_tables"],
+    ["verify", "retrieve_2stage", "out_page_ids", "attn_verify_imma", "block_tables", "block_tables"],
+    ["verify", "retrieve_2stage", "out_n_selected", "spec_accept_reject", "d_n_accepted", "block_tables"],
+    ["decode", "attn_decode", "d_out_q", "proj_decode", "res_q_in", "attn_out"],
+    ["decode", "attn_decode", "d_out_scales", "proj_decode", "res_scales_in", "attn_out"],
+    ["prefill", "attn_prefill", "d_out_q", "proj", "res_q_in", "attn_out"],
+    ["prefill", "attn_prefill", "d_out_scales", "proj", "res_scales_in", "attn_out"],
+]

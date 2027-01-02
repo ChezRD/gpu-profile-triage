@@ -1,29 +1,42 @@
 # Self-contained patched Faial static DRF / BC / UA / Sync analyzer with comprehensive CUDA 12.x/13.x shims.
-# Stage 1 builds patched umb-svl/faial (MIT) at pinned commit with:
+# Stage 1 builds chezrd/faial (`gpu-profile-triage` branch, MIT) at pinned commit with:
 #   - Hardware sub-warp 8B/16B (uint2/uint4) SMEM bank-conflict simulation (half/quarter-warps)
 #   - Concrete bitwise (&, ^, |, <<, >>) + uniform-bound-split loop-range solving (with Z3 Bv64 fallback)
-#   - Native --ignore-warp-ops, --opaque-calls, --cu-to-json in faial-cost
+#   - Native --ignore-warp-ops, --opaque-calls, --cu-to-json in faial-cost + per-access BC/UA attribution
 #   - Opt-in --allow-ro-indirect-ptrs (read-only descriptor tables like MoE experts[], still rejecting writes/atomics)
 #   - D_lang.lower_switch support for return/continue/goto + sequential fall-through
-#   - For.Infer reversed subtraction guards (N - m, upstream issue #64)
-#   - faial-sync (barrier divergence) & faial-nbd (named barrier divergence) binaries
+#   - For.Infer reversed subtraction guards (N - m, upstream issue #64) + inline PTX ldmatrix/stmatrix/cp.async
+#   - Small constant #pragma unroll loop unrolling (<= 8 iters) + faial-subgroup DRF soundness fixes
+#   - Protocol-level CUDA WarpDRF (--subgroup-size N) with constant partial masks & PTX shuffle src checking
+#   - Block-stride loop normalization in rel_cost (exact UA/BC on tid-initialized uniform-stride loops)
+#   - Exact scalar reference/pointer out-param value propagation across Seq/If in Scoped.Code.assign_locals
+#   - Lazy specialization of small constant warp-uniform & block-stride loops in rel_cost + monotone UA clamp bound
+#   - log2 exit values for halving/doubling loops + value-preserving If merge in Scoped.Code.fix_assigns & assign_locals
+#   - faial-sync (barrier divergence with --ignore-warp-ops/--opaque-calls/--allow-ro-indirect-ptrs) & faial-nbd binaries
+#   - Pointer-as-scalar CTA-uniform globals (0017), hoisted guarded ReadResult + nested NIf collapse (0018),
+#     by-value POD struct returns/copies (0014), and native 1-return __cvta_* wrapper unwrapping (0010)
+#   - rel_cost/bc concrete fast-path, lazy memoized per-kernel Z3 oracle with timeout cap, and QF_UFBV for Bv64 paths
+#   - Encode_assigns CTA-uniform Skolem NCall havoc + const_params/dim folding + QF_UFBV auto-select on @unif_* proofs
+#   - rel_cost/ua algebraic 2D symbolic-stride row-group simulator + 200ms Z3 fallback + integer min/max lowering
+#   - rel_cost Vectorized.restrict_evaluable sound partial conjunctive divergence (keeps lane guards under symbolic loop guards)
+#   - rel_cost Config.is_warp_uniform_tid_div (tid_x>>k/tid_x/d), clamped 2D UA, and bounded/memoized Z3 UA fallback
+#   - D_to_imp left-to-right Seq/DeclStmt order, multi-arm ptr_env, recursive addr_aligned_to cvta bitops, and Return_elim @struct_return
+#   - Protocols/Gen_z3 native IntGen bitwise/swizzle/align-down/bounded-shift solver + Exp bitwise algebra + BC/UA XOR invariance + native C++17 if constexpr pruning
+#   - Drf/Wellformed sound trailing-barrier last-iteration loop peeling, enclosing-context Z3 nonempty proof, and disjoint read-only access filtering
 FROM registry.gitlab.com/umb-svl/faial/faial:ci AS faial-builder
 
 USER faial
 WORKDIR /tmp/faial-build
 
-ARG FAIAL_UPSTREAM_COMMIT=c42ec65386801b19642cb32e8c8bda9c2268e2ba
-COPY --chown=faial:faial faial_patches/ /tmp/faial-build/patches/
+ARG FAIAL_UPSTREAM_REPO=https://gitlab.com/chezrd/faial.git
+ARG FAIAL_UPSTREAM_COMMIT=e8c4adaffd20f9c8975d48e5fccf97024fb1d261
 
 RUN set -eu && \
     git init /tmp/faial-build/src && \
     cd /tmp/faial-build/src && \
-    git remote add origin https://gitlab.com/umb-svl/faial.git && \
+    git remote add origin "${FAIAL_UPSTREAM_REPO}" && \
     git fetch --depth 1 origin "${FAIAL_UPSTREAM_COMMIT}" && \
     git checkout FETCH_HEAD && \
-    for p in /tmp/faial-build/patches/*.patch; do \
-      if [ -f "$p" ]; then echo "Applying $p" && git apply "$p" || exit 1; fi; \
-    done && \
     opam exec -- dune build --release \
       rel_cost/bin/cost.exe \
       drf/bin/main.exe \
@@ -31,7 +44,7 @@ RUN set -eu && \
       barrier_div/bin/check.exe \
       named_barrier_div/bin/check.exe \
       inference/bin/c_ast.exe && \
-    opam exec -- dune runtest rel_cost inference imp && \
+    opam exec -- dune runtest protocols barrier_div rel_cost inference imp drf && \
     mkdir -p /tmp/faial-build/dist/bin /tmp/faial-build/dist/lib && \
     cp _build/default/drf/bin/main.exe /tmp/faial-build/dist/bin/faial-drf && \
     cp _build/default/rel_cost/bin/cost.exe /tmp/faial-build/dist/bin/faial-cost && \
@@ -112,6 +125,71 @@ printf '\ntypedef __nv_bfloat16 __bfloat16;\ntypedef __nv_bfloat162 __bfloat162;
 # Provide inline body for __ldg so faial-drf tracks real memory reads on __ldg(ptr)
 sed -i 's/^template <typename T> __device__ T __ldg(const T \*ptr);$/template <typename T> __device__ __forceinline__ T __ldg(const T *ptr) { return *ptr; }/' \
   /opt/faial/share/c-to-json/include/cuda_runtime.h
+# Complete missing C99/C11 limit macros in upstream faial-tools stdint.h and empty limits.h
+cat <<'EOF' >> /opt/faial/share/c-to-json/include/stdint.h
+#ifndef INTPTR_MIN
+#define INTPTR_MIN  (-9223372036854775807L - 1)
+#endif
+#ifndef INTPTR_MAX
+#define INTPTR_MAX  9223372036854775807L
+#endif
+#ifndef UINTPTR_MAX
+#define UINTPTR_MAX 18446744073709551615UL
+#endif
+#ifndef INTMAX_MIN
+#define INTMAX_MIN  (-9223372036854775807L - 1)
+#endif
+#ifndef INTMAX_MAX
+#define INTMAX_MAX  9223372036854775807L
+#endif
+#ifndef UINTMAX_MAX
+#define UINTMAX_MAX 18446744073709551615UL
+#endif
+#ifndef PTRDIFF_MIN
+#define PTRDIFF_MIN (-9223372036854775807L - 1)
+#endif
+#ifndef PTRDIFF_MAX
+#define PTRDIFF_MAX 9223372036854775807L
+#endif
+#ifndef SIG_ATOMIC_MIN
+#define SIG_ATOMIC_MIN (-2147483647 - 1)
+#endif
+#ifndef SIG_ATOMIC_MAX
+#define SIG_ATOMIC_MAX 2147483647
+#endif
+#ifndef WCHAR_MIN
+#define WCHAR_MIN (-2147483647 - 1)
+#endif
+#ifndef WCHAR_MAX
+#define WCHAR_MAX 2147483647
+#endif
+#ifndef WINT_MIN
+#define WINT_MIN 0U
+#endif
+#ifndef WINT_MAX
+#define WINT_MAX 4294967295U
+#endif
+EOF
+if [ ! -s /opt/faial/share/c-to-json/include/limits.h ]; then
+  cp /opt/faial/share/c-to-json/include/climits /opt/faial/share/c-to-json/include/limits.h
+fi
+if [ "$(wc -c < /opt/faial/share/c-to-json/include/stddef.h)" -le 1 ]; then
+  cat <<'EOF' > /opt/faial/share/c-to-json/include/stddef.h
+#ifndef _FAIAL_STDDEF_H_SHIM
+#define _FAIAL_STDDEF_H_SHIM
+#ifndef offsetof
+#define offsetof(type, member) __builtin_offsetof(type, member)
+#endif
+#ifndef NULL
+#ifdef __cplusplus
+#define NULL nullptr
+#else
+#define NULL ((void*)0)
+#endif
+#endif
+#endif
+EOF
+fi
 
 # Build-time smoke test verifying shims and patched Faial binaries (subwarp 16B BC, bitwise loop range,
 # native faial-cost --ignore-warp-ops, and --allow-ro-indirect-ptrs on descriptor tables).
@@ -121,11 +199,18 @@ cat <<'EOF' > /tmp/faial_shim_smoke.cu
 #include <cuda_fp8.h>
 #include <cuda_pipeline.h>
 #include <cuda/atomic>
-#include <stdint.h>
+#include <cstdint>
+#include <limits.h>
+#include <stddef.h>
+
+static_assert(UINTPTR_MAX == SIZE_MAX, "UINTPTR_MAX missing or mismatched");
+static_assert(INTPTR_MAX == INTMAX_MAX && PTRDIFF_MAX == INT64_MAX, "stdint limits incomplete");
+static_assert(INT_MAX == 2147483647, "limits.h missing INT_MAX");
 
 struct ExpertDesc {
   const int8_t* W_ptr;
 };
+static_assert(offsetof(ExpertDesc, W_ptr) == 0, "stddef.h missing offsetof");
 
 __global__ void k_shim_smoke(
     const uint4* g_in, const ExpertDesc* experts, const int* pos_ptr,
@@ -143,6 +228,11 @@ __global__ void k_shim_smoke(
     acc += (int)w[t];
   }
   uint4 v = sm[row * 12 + col];
+  #pragma unroll
+  for (int sb_i = 0; sb_i < 2; ++sb_i) {
+    uint4 u = sm[((row ^ sb_i) & 15) * 12 + ((col ^ sb_i) & 7)];
+    v.x ^= u.x;
+  }
   acc = __dp4a((int)v.x, (int)v.y, acc);
   int mx = __reduce_max_sync(0xFFFFFFFFu, acc);
   g_fp8[tid].__x = __nv_cvt_float_to_fp8((float)mx, __NV_SATFINITE, __NV_E4M3);
@@ -151,6 +241,7 @@ __global__ void k_shim_smoke(
 EOF
 
 /usr/local/bin/faial-drf -b 128 --ignore-warp-ops --opaque-calls=skip-without-arrays --allow-ro-indirect-ptrs --assume-delin /tmp/faial_shim_smoke.cu
+/usr/local/bin/faial-drf --subgroup-size 32 -b 128 --opaque-calls=skip-without-arrays --allow-ro-indirect-ptrs --assume-delin /tmp/faial_shim_smoke.cu
 BC_OUT=$(/usr/local/bin/faial-cost --metric bc --bc-delin -b 128 --ignore-warp-ops --opaque-calls=skip-without-arrays --allow-ro-indirect-ptrs --only-cost /tmp/faial_shim_smoke.cu)
 test "$BC_OUT" = "0" || { echo "Expected 0 BC for stride-12 uint4 SMEM, got: $BC_OUT" >&2; exit 1; }
 /usr/local/bin/faial-cost --metric ua -b 128 --ignore-warp-ops --opaque-calls=skip-without-arrays --allow-ro-indirect-ptrs --json /tmp/faial_shim_smoke.cu >/dev/null
