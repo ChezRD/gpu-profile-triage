@@ -71,3 +71,9 @@ id = "rewrite_local_ptr_qual"
 pattern = "\\b__local\\b"
 replacement = ""
 multiline = false
+
+[[preprocess_rules]]
+id = "rewrite_opencl_vec_literal"
+pattern = "\\(\\s*(char[248]|uchar[248]|short[248]|ushort[248]|int[248]|uint[248]|long2|ulong2|float(?:2|4|8|16)|half[248])\\s*\\)\\s*\\("
+replacement = "_ocl_mk_\\1("
+multiline = false
