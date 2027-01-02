@@ -87,9 +87,9 @@ _HOST_POLL_CALLEES = frozenset({
 _SMEM_CAST_TARGET_RE = re.compile(r"^(?:sm[A-Za-z0-9_]*|sx|s_[A-Za-z0-9_]+|sh_[A-Za-z0-9_]+|shared[A-Za-z0-9_]*)$")
 _SMEM_WARP_REDUCE_NAME_RE = re.compile(
     r"^(?:sm|s)_(?:red|reduce|warp|bv|best|amax|max|min|sum|ss|am)(?:$|_|\d)",
-    re.I,
+    re.IGNORECASE,
 )
-_BITCAST_VAR_NAME_RE = re.compile(r"(?:f32_?bits|fp32_?bits|float_?bits)", re.I)
+_BITCAST_VAR_NAME_RE = re.compile(r"(?:f32_?bits|fp32_?bits|float_?bits)", re.IGNORECASE)
 _MAKE_VEC_RE = re.compile(r"^make_(?:int|uint)[24]$")
 
 _OZAKI_ALLOWED_REASONS = frozenset({"tri_solve", "ozaki_accum", "wy_recurrence"})
@@ -97,7 +97,7 @@ _OZAKI_BOUNDARY_TAG_RE = re.compile(r"//[^\n]*\bOZAKI_FP32_BOUNDARY\b")
 _FP32_BOUNDARY_ALLOWED_REASONS = frozenset({"residual_fp32", "split_partial", "atomic_accum", "training_state", "host_boundary"})
 _FP64_BOUNDARY_ALLOWED_REASONS = frozenset({"atomic_accum", "host_boundary"})
 _FP32_BOUNDARY_TAG_RE = re.compile(r"//[^\n]*\b(?<!OZAKI_)FP32_BOUNDARY\b")
-_OZAKI_PLACEHOLDER_PROOF_RE = re.compile(r"\b(?:todo|tbd|fixme|placeholder|wip)\b", re.I)
+_OZAKI_PLACEHOLDER_PROOF_RE = re.compile(r"\b(?:todo|tbd|fixme|placeholder|wip)\b", re.IGNORECASE)
 _SMEM_BYTE_WIDE_TAG_RE = re.compile(r"\bSMEM_BYTE_WIDE_OK\b")
 _SMEM_BYTE_WIDE_ALLOWED_REASONS = frozenset({
     "ablation_regression",
@@ -110,7 +110,7 @@ _READONLY_SCALE_NAME_RE = re.compile(
     r"(?:^d_|_)(?:scale|scales|inv_scale|sign|signs|norm_w|rms_w|weight_s|alpha|beta|a_log|dt_bias|"
     r"rope_cos|rope_sin|freqs|sin_tab|cos_tab|s_inv|"
     r"part_ml|partial|partials|split_?k|split_?kv|lse|loss|grad_norm|lr|atomic|acc_f32|router_w|router_prob|gate_w)(?:$|_|\d)",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -265,19 +265,15 @@ def _is_memory_write_lhs(lhs_toks: list[Tok]) -> bool:
     if not lhs_toks:
         return False
     # `*reinterpret_cast<...>(...)`, `*(out + i)`, or `*ptr` dereference write
-    if lhs_toks[0].kind == "OP" and lhs_toks[0].text == "*":
-        if len(lhs_toks) >= 2 and (
-            lhs_toks[1].kind == "ID"
-            or (lhs_toks[1].kind == "OP" and lhs_toks[1].text == "(")
-        ):
-            return True
-    # `arr[...]`, `obj.arr[...]`, or `((int32_t*)out)[...]`
     if (
-        lhs_toks[0].kind == "ID"
-        or (lhs_toks[0].kind == "OP" and lhs_toks[0].text == "(")
-    ) and any(t.kind == "OP" and t.text == "[" for t in lhs_toks):
+        lhs_toks[0].kind == "OP"
+        and lhs_toks[0].text == "*"
+        and len(lhs_toks) >= 2
+        and (lhs_toks[1].kind == "ID" or (lhs_toks[1].kind == "OP" and lhs_toks[1].text == "("))
+    ):
         return True
-    return False
+    # `arr[...]`, `obj.arr[...]`, or `((int32_t*)out)[...]`
+    return bool((lhs_toks[0].kind == "ID" or (lhs_toks[0].kind == "OP" and lhs_toks[0].text == "(")) and any(t.kind == "OP" and t.text == "[" for t in lhs_toks))
 
 
 def _unwrap_single_num(toks: list[Tok], start: int) -> Tok | None:
@@ -333,9 +329,7 @@ def _is_bit_trick_tail(toks: list[Tok], after_idx: int) -> bool:
         except ValueError:
             pass
         return True
-    if t.kind == "OP" and t.text == "-" and nxt_num is not None and nxt_num.text.lower().startswith("0x4b"):
-        return True
-    return False
+    return bool(t.kind == "OP" and t.text == "-" and nxt_num is not None and nxt_num.text.lower().startswith("0x4b"))
 
 
 def _rhs_has_raw_float_bitcast_smuggle(rhs_toks: list[Tok], smuggled_vars: set[str] | None = None) -> bool:
@@ -409,9 +403,7 @@ def _rhs_has_raw_float_bitcast_smuggle(rhs_toks: list[Tok], smuggled_vars: set[s
         first = rhs_toks[start]
         # Direct reference to a tracked local smuggled variable (`const uint32_t tmp = __float_as_uint(x);` or `tmp ^ 0`)
         if first.kind == "ID" and first.text in smug:
-            if start + 1 == end or not _is_bit_trick_tail(rhs_toks[:end], start + 1):
-                return True
-            return False
+            return bool(start + 1 == end or not _is_bit_trick_tail(rhs_toks[:end], start + 1))
         # Direct `__float_as_int(...)` / `__float_as_uint(...)`
         if (
             first.kind == "ID"
@@ -421,9 +413,7 @@ def _rhs_has_raw_float_bitcast_smuggle(rhs_toks: list[Tok], smuggled_vars: set[s
             and rhs_toks[start + 1].text == "("
         ):
             close_p = _find_matching(rhs_toks, start + 1, "(", ")")
-            if close_p < end and not _is_bit_trick_tail(rhs_toks[:end], close_p + 1):
-                return True
-            return False
+            return bool(close_p < end and not _is_bit_trick_tail(rhs_toks[:end], close_p + 1))
 
         # `static_cast<T>(expr)`
         if (
@@ -854,9 +844,12 @@ def scan_fp_ast(
         all_smuggled = {nm for sc in smuggled_var_scopes for nm in sc}
         if not _is_memory_write_lhs(a.lhs_tokens):
             # Track scalar local reassignment `tmp = __float_as_uint(x);`
-            if len(a.lhs_tokens) == 1 and a.lhs_tokens[0].kind == "ID":
-                if _rhs_has_raw_float_bitcast_smuggle(a.rhs_tokens, all_smuggled):
-                    smuggled_var_scopes[-1].add(a.lhs_tokens[0].text)
+            if (
+                len(a.lhs_tokens) == 1
+                and a.lhs_tokens[0].kind == "ID"
+                and _rhs_has_raw_float_bitcast_smuggle(a.rhs_tokens, all_smuggled)
+            ):
+                smuggled_var_scopes[-1].add(a.lhs_tokens[0].text)
             return
         if not _rhs_has_raw_float_bitcast_smuggle(a.rhs_tokens, all_smuggled):
             return

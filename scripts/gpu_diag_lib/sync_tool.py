@@ -8,12 +8,12 @@ helpers, early returns, and thread-dependent loops.
 """
 from __future__ import annotations
 
-from collections import deque
 import os
 import re
 import shutil
 import tempfile
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +51,147 @@ _WARP_COLL_FULLMASK_IR_RE = re.compile(
     r"@llvm\.nvvm\.(?:shfl\.sync\.[A-Za-z0-9_.]+|vote\.[A-Za-z0-9_.]+|bar\.warp\.sync|redux\.sync\.[A-Za-z0-9_.]+)"
     r"\s*\([^)]*i32\s+(?:noundef\s+)?-1\b"
 )
+_WARP_COLL_ANY_IR_RE = re.compile(
+    r"@llvm\.nvvm\.(shfl\.sync\.[A-Za-z0-9_.]+|vote\.[A-Za-z0-9_.]+|bar\.warp\.sync|redux\.sync\.[A-Za-z0-9_.]+)"
+    r"\s*\(([^)]*)\)"
+)
+_NAMED_BAR_PTX_RE = re.compile(
+    r'asm\b[^"\n]*"[^"\n]*\b(?:bar|barrier)(?:\.cta)?\.(sync|arrive)(?:\.aligned)?\s+([1-9]|1[0-5])\b(?:\s*,\s*(\d+))?'
+)
+_NAMED_BAR_NVVM_RE = re.compile(
+    r"@llvm\.nvvm\.bar(?:rier)?(?:\.cta)?\.(sync|arrive)(?:\.aligned)?\s*\(\s*i32\s+(?:noundef\s+)?([1-9]|1[0-5])\b(?:\s*,\s*i32\s+(?:noundef\s+)?(\d+))?"
+)
+_FULL_WARP_MASK = 0xFFFFFFFF
+_NAMED_BAR_SOURCE_RE = re.compile(r"\b(?:bar|barrier)(?:\.cta)?\.(?:sync|arrive)(?:\.aligned)?\s+(?:[1-9]|1[0-5])\b")
+
+
+def _parse_ir_call_args(raw_args: str) -> list[str]:
+    """Split top-level comma-separated LLVM IR call arguments, stopping at balanced `)`."""
+    depth = 0
+    arg_buf: list[str] = []
+    cur_arg: list[str] = []
+    for ch in raw_args:
+        if ch == "(":
+            depth += 1
+            cur_arg.append(ch)
+        elif ch == ")":
+            if depth == 0:
+                break
+            depth -= 1
+            cur_arg.append(ch)
+        elif ch == "," and depth == 0:
+            arg_buf.append("".join(cur_arg))
+            cur_arg = []
+        else:
+            cur_arg.append(ch)
+    if cur_arg:
+        arg_buf.append("".join(cur_arg))
+    return arg_buf
+
+
+def _parse_i32_lit(arg_str: str) -> int | None:
+    """Parse an LLVM `i32 [noundef] <lit>` operand into unsigned 32-bit int, else None."""
+    m = re.search(r"\bi32\s+(?:noundef\s+)?(-?\d+)\b", arg_str)
+    if not m:
+        return None
+    return int(m.group(1)) & _FULL_WARP_MASK
+
+
+def _classify_warp_collective(inst: str) -> dict[str, Any] | None:
+    """Extract `(intrinsic, mask_lit, mask_arg, src_lit, src_arg, is_redux, is_vote, is_shfl_idx)` from a warp collective call."""
+    m = _WARP_COLL_ANY_IR_RE.search(inst)
+    if not m:
+        return None
+    intr = m.group(1)
+    args = _parse_ir_call_args(m.group(2))
+    if not args:
+        return None
+    is_redux = intr.startswith("redux.sync.")
+    is_vote = intr.startswith("vote.")
+    is_shfl = intr.startswith("shfl.sync.")
+    is_shfl_idx = intr.startswith("shfl.sync.idx.")
+    # Verified on Clang 23.1.7 NVVM IR: redux.sync takes `(val, mask)`; vote/shfl/bar.warp take `mask` as arg 0.
+    mask_arg = args[-1] if is_redux else args[0]
+    mask_lit = _parse_i32_lit(mask_arg)
+    src_arg = args[2] if (is_shfl and len(args) >= 3) else ""
+    src_lit = _parse_i32_lit(src_arg) if src_arg else None
+    return {
+        "intrinsic": intr,
+        "mask_arg": mask_arg.strip(),
+        "mask_lit": mask_lit,
+        "src_arg": src_arg.strip(),
+        "src_lit": src_lit,
+        "is_redux": is_redux,
+        "is_vote": is_vote,
+        "is_shfl": is_shfl,
+        "is_shfl_idx": is_shfl_idx,
+    }
+
+
+def _extract_lane_guard_mask(
+    term_str: str,
+    branch_succ_is_true: bool,
+    all_defs: dict[str, str],
+    tid_regs: set[str],
+) -> int | None:
+    """Return 32-bit active-lane mask proven by a simple `(tid & 31)` / `and tid, 16` branch guard, else None."""
+    m_br = re.match(r"^br\s+i1\s+(%[A-Za-z0-9_.-]+)\b", term_str)
+    if not m_br:
+        return None
+    cond_rhs = all_defs.get(m_br.group(1), "")
+    # Clang -O1 lowers `(tid & 31) < 16` to `and i32 %tid, 16; icmp eq %a, 0` (or `ne`).
+    m_icmp = re.search(r"\bicmp\s+(eq|ne|ult|ule|ugt|uge|slt|sle|sgt|sge)\s+i\d+\s+(%[A-Za-z0-9_.-]+),\s*(-?\d+)\b", cond_rhs)
+    if not m_icmp:
+        return None
+    pred, op_reg, imm = m_icmp.group(1), m_icmp.group(2), int(m_icmp.group(3))
+    op_rhs = all_defs.get(op_reg, "")
+    m_and = re.search(r"\band\s+i\d+\s+(%[A-Za-z0-9_.-]+),\s*(-?\d+)\b", op_rhs)
+    if not m_and or m_and.group(1) not in tid_regs:
+        return None
+    raw_and = int(m_and.group(2))
+    # Fail closed if the mask touches warp-id bits (>= 5, e.g. `tid & 63`): active lanes then vary by warp.
+    if (raw_and & ~31) != 0:
+        return None
+    and_m = raw_and & 31
+    if and_m == 0:
+        return None
+    u_imm = imm & _FULL_WARP_MASK
+    mask_t = 0
+    for lane in range(32):
+        v = lane & and_m
+        if pred == "eq":
+            ok = (v == imm)
+        elif pred == "ne":
+            ok = (v != imm)
+        elif pred == "ult":
+            ok = (v < u_imm)
+        elif pred == "slt":
+            ok = (v < imm)
+        elif pred == "ule":
+            ok = (v <= u_imm)
+        elif pred == "sle":
+            ok = (v <= imm)
+        elif pred == "ugt":
+            ok = (v > u_imm)
+        elif pred == "sgt":
+            ok = (v > imm)
+        elif pred == "uge":
+            ok = (v >= u_imm)
+        else:
+            ok = (v >= imm)
+        if ok:
+            mask_t |= (1 << lane)
+    return mask_t if branch_succ_is_true else ((~mask_t) & _FULL_WARP_MASK)
+
+
+def _extract_named_barrier_info(inst: str) -> tuple[str, int, int | None] | None:
+    """Parse `(op, bar_id, cnt_or_none)` from literal named `bar.sync`/`bar.arrive` IR/inline-PTX."""
+    for pat in (_NAMED_BAR_PTX_RE, _NAMED_BAR_NVVM_RE):
+        m = pat.search(inst)
+        if m:
+            cnt = int(m.group(3)) if m.group(3) is not None else None
+            return m.group(1), int(m.group(2)), cnt
+    return None
 _DBG_REF_RE = re.compile(r"!dbg\s+!(\d+)")
 _DI_LOC_RE = re.compile(r"^!(\d+)\s*=\s*(?:distinct\s+)?!DILocation\((.+)\)\s*$")
 _DI_SUBPROG_RE = re.compile(r"^!(\d+)\s*=\s*(?:distinct\s+)?!DISubprogram\((.+)\)\s*$")
@@ -236,33 +377,271 @@ def _compute_divergent_regions(
     return ctrl_by_block, join_blocks
 
 
+def _propagate_divergence(
+    block_order: list[str],
+    block_insts: dict[str, list[str]],
+    block_term: dict[str, str],
+    norm_succs: dict[str, list[str]],
+    ipdom: dict[str, str | None],
+    all_defs: dict[str, str],
+    seed_div_vals: set[str],
+    *,
+    ignore_warp_uniform: bool = False,
+    tid_regs: set[str] | None = None,
+    warp_regs: set[str] | None = None,
+    cta_div_vals_hint: set[str] | None = None,
+) -> tuple[set[str], set[str], dict[str, set[str]], set[str]]:
+    """Run SSA data + post-dominator control-dependence divergence fixed point.
+
+    When `ignore_warp_uniform=True`, branches provably uniform within each 32-lane warp
+    (`wid == 0`, `q_h < n_q_heads`, `redux.sync > 0`) do NOT enter `div_branches` and do NOT
+    taint inner loop-induction PHIs as lane-divergent (strictly modeling the 3-level lattice
+    `CTA_UNIFORM < WARP_UNIFORM < LANE_DIVERGENT`).
+    """
+    div_vals = set(seed_div_vals)
+    div_branches: set[str] = set()
+    ctrl_map: dict[str, set[str]] = {}
+    join_blocks: set[str] = set()
+    t_r = tid_regs or set()
+    w_r = warp_regs or set()
+    hint_vals = cta_div_vals_hint if cta_div_vals_hint is not None else div_vals
+
+    for _ in range(len(block_order) + 8):
+        prev_v = len(div_vals)
+        prev_b = len(div_branches)
+
+        dp_changed = True
+        while dp_changed:
+            dp_changed = False
+            for reg, rhs in all_defs.items():
+                if reg in div_vals:
+                    continue
+                if _CTA_UNIFORM_REDUCE_RE.search(rhs):
+                    continue
+                if ignore_warp_uniform and reg in w_r:
+                    continue
+                if any(ref in div_vals for ref in _SSA_REF_RE.findall(rhs)):
+                    div_vals.add(reg)
+                    dp_changed = True
+
+        for blk, term in block_term.items():
+            if blk in div_branches:
+                continue
+            if term.startswith(("br i1 ", "switch ")):
+                m_c = re.match(r"^(?:br\s+i1|switch\s+i\d+)\s+(%[A-Za-z0-9_.-]+)\b", term)
+                if m_c and m_c.group(1) in div_vals:
+                    if ignore_warp_uniform and _is_branch_warp_uniform(term, all_defs, hint_vals | div_vals, t_r, w_r):
+                        continue
+                    div_branches.add(blk)
+
+        ctrl_map, join_blocks = _compute_divergent_regions(norm_succs, ipdom, div_branches)
+        for jb in join_blocks:
+            for inst in block_insts.get(jb, []):
+                if " = phi " not in inst:
+                    continue
+                m_p = _SSA_DEF_RE.match(inst)
+                if m_p and m_p.group(1) not in div_vals and not (ignore_warp_uniform and m_p.group(1) in w_r):
+                    div_vals.add(m_p.group(1))
+        for cb in ctrl_map:
+            for inst in block_insts.get(cb, []):
+                if " = phi " not in inst:
+                    continue
+                m_p = _SSA_DEF_RE.match(inst)
+                if m_p and m_p.group(1) not in div_vals and not (ignore_warp_uniform and m_p.group(1) in w_r):
+                    div_vals.add(m_p.group(1))
+
+        if len(div_vals) == prev_v and len(div_branches) == prev_b:
+            break
+    return div_vals, div_branches, ctrl_map, join_blocks
+
+
 def _build_warp_uniform_sets(all_defs: dict[str, str], div_vals: set[str] | None = None) -> tuple[set[str], set[str]]:
-    """Identify SSA registers holding `tid.x` vs warp-uniform `warp_id` (`tid.x >> k`, `k >= 5`)."""
+    """Identify SSA registers holding `tid.x` vs warp-uniform values.
+
+    Warp-uniform sources (strictly distinct from `cta_uniform` — NEVER removed from `div_vals`):
+      - `warpid`, `tid.x >> k` (`k >= 5`), `tid.x & M` (`(M & 31) == 0`), `tid.x / K` (`K > 0 && K % 32 == 0`);
+      - LLVM-folded shifts+masks on `tid.x` (e.g. `(tid >> 5) * 4` -> `lshr 3` + `and 124`,
+        `(tid >> 5) * 64` -> `shl 1` + `and -64`, including `zext`/`sext` 64-bit widening);
+      - full-mask `redux.sync.*`, `vote.*`, and broadcast `shfl.sync.idx.*` with warp-uniform/literal `src_lane`.
+    """
     tid_regs: set[str] = set()
     warp_regs: set[str] = set()
     div_set = div_vals if div_vals is not None else set()
+    # Map SSA reg -> signed shift `d` of `tid.x` (`d == 0` raw/widened tid.x, `d < 0` monotonic right-shift,
+    # `d > 0` monotonic left-shift). Lane bits [0..4] occupy `lane_mask = (31 << d) if d >= 0 else (31 >> -d)`.
+    tid_shift: dict[str, int] = {}
     for reg, rhs in all_defs.items():
         if "@llvm.nvvm.read.ptx.sreg.tid.x" in rhs:
             tid_regs.add(reg)
+            tid_shift[reg] = 0
         elif "@llvm.nvvm.read.ptx.sreg.warpid" in rhs:
             warp_regs.add(reg)
+    _warp_prop_op_re = re.compile(
+        r"^(?:add|sub|mul|shl|lshr|ashr|udiv|sdiv|urem|srem|zext|sext|trunc|"
+        r"and|or|xor|icmp|fcmp|select|sitofp|uitofp|fptosi|fptoui|fpext|fptrunc|"
+        r"fadd|fsub|fmul|fdiv|fneg|bitcast|getelementptr)\b"
+    )
+    _bfly_shfl_re = re.compile(
+        r"@llvm\.nvvm\.shfl\.sync\.bfly\.(?:i32|f32)\(\s*i32\s+(-?\d+)\s*,\s*(?:i32|float)\s+(%[A-Za-z0-9_.-]+)\s*,\s*i32\s+(\d+)\s*,\s*i32\s+(\d+)\s*\)"
+    )
+    _bfly_bin_re = re.compile(
+        r"^(fadd|add|and|or|xor)\s+(?:[a-z]+\s+)*(?:i32|float)\s+(%[A-Za-z0-9_.-]+)\s*,\s*(%[A-Za-z0-9_.-]+)\b"
+    )
+    _bfly_call_re = re.compile(
+        r"@llvm\.(maxnum|minnum|smax|smin|umax|umin)\.(?:i32|f32)\(\s*(?:i32|float)\s+(%[A-Za-z0-9_.-]+)\s*,\s*(?:i32|float)\s+(%[A-Za-z0-9_.-]+)\s*\)"
+    )
+    # Map shfl_reg -> (src_reg, step) for full-mask clamp=31 butterfly shuffles
+    bfly_shfl_src: dict[str, tuple[str, int]] = {}
+    for reg, rhs in all_defs.items():
+        mb = _bfly_shfl_re.search(rhs)
+        if mb and ((int(mb.group(1)) & 0xFFFFFFFF) == _FULL_WARP_MASK) and int(mb.group(4)) == 31:
+            step = int(mb.group(3))
+            if step in (1, 2, 4, 8, 16):
+                bfly_shfl_src[reg] = (mb.group(2), step)
+    # Map reg -> (op_kind, bitmask of completed butterfly steps in {1,2,4,8,16})
+    bfly_state: dict[str, tuple[str, int]] = {}
+    # Pre-index fcmp/icmp comparing (a, b) for select-based min/max butterfly reductions
+    cmp_pair: dict[str, tuple[str, str, str]] = {}
+    _cmp_re = re.compile(
+        r"^(fcmp|icmp)\s+(?:[a-z]+\s+)*([a-z]+)\s+(?:i32|float)\s+(%[A-Za-z0-9_.-]+)\s*,\s*(%[A-Za-z0-9_.-]+)\b"
+    )
+    _sel_re = re.compile(
+        r"^select\s+(?:[a-z]+\s+)*i1\s+(%[A-Za-z0-9_.-]+)\s*,\s*(?:i32|float)\s+(%[A-Za-z0-9_.-]+)\s*,\s*(?:i32|float)\s+(%[A-Za-z0-9_.-]+)\b"
+    )
+    for reg, rhs in all_defs.items():
+        mc = _cmp_re.match(rhs)
+        if mc:
+            cmp_pair[reg] = (f"{mc.group(1)}.{mc.group(2)}", mc.group(3), mc.group(4))
     changed = True
     while changed:
         changed = False
         for reg, rhs in all_defs.items():
             if reg in warp_regs:
                 continue
-            m_lshr = re.search(r"\b(?:lshr|ashr)\b[^,]*(?<![A-Za-z0-9_.-])(%[A-Za-z0-9_.-]+),\s*(\d+)", rhs)
-            if m_lshr and m_lshr.group(1) in tid_regs and int(m_lshr.group(2)) >= 5:
-                warp_regs.add(reg)
-                changed = True
-                continue
-            # Preserve warp-uniformity ONLY if every divergent operand is itself warp-uniform (never `warp + lane`!)
-            refs = _SSA_REF_RE.findall(rhs)
-            if any(r in warp_regs for r in refs) and re.match(r"^(?:add|sub|mul|shl|zext|sext|trunc|and|or|xor)\b", rhs):
-                if all((r in warp_regs) or (r not in tid_regs and r not in div_set) for r in refs):
+            # Full 5-stage butterfly reduction (steps 16, 8, 4, 2, 1 with mask=-1, clamp=31):
+            # all 32 lanes compute the same associative-commutative reduction value -> warp-uniform.
+            bfly_hit: tuple[str, str, str] | None = None
+            m_bb = _bfly_bin_re.match(rhs)
+            if m_bb:
+                bfly_hit = (m_bb.group(1), m_bb.group(2), m_bb.group(3))
+            else:
+                m_bc = _bfly_call_re.search(rhs)
+                if m_bc:
+                    bfly_hit = (m_bc.group(1), m_bc.group(2), m_bc.group(3))
+                else:
+                    m_sel = _sel_re.match(rhs)
+                    if m_sel and m_sel.group(1) in cmp_pair:
+                        ck, ca, cb = cmp_pair[m_sel.group(1)]
+                        sa, sb = m_sel.group(2), m_sel.group(3)
+                        if {sa, sb} == {ca, cb}:
+                            bfly_hit = (f"sel.{ck}", sa, sb)
+            if bfly_hit is not None:
+                op_k, a_r, b_r = bfly_hit
+                pair = None
+                if b_r in bfly_shfl_src and bfly_shfl_src[b_r][0] == a_r:
+                    pair = (a_r, bfly_shfl_src[b_r][1])
+                elif a_r in bfly_shfl_src and bfly_shfl_src[a_r][0] == b_r:
+                    pair = (b_r, bfly_shfl_src[a_r][1])
+                if pair is not None:
+                    src_r, step = pair
+                    prev_op, prev_mask = bfly_state.get(src_r, (op_k, 0))
+                    new_mask = (prev_mask | step) if prev_op == op_k else step
+                    if bfly_state.get(reg) != (op_k, new_mask):
+                        bfly_state[reg] = (op_k, new_mask)
+                        changed = True
+                    if new_mask == 31:
+                        warp_regs.add(reg)
+                        changed = True
+                        continue
+            # Widening `zext`/`sext` of `tid.x` or right-shifted `tid.x` preserves lane bit positions
+            # (`tid.x < 1024`, so sign bit of `i16+` is 0).
+            m_ext = re.match(
+                r"^(zext|sext)\s+(?:nneg\s+)?i(\d+)\s+(%[A-Za-z0-9_.-]+)\s+to\s+i(\d+)\b",
+                rhs,
+            )
+            if m_ext and m_ext.group(3) in tid_shift:
+                ext_op, src_w, src_r = m_ext.group(1), int(m_ext.group(2)), m_ext.group(3)
+                src_d = tid_shift[src_r]
+                if ext_op == "zext" or (src_d <= 0 and src_w >= 16):
+                    if src_d == 0 and reg not in tid_regs:
+                        tid_regs.add(reg)
+                        changed = True
+                    if reg not in tid_shift:
+                        tid_shift[reg] = src_d
+                        changed = True
+            # Monotonic right-shift of `tid.x` (never reverse a prior `shl`, which could sign-extend lane bits)
+            m_rsh = re.search(
+                r"\b(lshr|ashr)\s+(?:exact\s+)?i(\d+)\s+(%[A-Za-z0-9_.-]+),\s*(\d+)\b",
+                rhs,
+            )
+            if m_rsh and m_rsh.group(3) in tid_shift:
+                rsh_op, rsh_w, src_r, sh = m_rsh.group(1), int(m_rsh.group(2)), m_rsh.group(3), int(m_rsh.group(4))
+                src_d = tid_shift[src_r]
+                if src_d <= 0 and (rsh_op == "lshr" or rsh_w >= 16):
+                    new_d = src_d - sh
+                    if new_d <= -5:
+                        warp_regs.add(reg)
+                        changed = True
+                        continue
+                    if reg not in tid_shift or new_d < tid_shift[reg]:
+                        tid_shift[reg] = new_d
+                        changed = True
+            # Monotonic left-shift of `tid.x` (`(tid >> 5) * 64` -> `shl %tid, 1` + `and -64`)
+            m_lsh = re.search(
+                r"\bshl\s+(?:(?:nuw|nsw)\s+)*i(\d+)\s+(%[A-Za-z0-9_.-]+),\s*(\d+)\b",
+                rhs,
+            )
+            if m_lsh and m_lsh.group(2) in tid_shift:
+                lsh_w, src_r, sh = int(m_lsh.group(1)), m_lsh.group(2), int(m_lsh.group(3))
+                src_d = tid_shift[src_r]
+                if src_d >= 0:
+                    new_d = src_d + sh
+                    if new_d >= lsh_w:
+                        warp_regs.add(reg)
+                        changed = True
+                        continue
+                    if reg not in tid_shift:
+                        tid_shift[reg] = new_d
+                        changed = True
+            m_and = re.search(r"\band\s+i(\d+)\s+(%[A-Za-z0-9_.-]+),\s*(-?\d+)\b", rhs)
+            if m_and and m_and.group(2) in tid_shift:
+                and_w, src_r, mask_v = int(m_and.group(1)), m_and.group(2), int(m_and.group(3))
+                src_d = tid_shift[src_r]
+                lane_mask = ((31 << src_d) if src_d >= 0 else (31 >> (-src_d))) & ((1 << and_w) - 1)
+                if (mask_v & lane_mask) == 0:
                     warp_regs.add(reg)
                     changed = True
+                    continue
+            m_div = re.search(r"\b(?:sdiv|udiv)\s+(?:exact\s+)?i\d+\s+(%[A-Za-z0-9_.-]+),\s*(\d+)\b", rhs)
+            if m_div and m_div.group(1) in tid_regs:
+                dv = int(m_div.group(2))
+                if dv > 0 and (dv % 32) == 0:
+                    warp_regs.add(reg)
+                    changed = True
+                    continue
+            wc = _classify_warp_collective(rhs)
+            if wc is not None and wc["mask_lit"] == _FULL_WARP_MASK:
+                if wc["is_redux"] or wc["is_vote"]:
+                    warp_regs.add(reg)
+                    changed = True
+                    continue
+                if wc["is_shfl_idx"]:
+                    src_refs = _SSA_REF_RE.findall(wc["src_arg"])
+                    if wc["src_lit"] is not None or all((sr in warp_regs) or (sr not in div_set) for sr in src_refs):
+                        warp_regs.add(reg)
+                        changed = True
+                        continue
+            # Preserve warp-uniformity ONLY if every divergent operand is itself warp-uniform (never `warp + lane`!).
+            # Non-volatile, non-atomic loads from a warp-uniform address also yield a warp-uniform value.
+            refs = _SSA_REF_RE.findall(rhs)
+            is_uniform_load = rhs.startswith("load ") and ("volatile" not in rhs) and ("atomic" not in rhs)
+            if (
+                any(r in warp_regs for r in refs)
+                and (_warp_prop_op_re.match(rhs) or is_uniform_load)
+                and all((r in warp_regs) or (r not in tid_regs and r not in div_set) for r in refs)
+            ):
+                warp_regs.add(reg)
+                changed = True
     return tid_regs, warp_regs
 
 
@@ -327,6 +706,7 @@ def analyze_llvm_ir_sync(
     *,
     kernel_regex: str | None = None,
     strict_warp: bool = False,
+    block_threads: int | None = None,
 ) -> dict[str, Any]:
     """Parse post-inlining LLVM IR `.ll` and detect CTA barrier divergence and non-warp-uniform collectives."""
     k_pat = re.compile(kernel_regex) if kernel_regex else None
@@ -485,64 +865,18 @@ def analyze_llvm_ir_sync(
             _, ipdom, norm_succs = _compute_postdom_and_ipdom(block_order, block_succs, block_term)
 
             # Iterative CTA divergence fixed point (data + control-dependence phi + caller divergent args)
-            div_vals: set[str] = set()
+            seed_div: set[str] = set()
             p_regs = fn_param_regs.get(mangled, [])
             for p_idx in div_param_indices.get(mangled, ()):
                 if 0 <= p_idx < len(p_regs):
-                    div_vals.add(p_regs[p_idx])
+                    seed_div.add(p_regs[p_idx])
             for reg, rhs in all_defs.items():
                 if _CTA_DIV_SOURCE_RE.search(rhs):
-                    div_vals.add(reg)
+                    seed_div.add(reg)
 
-            div_branches: set[str] = set()
-            ctrl_map: dict[str, set[str]] = {}
-            join_blocks: set[str] = set()
-
-            for _ in range(len(block_order) + 8):
-                prev_v = len(div_vals)
-                prev_b = len(div_branches)
-
-                # Data propagation (fixed point over SSA defs)
-                dp_changed = True
-                while dp_changed:
-                    dp_changed = False
-                    for reg, rhs in all_defs.items():
-                        if reg in div_vals:
-                            continue
-                        if _CTA_UNIFORM_REDUCE_RE.search(rhs):
-                            continue
-                        if any(ref in div_vals for ref in _SSA_REF_RE.findall(rhs)):
-                            div_vals.add(reg)
-                            dp_changed = True
-
-                # Branch divergence
-                for blk, term in block_term.items():
-                    if blk in div_branches:
-                        continue
-                    if term.startswith(("br i1 ", "switch ")):
-                        m_c = re.match(r"^(?:br\s+i1|switch\s+i\d+)\s+(%[A-Za-z0-9_.-]+)\b", term)
-                        if m_c and m_c.group(1) in div_vals:
-                            div_branches.add(blk)
-
-                # Control-dependence & sync-divergence at join PHIs
-                ctrl_map, join_blocks = _compute_divergent_regions(norm_succs, ipdom, div_branches)
-                for jb in join_blocks:
-                    for inst in block_insts.get(jb, []):
-                        if " = phi " not in inst:
-                            continue
-                        m_p = _SSA_DEF_RE.match(inst)
-                        if m_p and m_p.group(1) not in div_vals:
-                            div_vals.add(m_p.group(1))
-                for cb in ctrl_map:
-                    for inst in block_insts.get(cb, []):
-                        if " = phi " not in inst:
-                            continue
-                        m_p = _SSA_DEF_RE.match(inst)
-                        if m_p and m_p.group(1) not in div_vals:
-                            div_vals.add(m_p.group(1))
-
-                if len(div_vals) == prev_v and len(div_branches) == prev_b:
-                    break
+            div_vals, div_branches, ctrl_map, _join_blocks = _propagate_divergence(
+                block_order, block_insts, block_term, norm_succs, ipdom, all_defs, seed_div,
+            )
 
             # Propagate divergent call-site arguments into reachable `__noinline__` helpers
             for blk in block_order:
@@ -553,52 +887,120 @@ def analyze_llvm_ir_sync(
                     callee = mc.group(1) or mc.group(2) or ""
                     if callee not in analyzed_targets:
                         continue
-                    raw_args = mc.group(3)
-                    # Split top-level comma-separated args (strip trailing attrs after matching `)`)
-                    depth = 0
-                    arg_buf: list[str] = []
-                    cur_arg: list[str] = []
-                    for ch in raw_args:
-                        if ch == "(":
-                            depth += 1
-                            cur_arg.append(ch)
-                        elif ch == ")":
-                            if depth == 0:
-                                break
-                            depth -= 1
-                            cur_arg.append(ch)
-                        elif ch == "," and depth == 0:
-                            arg_buf.append("".join(cur_arg))
-                            cur_arg = []
-                        else:
-                            cur_arg.append(ch)
-                    if cur_arg:
-                        arg_buf.append("".join(cur_arg))
+                    arg_buf = _parse_ir_call_args(mc.group(3))
                     for ai, a_txt in enumerate(arg_buf):
                         if any(ref in div_vals for ref in _SSA_REF_RE.findall(a_txt)):
                             div_param_indices.setdefault(callee, set()).add(ai)
 
             tid_regs, warp_regs = _build_warp_uniform_sets(all_defs, div_vals)
+            # Separate 3-level lattice pass for lane divergence (warp-uniform branches like `q_h < n_q_heads`
+            # remain CTA-divergent for `__syncthreads()` above, but MUST NOT taint inner loop PHIs for warp ops).
+            _lane_div_vals, lane_div_branches, lane_ctrl_map, _lane_joins = _propagate_divergence(
+                block_order,
+                block_insts,
+                block_term,
+                norm_succs,
+                ipdom,
+                all_defs,
+                seed_div - warp_regs,
+                ignore_warp_uniform=True,
+                tid_regs=tid_regs,
+                warp_regs=warp_regs,
+                cta_div_vals_hint=div_vals,
+            )
             cta_bar_hits: list[dict[str, Any]] = []
             warp_coll_hits: list[dict[str, Any]] = []
+            warp_mask_hits: list[dict[str, Any]] = []
+            named_bar_records: list[dict[str, Any]] = []
             named_bar_div = 0
+            saw_any_warp_coll = False
+
+            # Map `(cb, blk)` -> proven active-lane mask when a direct single-branch `and %tid, K` guard dominates `blk`
+            guard_lane_mask_by_blk: dict[str, int] = {}
+            for cb in lane_div_branches:
+                c_succs = norm_succs.get(cb, [])
+                if len(c_succs) != 2:
+                    continue
+                stop_b = ipdom.get(cb)
+                for s_idx, s_blk in enumerate(c_succs):
+                    if s_blk == stop_b or s_blk == "__EXIT__":
+                        continue
+                    lm = _extract_lane_guard_mask(block_term.get(cb, ""), s_idx == 0, all_defs, tid_regs)
+                    if lm is not None:
+                        guard_lane_mask_by_blk[s_blk] = guard_lane_mask_by_blk.get(s_blk, _FULL_WARP_MASK) & lm
 
             for blk in block_order:
                 ctrls = ctrl_map.get(blk)
-                if not ctrls:
-                    continue
-                all_ctrls_warp_uniform = all(
-                    _is_branch_warp_uniform(block_term.get(cb, ""), all_defs, div_vals, tid_regs, warp_regs)
-                    for cb in ctrls
-                )
+                lane_ctrls = lane_ctrl_map.get(blk)
+                all_ctrls_warp_uniform = not bool(lane_ctrls)
                 for inst in block_insts.get(blk, []):
                     m_dbg = _DBG_REF_RE.search(inst)
                     f_loc, l_loc = dbg_locs.get(m_dbg.group(1), ("", 0)) if m_dbg else ("", 0)
+                    nb_info = _extract_named_barrier_info(inst)
+                    if nb_info is not None:
+                        nb_op, nb_id, nb_cnt = nb_info
+                        named_bar_records.append({
+                            "op": nb_op, "id": nb_id, "cnt": nb_cnt,
+                            "divergent": bool(ctrls),
+                            "warp_uniform": all_ctrls_warp_uniform,
+                            "file": f_loc, "line": l_loc, "ir": inst[:180],
+                        })
+                    wc = _classify_warp_collective(inst)
+                    if wc is not None:
+                        saw_any_warp_coll = True
+                        m_lit = wc["mask_lit"]
+                        if m_lit is not None and m_lit != _FULL_WARP_MASK:
+                            if wc["is_shfl_idx"] and wc["src_lit"] is not None:
+                                sl = wc["src_lit"] & 31
+                                if ((m_lit >> sl) & 1) == 0:
+                                    warp_mask_hits.append({
+                                        "rule": "WARP_SHFL_SRC_OUT_OF_MASK",
+                                        "severity": "HIGH",
+                                        "file": f_loc, "line": l_loc, "ir": inst[:180],
+                                        "message": (
+                                            f"`{wc['intrinsic']}` in `{disp}` reads src_lane={sl} outside literal mask "
+                                            f"0x{m_lit:08X} (UB / stale lane read under Volta+ ITS)"
+                                        ),
+                                    })
+                            if lane_ctrls and not all_ctrls_warp_uniform:
+                                active_m = guard_lane_mask_by_blk.get(blk)
+                                if active_m is not None and (active_m & ~m_lit) != 0:
+                                    warp_mask_hits.append({
+                                        "rule": "WARP_PARTIAL_MASK_DIVERGENT",
+                                        "severity": "HIGH" if strict_warp else "MEDIUM",
+                                        "file": f_loc, "line": l_loc, "ir": inst[:180],
+                                        "message": (
+                                            f"Partial mask 0x{m_lit:08X} does not cover active lanes 0x{active_m:08X} "
+                                            f"for `{wc['intrinsic']}` in `{disp}`"
+                                        ),
+                                    })
+                                elif active_m is None:
+                                    warp_mask_hits.append({
+                                        "rule": "WARP_PARTIAL_MASK_DIVERGENT",
+                                        "severity": "HIGH" if strict_warp else "MEDIUM",
+                                        "file": f_loc, "line": l_loc, "ir": inst[:180],
+                                        "message": (
+                                            f"Partial mask 0x{m_lit:08X} inside unverified divergent CFG for "
+                                            f"`{wc['intrinsic']}` in `{disp}` (prove `active_lanes <= mask`)"
+                                        ),
+                                    })
+                        elif m_lit is None and lane_ctrls and not all_ctrls_warp_uniform:
+                            warp_mask_hits.append({
+                                "rule": "WARP_DYNAMIC_MASK_HAZARD",
+                                "severity": "HIGH" if strict_warp else "MEDIUM",
+                                "file": f_loc, "line": l_loc, "ir": inst[:180],
+                                "message": (
+                                    f"Dynamic mask `{wc['mask_arg']}` on `{wc['intrinsic']}` inside non-warp-uniform "
+                                    f"divergent CFG in `{disp}` (ensure `active_lanes == mask` or hoist collective)"
+                                ),
+                            })
+                    if not ctrls:
+                        continue
                     if _CTA_BARRIER_IR_RE.search(inst):
                         cta_bar_hits.append({"ir": inst[:180], "file": f_loc, "line": l_loc})
                     elif _NAMED_BARRIER_IR_RE.search(inst):
                         named_bar_div += 1
-                    elif _WARP_COLL_FULLMASK_IR_RE.search(inst) and not all_ctrls_warp_uniform:
+                    elif wc is not None and wc["mask_lit"] == _FULL_WARP_MASK and not all_ctrls_warp_uniform:
                         warp_coll_hits.append({"ir": inst[:180], "file": f_loc, "line": l_loc})
                     else:
                         mc_div = _ir_call_re.search(inst)
@@ -608,6 +1010,71 @@ def analyze_llvm_ir_sync(
                                 cta_bar_hits.append({"ir": inst[:180], "file": f_loc, "line": l_loc})
                             elif callee_d in trans_warp_coll and not all_ctrls_warp_uniform:
                                 warp_coll_hits.append({"ir": inst[:180], "file": f_loc, "line": l_loc})
+
+            # Promote named barrier defects (`cnt` mismatch per `id`, `cnt > blockDim`, `cnt == 0`, divergent no-count) to HIGH
+            named_bar_findings: list[dict[str, Any]] = []
+            bars_by_id: dict[int, list[dict[str, Any]]] = {}
+            for rec in named_bar_records:
+                bars_by_id.setdefault(rec["id"], []).append(rec)
+            for nb_id, recs in sorted(bars_by_id.items()):
+                cnts = sorted({r["cnt"] for r in recs if r["cnt"] is not None})
+                if len(cnts) > 1:
+                    r0 = recs[0]
+                    named_bar_findings.append({
+                        "rule": "NAMED_BARRIER_DIVERGENCE",
+                        "severity": "HIGH",
+                        "function": disp,
+                        "function_mangled": mangled,
+                        "file": r0["file"],
+                        "line": r0["line"],
+                        "ir": r0["ir"],
+                        "message": (
+                            f"Named barrier `id={nb_id}` has mismatched participant counts {cnts} in `{disp}` "
+                            "(guaranteed hang/UB; confirm via `faial --mode sync`)"
+                        ),
+                    })
+                for r in recs:
+                    rcnt = r["cnt"]
+                    if rcnt is not None and (rcnt <= 0 or (block_threads is not None and block_threads > 0 and rcnt > block_threads)):
+                        named_bar_findings.append({
+                            "rule": "NAMED_BARRIER_DIVERGENCE",
+                            "severity": "HIGH",
+                            "function": disp,
+                            "function_mangled": mangled,
+                            "file": r["file"],
+                            "line": r["line"],
+                            "ir": r["ir"],
+                            "message": (
+                                f"Named barrier `id={nb_id}` count={rcnt} invalid for blockDim={block_threads} in `{disp}`"
+                            ),
+                        })
+                    elif rcnt is None and r["divergent"] and not r["warp_uniform"]:
+                        named_bar_findings.append({
+                            "rule": "NAMED_BARRIER_DIVERGENCE",
+                            "severity": "HIGH",
+                            "function": disp,
+                            "function_mangled": mangled,
+                            "file": r["file"],
+                            "line": r["line"],
+                            "ir": r["ir"],
+                            "message": (
+                                f"Named barrier `id={nb_id}` without explicit participant count inside divergent CFG in `{disp}`"
+                            ),
+                        })
+
+            if block_threads is not None and block_threads > 0 and (block_threads % 32) != 0 and (warp_regs or saw_any_warp_coll):
+                findings.append({
+                    "rule": "WARP_UNALIGNED_BLOCKDIM",
+                    "severity": "HIGH",
+                    "function": disp,
+                    "function_mangled": mangled,
+                    "file": "",
+                    "line": 0,
+                    "ir": "",
+                    "message": (
+                        f"blockDim={block_threads} is not a multiple of 32 while `{disp}` uses warp-uniform proofs or warp collectives"
+                    ),
+                })
 
             seen_cta: set[tuple[str, int]] = set()
             fn_cta_cnt = 0
@@ -656,6 +1123,28 @@ def analyze_llvm_ir_sync(
                         "(ITS mask hazard + `ptxas 13+` SHFL trampoline spill risk; hoist collective & predicate result with `SEL`)"
                     ),
                 })
+
+            seen_wm: set[tuple[str, str, int]] = set()
+            for mh in warp_mask_hits:
+                wk = (mh["rule"], mh["file"], mh["line"])
+                if mh["line"] > 0:
+                    if wk in seen_wm:
+                        continue
+                    seen_wm.add(wk)
+                fn_warp_cnt += 1
+                warp_warn_cnt += 1
+                findings.append({
+                    "rule": mh["rule"],
+                    "severity": mh["severity"],
+                    "function": disp,
+                    "function_mangled": mangled,
+                    "file": mh["file"],
+                    "line": mh["line"],
+                    "ir": mh["ir"],
+                    "message": mh["message"],
+                })
+
+            findings.extend(named_bar_findings)
 
             functions.append({
                 "function": disp,
@@ -717,6 +1206,7 @@ def run_sync_check(
     instantiations: list[str] | None = None,
     kernel_regex: str | None = None,
     strict_warp: bool = False,
+    block_threads: int | None = None,
     timeout_secs: int = 60,
 ) -> dict[str, Any]:
     """Compile device LLVM IR via `clang` and run SSA CTA-uniformity + post-dominator barrier-divergence analysis."""
@@ -827,6 +1317,7 @@ def run_sync_check(
             ll_text,
             kernel_regex=kernel_regex,
             strict_warp=strict_warp,
+            block_threads=block_threads,
         )
         return {
             "kind": "sync_check",

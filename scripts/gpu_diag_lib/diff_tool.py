@@ -258,6 +258,30 @@ def diff_reports(
             a_mio = ah.get("mio_stall_pct")
             if a_mio is not None and float(a_mio) > 8.0 and (b_mio is None or float(a_mio) - float(b_mio) >= 5.0):
                 regressions.append(f"MIO_STALL REGRESSION: {label} mio_stall_pct increased ({b_mio} -> {a_mio}%)")
+            b_tocc = bh.get("theoretical_occ_pct")
+            a_tocc = ah.get("theoretical_occ_pct")
+            b_aocc = bh.get("achieved_occ_pct")
+            a_aocc = ah.get("achieved_occ_pct")
+            b_reg = bh.get("regs_per_thread")
+            a_reg = ah.get("regs_per_thread")
+            if b_tocc is not None and a_tocc is not None and float(b_tocc) > 0.0:
+                t_drop = float(b_tocc) - float(a_tocc)
+                t_rel = t_drop / float(b_tocc)
+                if t_drop >= 5.0 and t_rel >= 0.20:
+                    reg_note = f"; regs {b_reg} -> {a_reg}" if (b_reg is not None and a_reg is not None) else ""
+                    regressions.append(
+                        f"OCCUPANCY_CLIFF REGRESSION: {label} theoretical_occ_pct dropped "
+                        f"({float(b_tocc):.1f}% -> {float(a_tocc):.1f}%, -{t_rel*100:.1f}% relative{reg_note})"
+                    )
+            if b_aocc is not None and a_aocc is not None and float(b_aocc) > 0.0:
+                a_drop = float(b_aocc) - float(a_aocc)
+                a_rel = a_drop / float(b_aocc)
+                if a_drop >= 10.0 and a_rel >= 0.20:
+                    reg_note = f"; regs {b_reg} -> {a_reg}" if (b_reg is not None and a_reg is not None) else ""
+                    regressions.append(
+                        f"ACHIEVED_OCCUPANCY REGRESSION: {label} achieved_occ_pct dropped "
+                        f"({float(b_aocc):.1f}% -> {float(a_aocc):.1f}%, -{a_rel*100:.1f}% relative{reg_note})"
+                    )
             k_diffs.append({
                 "kernel": label,
                 "before_us": bd,
@@ -267,6 +291,12 @@ def diff_reports(
                 "after_bc": a_bc,
                 "before_mio": b_mio,
                 "after_mio": a_mio,
+                "before_theo_occ": b_tocc,
+                "after_theo_occ": a_tocc,
+                "before_ach_occ": b_aocc,
+                "after_ach_occ": a_aocc,
+                "before_regs": b_reg,
+                "after_regs": a_reg,
             })
         return len(regressions) == 0, {
             "kind": "ncu_diff",

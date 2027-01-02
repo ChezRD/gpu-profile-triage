@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import inspect
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from .common import atomic_write_json
 
@@ -70,7 +71,7 @@ def compute_prior_high_ncu_count(prev_mf_path: Path | None, cur_audit_binary: An
     if prev_mf_path is None or not prev_mf_path.is_file():
         return 0
     try:
-        import json as _json  # noqa: PLC0415
+        import json as _json
         prev_mf = _json.loads(prev_mf_path.read_text(encoding="utf-8"))
         if not isinstance(prev_mf, dict):
             return 0

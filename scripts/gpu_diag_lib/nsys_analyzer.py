@@ -230,7 +230,7 @@ def analyze_nsys(
         win_end = t1_global
         sliced_after_kernel: str | None = None
         detected_init_kernel: str | None = None
-        init_re = re.compile(r"(?:^|_)(?:repack|unpack_weights|init_weights|load_weights|quantize_weights)", re.I)
+        init_re = re.compile(r"(?:^|_)(?:repack|unpack_weights|init_weights|load_weights|quantize_weights)", re.IGNORECASE)
         for r in raw_kernels:
             nm = _row_dem_name(r)
             if init_re.search(short_kernel_name(nm)):
@@ -372,7 +372,7 @@ def analyze_nsys(
         _float_ptr_re = re.compile(r"\bfloat\s*\*")
         _const_before_re = re.compile(r"\bconst\s+$")
         fp_half_tok_re = re.compile(r"fp16out|EP_HALF")
-        int_target_k_re = re.compile(r"gemm|gemv|ffn|mlp|qkv|proj|attn|sdpa|norm|rms|fwht|had|gdn|conv|ssm|head|logit|verify|draft|silu|swiglu", re.I)
+        int_target_k_re = re.compile(r"gemm|gemv|ffn|mlp|qkv|proj|attn|sdpa|norm|rms|fwht|had|gdn|conv|ssm|head|logit|verify|draft|silu|swiglu", re.IGNORECASE)
 
         def _has_mutable_fp_ptr(dem: str, ptr_re: re.Pattern[str]) -> bool:
             for m in ptr_re.finditer(dem):
@@ -424,14 +424,10 @@ def analyze_nsys(
                 k_agg[dem] = ent
             ent["calls"] += 1
             ent["total_ns"] += dur_ns
-            if dur_ns < ent["min_ns"]:
-                ent["min_ns"] = dur_ns
-            if dur_ns > ent["max_ns"]:
-                ent["max_ns"] = dur_ns
-            if grid < ent["grid_min"]:
-                ent["grid_min"] = grid
-            if grid > ent["grid_max"]:
-                ent["grid_max"] = grid
+            ent["min_ns"] = min(ent["min_ns"], dur_ns)
+            ent["max_ns"] = max(ent["max_ns"], dur_ns)
+            ent["grid_min"] = min(ent["grid_min"], grid)
+            ent["grid_max"] = max(ent["grid_max"], grid)
             if r["dynamicSharedMemory"] > ent["dyn_smem_max"]:
                 ent["dyn_smem_max"] = int(r["dynamicSharedMemory"])
             if r["localMem"] > ent["local_mem_max"]:
@@ -532,10 +528,9 @@ def analyze_nsys(
             rt_i = bisect.bisect_left(rt_starts, gs - 20_000)
             apis_seen: list[str] = []
             while rt_i < len(runtime_calls) and runtime_calls[rt_i][0] <= ge + 5_000:
-                rs, re_t, api_nm, _ = runtime_calls[rt_i]
-                if re_t >= gs - 5_000:
-                    if api_nm not in apis_seen:
-                        apis_seen.append(api_nm)
+                _rs, re_t, api_nm, _ = runtime_calls[rt_i]
+                if re_t >= gs - 5_000 and api_nm not in apis_seen:
+                    apis_seen.append(api_nm)
                 rt_i += 1
 
             ekey: tuple[int, int, int, int] | None = None
@@ -729,6 +724,12 @@ def analyze_nsys(
                     f"GRAPH_KERNELS_HIDDEN_IN_NSYS: {graph_launch_api_calls} cudaGraphLaunch API calls detected but 0 graph kernel nodes recorded. "
                     "Re-profile with `--cuda-graph-trace=node` (or graph disabled) so inner kernels are visible."
                 )
+        if graph_trace_mode == "node" and total_graph_kernel_calls >= 100:
+            trace_warnings.append(
+                f"NSYS_GRAPH_NODE_TRACE_INFLATION: `--cuda-graph-trace=node` recorded {total_graph_kernel_calls} graph kernel nodes; "
+                "per-node CUPTI instrumentation inflates host `cudaGraphLaunch` (~9.7x) and GPU time (+27.5% on 200-node graphs). "
+                "Use `node` strictly for kernel attribution and `--cuda-graph-trace=graph` (or unprofiled CUDA events) for true wall-time A/B comparisons."
+            )
         if alloc_free_api_calls > 0:
             init_hint = (
                 f" Hint: detected init/repack kernel `{detected_init_kernel}` — re-run with `--auto-decode` or `--after-kernel {detected_init_kernel}` to isolate steady-state decode."
@@ -796,6 +797,77 @@ def analyze_nsys(
             trace_warnings.append(
                 f"TINY_GRID_GLUE_STORM: {tiny_launches} tiny-grid launches (<=128 CTAs, <15us each, total {tiny_ms:.2f} ms; top: {top3_s}). "
                 "Fuse row-local glue onto the producer's grid or capture inside a CUDA Graph."
+            )
+
+        # Parametric KB opportunity detectors (zero hardcoded SKU constants; derived from sm_count & window_ns)
+        if sm_count > 0:
+            rep_underfilled = [
+                e for e in k_agg.values()
+                if e["coarse_graph_calls"] == 0
+                and 0 < e["grid_max"] * 2 <= sm_count
+                and e["calls"] >= 8
+                and ((e["total_ns"] / max(1, e["calls"])) / 1e3) < 25.0
+                and (e["total_ns"] / max(1, window_ns)) >= 0.01
+            ]
+            if rep_underfilled:
+                rep_underfilled.sort(key=lambda x: -x["total_ns"])
+                top_u = rep_underfilled[0]
+                u_ms = top_u["total_ns"] / 1e6
+                trace_warnings.append(
+                    f"REPEATED_UNDERFILLED_LAUNCH: {top_u['short_name']} launched {top_u['calls']}x at grid={top_u['grid_max']}/{sm_count} SMs "
+                    f"(avg={(top_u['total_ns']/top_u['calls'])/1e3:.1f}us, total={u_ms:.2f}ms). "
+                    "Batch independent rows into one wider grid (`gridDim.x >= sm_count`). See KB recipe `batch-independent-rows-to-fill-the-grid`."
+                )
+
+        # Adjacent timeline pair checks: GEMM -> SwiGLU/GeGLU & RMSNorm -> FWHT/Quant chains
+        _gemm_re = re.compile(r"gemm|imma|hmma|gate_?up|w13|ffn_?up|mlp_?up|proj", re.IGNORECASE)
+        _act_re = re.compile(r"swiglu|geglu|silu_?mul|silu_?and_?mul|gelu_?mul", re.IGNORECASE)
+        _norm_re = re.compile(r"(?:rms|layer|qk)_?norm|(?:^|_)rms(?:_|$)", re.IGNORECASE)
+        _fwht_q_re = re.compile(r"fwht|hadamard|quant_?q8|quantize_?act|act_?quant", re.IGNORECASE)
+        gemm_act_pairs: dict[tuple[str, str], dict[str, Any]] = {}
+        norm_chain_pairs: dict[tuple[str, str], dict[str, Any]] = {}
+        non_coarse = [r for r in kernels if not r["_coarse_graph"]]
+        for i, r_a in enumerate(non_coarse):
+            na = short_kernel_name(_row_dem_name(r_a))
+            if _gemm_re.search(na):
+                for j in range(i + 1, min(len(non_coarse), i + 3)):
+                    r_b = non_coarse[j]
+                    nb = short_kernel_name(_row_dem_name(r_b))
+                    if _act_re.search(nb):
+                        pe = gemm_act_pairs.setdefault((na, nb), {"calls": 0, "b_ns": 0})
+                        pe["calls"] += 1
+                        pe["b_ns"] += max(0, r_b["end"] - r_b["start"])
+                        break
+            if _norm_re.search(na) and ((r_a["end"] - r_a["start"]) / 1e3) < 25.0:
+                for j in range(i + 1, min(len(non_coarse), i + 4)):
+                    r_b = non_coarse[j]
+                    nb = short_kernel_name(_row_dem_name(r_b))
+                    if _fwht_q_re.search(nb) and ((r_b["end"] - r_b["start"]) / 1e3) < 25.0:
+                        ne = norm_chain_pairs.setdefault((na, nb), {"calls": 0, "pair_ns": 0})
+                        ne["calls"] += 1
+                        ne["pair_ns"] += max(0, (r_a["end"] - r_a["start"]) + (r_b["end"] - r_b["start"]))
+                        break
+        hot_ga = [
+            (k, v) for k, v in gemm_act_pairs.items()
+            if v["calls"] >= 4 and (v["b_ns"] / max(1, window_ns)) >= 0.005
+        ]
+        if hot_ga:
+            hot_ga.sort(key=lambda kv: -kv[1]["b_ns"])
+            (ga_a, ga_b), ga_v = hot_ga[0]
+            trace_warnings.append(
+                f"UNFUSED_GEMM_ACTIVATION_PAIR: {ga_a} -> {ga_b} ({ga_v['calls']}x, activation={ga_v['b_ns']/1e6:.2f}ms). "
+                "Fuse SwiGLU/GeGLU into the GEMM epilogue with 3-op `tanh.approx`. See KB recipe `gemm-swiglu-epilogue-fusion` and `epilogue-transcendental-lowering`."
+            )
+        hot_nc = [
+            (k, v) for k, v in norm_chain_pairs.items()
+            if v["calls"] >= 4 and (v["pair_ns"] / max(1, window_ns)) >= 0.005
+        ]
+        if hot_nc:
+            hot_nc.sort(key=lambda kv: -kv[1]["pair_ns"])
+            (nc_a, nc_b), nc_v = hot_nc[0]
+            trace_warnings.append(
+                f"UNFUSED_NORM_QUANT_CHAIN: {nc_a} -> {nc_b} ({nc_v['calls']}x, total={nc_v['pair_ns']/1e6:.2f}ms). "
+                "Fuse RMSNorm + FWHT + INT8/INT4 quant into one SMEM/register pass. See KB recipe `rmsnorm-fwht-quant-one-pass-smem`."
             )
 
         autonomy_violations: list[str] = []

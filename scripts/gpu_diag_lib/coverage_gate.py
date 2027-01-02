@@ -10,11 +10,11 @@ from typing import Any
 
 from .parsing import _load_json_report, sha256_canonical
 
-
 VALID_VERDICTS = {"FIX_NOW", "PROVEN_FLOOR", "MERGED_WITH", "ACCEPT_TRADEOFF", "DEFER_NON_HOT"}
-_PLACEHOLDER_RE = re.compile(r"\bTODO(?:_FILL)?\b", re.I)
+_PLACEHOLDER_RE = re.compile(r"\bTODO(?:_FILL)?\b", re.IGNORECASE)
 _NON_FLOOR_CATEGORIES = {
     "AUDIT_SPILL", "AUDIT_BANNED", "AUDIT_DEAD_CODE", "AUDIT_HOST_POLLING_LOOP",
+    "AUDIT_CROSS_CTX_SHARED_STATE", "AUDIT_DEFAULT_STREAM_CROSS_CTX",
     "AUDIT_SFU_MUFU_OFFLOAD", "AUDIT_IMAD_WIDE_HI", "AUDIT_SMEM_BYTE_WIDE_ACCESS",
     "AUDIT_DIVERGENT_LDC", "AUDIT_HALF_ZERO_IMMA_K32",
     "NSYS_FP_MATERIALIZATION_IN_TRACE", "NCU_FP_PIPELINE_VIOLATION",
@@ -29,6 +29,7 @@ _NEVER_ACCEPT_TRADEOFF_CATEGORIES = {
     "AUDIT_SPILL",
     "AUDIT_BANNED",
     "AUDIT_HOST_POLLING_LOOP",
+    "AUDIT_CROSS_CTX_SHARED_STATE",
     "AUDIT_FP_MAT_SMEM_HALF_OR_FP64",
     "NCU_SPILL_BOUND",
     "NSYS_HIGH_RUN_VARIANCE",
@@ -42,15 +43,15 @@ _NEVER_ACCEPT_TRADEOFF_CATEGORIES = {
 }
 _BOGUS_IMAD_PTR_EXCUSE_RE = re.compile(
     r"pointer\s+offset|64-?bit\s+pointer|pointer\s+arithmetic|address\s+arithmetic",
-    re.I,
+    re.IGNORECASE,
 )
 _QUANT_TRADEOFF_PROOF_RE = re.compile(
     r"dram|xu_pipe|sfu|sass|ncu|nsys|ablat|regress|measured|stall|occup|spill|smem|cta|lut|cold|not in|e2e|cycles|delta|Δ|gb/s|us|ms|%|ozaki_fp32_boundary|final_host_io_boundary|read_only_weight_scale",
-    re.I,
+    re.IGNORECASE,
 )
 _SFU_PROOF_RE = re.compile(
     r"xu_pipe|stall|ablat|regress|measured|delta|Δ|0\s*ex2|0\s*rcp|only\s*tanh|cold|not in trace",
-    re.I,
+    re.IGNORECASE,
 )
 _NON_FLOOR_DEFECT_PATTERNS = {
     "UNCOALESCED_GLOBAL_LD", "PARTIAL_SECTOR_GLOBAL_LD", "SPARSE_GLOBAL_ST", "SMEM_BANK_CONFLICTS",
@@ -383,16 +384,20 @@ def check_coverage(
                         f"{fid}: `AUDIT_IMAD_WIDE_HI` rejects false pointer-arithmetic excuse — `audit` ALREADY separates and excludes 64-bit pointer offset arithmetic (`imad_ptr`); "
                         "reported warnings are arithmetic `IMAD.WIDE/IMAD.HI` (e.g. `/3`, `/26`, `int64` mul/div). Inspect SASS (`FIX_NOW`) or cite measured SASS `Δcycles`/`ablation`."
                     )
-                elif not (re.search(r"\d", proof_txt) and re.search(r"sass|Δ|delta|cycles|ablat|regress|measured|cold|hot_match_count=0|not in trace", proof_txt, re.I)):
+                elif not (re.search(r"\d", proof_txt) and re.search(r"sass|Δ|delta|cycles|ablat|regress|measured|cold|hot_match_count=0|not in trace", proof_txt, re.IGNORECASE)):
                     errors.append(
                         f"{fid}: `AUDIT_IMAD_WIDE_HI` `ACCEPT_TRADEOFF` requires numeric SASS/measurement proof (`Δcycles`, `ablation`, `measured`, or `cold` kernel)."
                     )
-            elif (not is_fp_gate) and not (cat_u == "AUDIT_FP_BUFFERS" and f_sev == "MEDIUM" and f_imp_ms == 0.0) and (f_imp_ms >= 0.5 or cat_u.startswith(("AUDIT_", "NSYS_"))):
-                if len(proof_txt) < 25 or not (re.search(r"\d", proof_txt) and _QUANT_TRADEOFF_PROOF_RE.search(proof_txt)):
-                    errors.append(
-                        f"{fid}: `ACCEPT_TRADEOFF` on `{cat_u}` ({f_imp_ms:.2f} ms) requires concrete numeric hardware/measurement proof in `root_cause`/`tradeoff_proof` "
-                        "(e.g. NCU `stall`/`DRAM%`/`xu_pipe%`, SASS `Δcycles`, or measured `ablation` regression) — no generic excuses."
-                    )
+            elif (
+                (not is_fp_gate)
+                and not (cat_u == "AUDIT_FP_BUFFERS" and f_sev == "MEDIUM" and f_imp_ms == 0.0)
+                and (f_imp_ms >= 0.5 or cat_u.startswith(("AUDIT_", "NSYS_")))
+                and (len(proof_txt) < 25 or not (re.search(r"\d", proof_txt) and _QUANT_TRADEOFF_PROOF_RE.search(proof_txt)))
+            ):
+                errors.append(
+                    f"{fid}: `ACCEPT_TRADEOFF` on `{cat_u}` ({f_imp_ms:.2f} ms) requires concrete numeric hardware/measurement proof in `root_cause`/`tradeoff_proof` "
+                    "(e.g. NCU `stall`/`DRAM%`/`xu_pipe%`, SASS `Δcycles`, or measured `ablation` regression) — no generic excuses."
+                )
             # Roofline local-optimum guard: forbid closing hot NCU kernels at <50% silicon ceiling without
             # numeric absolute roofline/ablation/e2e-cold proof (skipped when headroom already proves PIVOT/STOP).
             _hr_v_cur = str((headroom_data or {}).get("verdict") or "").upper()
@@ -407,7 +412,7 @@ def check_coverage(
                     if kern_att < 50.0:
                         has_abs_roofline = bool(
                             re.search(r"\d", proof_txt)
-                            and re.search(r"roofline|ceiling|gb/s|tops|tflops|ablat|regress|pivot|launch.?floor|bytes/|cold|e2e", proof_txt, re.I)
+                            and re.search(r"roofline|ceiling|gb/s|tops|tflops|ablat|regress|pivot|launch.?floor|bytes/|cold|e2e", proof_txt, re.IGNORECASE)
                         )
                         if not has_abs_roofline:
                             errors.append(

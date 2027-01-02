@@ -15,7 +15,7 @@ from .parsing import _load_json_report, parse_locale_float
 
 def _solve_linear_system(a: list[list[float]], b: list[float]) -> list[float]:
     n = len(b)
-    m = [row[:] + [b[i]] for i, row in enumerate(a)]
+    m = [[*row[:], b[i]] for i, row in enumerate(a)]
     for col in range(n):
         piv = max(range(col, n), key=lambda r: abs(m[r][col]))
         if abs(m[piv][col]) < 1e-12:
@@ -45,7 +45,7 @@ def _fit_cost_rows(source: str, y_f: list[float], x_cols: list[str], x_rows: lis
     xty = [sum(f[i] * yi for f, yi in zip(feats_scaled, y_f, strict=True)) for i in range(k)]
     coef_scaled = _solve_linear_system(xtx, xty)
     coef = [coef_scaled[i] / scales[i] for i in range(k)]
-    feats = [[1.0] + xv for xv in x_rows]
+    feats = [[1.0, *xv] for xv in x_rows]
     pred = [sum(c * v for c, v in zip(coef, f, strict=True)) for f in feats]
     mean_y = sum(y_f) / len(y_f)
     ss_tot = sum((yi - mean_y) ** 2 for yi in y_f)
@@ -151,10 +151,7 @@ def fit_cost_model_from_nsys(
         parsed.append((float(xv), p, data["summary"], data))
 
     if metric == "auto":
-        if all("ms_per_round" in s for _, _, s, _ in parsed):
-            metric_key = "ms_per_round"
-        else:
-            metric_key = "window_ms"
+        metric_key = "ms_per_round" if all("ms_per_round" in s for _, _, s, _ in parsed) else "window_ms"
     else:
         metric_key = metric
 
@@ -218,7 +215,7 @@ def fit_cost_model_from_nsys(
     rep["y_span_pct"] = y_span_pct
 
     # Prompt-length != Decode-context gate (catches N_TOK hardcodes in BMMA-KV, n_splits, and graph buckets)
-    is_ctx_sweep = bool(re.search(r"ctx|pos|seq|len|context", x_name, re.I))
+    is_ctx_sweep = bool(re.search(r"ctx|pos|seq|len|context", x_name, re.IGNORECASE))
     if short_prompt_long_decode is not None:
         sp_data = _load_json_report(short_prompt_long_decode, ("nsys",))
         if "summary" not in sp_data or not isinstance(sp_data.get("summary"), dict):
@@ -237,8 +234,8 @@ def fit_cost_model_from_nsys(
         ref_ks = ref_data.get("kernels") or []
         sp_ks = sp_data.get("kernels") or []
 
-        bmma_re = re.compile(r"coarse_kv|kv_score|kv_select|score_pages|select_pages|bitmask_kv|bmma.*kv", re.I)
-        split_attn_re = re.compile(r"split_?kv|attn_decode|attn_verify|kv_decode", re.I)
+        bmma_re = re.compile(r"coarse_kv|kv_score|kv_select|score_pages|select_pages|bitmask_kv|bmma.*kv", re.IGNORECASE)
+        split_attn_re = re.compile(r"split_?kv|attn_decode|attn_verify|kv_decode", re.IGNORECASE)
 
         ref_bmma = [k for k in ref_ks if bmma_re.search(str(k.get("short_name") or "")) and int(k.get("calls") or 0) > 0]
         sp_bmma = [k for k in sp_ks if bmma_re.search(str(k.get("short_name") or "")) and int(k.get("calls") or 0) > 0]
@@ -253,7 +250,7 @@ def fit_cost_model_from_nsys(
         sp_by_name = {str(k.get("short_name") or ""): k for k in sp_ks}
         for rk in ref_ks:
             rname = str(rk.get("short_name") or "")
-            if not split_attn_re.search(rname) or re.search(r"reduce|merge", rname, re.I):
+            if not split_attn_re.search(rname) or re.search(r"reduce|merge", rname, re.IGNORECASE):
                 continue
             rg = int(rk.get("grid_max") or 0)
             sk = sp_by_name.get(rname)

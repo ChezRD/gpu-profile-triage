@@ -33,8 +33,8 @@ def compute_headroom(
 ) -> dict[str, Any]:
     """Build conserved 4-bucket headroom ledger: physical_floor + kernel_excess + idle_overhead + unattributed == reference."""
     ns = json.loads(nsys_path.read_text(encoding="utf-8"))
-    if ns.get("kind") != "nsys":
-        raise RuntimeError(f"Expected kind=nsys in {nsys_path}, got {ns.get('kind')!r}")
+    if ns.get("kind") not in ("nsys", "xe_trace"):
+        raise RuntimeError(f"Expected kind=nsys|xe_trace in {nsys_path}, got {ns.get('kind')!r}")
     s = ns["summary"]
     g = ns.get("gpu") or {}
     eff_rounds = rounds or s.get("rounds") or 1
@@ -46,7 +46,7 @@ def compute_headroom(
     launches = float(s["total_kernel_launches"]) / eff_rounds
     ref_ms = float(reference_ms) if reference_ms is not None else win_ms
 
-    eff_bw = float(bw_gb_s) if bw_gb_s else float(g.get("bw_gb_s") or 0.0)
+    eff_bw = float(bw_gb_s) if bw_gb_s else float(g.get("bw_gb_s") or g.get("memory_bandwidth_gb_s") or 0.0)
     bw_source = "user_measured" if bw_gb_s else "trace_hardware_attr"
     warnings: list[str] = []
     if not bw_gb_s:
@@ -341,16 +341,18 @@ def advise_report(
     kind = raw.get("kind")
     if not kind and "findings" in raw and "manifest_sha256" in raw:
         kind = "manifest"
-    if kind == "nsys":
-        manifest = build_manifest(nsys_data=raw)
-    elif kind == "ncu":
-        manifest = build_manifest(ncu_data=raw)
-    elif kind == "audit":
-        manifest = build_manifest(audit_data=raw)
+    if backend == "cuda" and (raw.get("backend") in ("intel_xe", "sycl") or kind in ("xe_trace", "xe_hotspots", "xe_audit")):
+        backend = "sycl"
+    if kind in ("nsys", "xe_trace"):
+        manifest = build_manifest(nsys_data=raw, backend=backend)
+    elif kind in ("ncu", "xe_hotspots"):
+        manifest = build_manifest(ncu_data=raw, backend=backend)
+    elif kind in ("audit", "xe_audit"):
+        manifest = build_manifest(audit_data=raw, backend=backend)
     elif kind == "manifest":
         manifest = raw
     else:
-        raise RuntimeError(f"Unsupported input kind for advise: {kind!r} (expected manifest/nsys/ncu/audit)")
+        raise RuntimeError(f"Unsupported input kind for advise: {kind!r} (expected manifest/nsys/ncu/audit/xe_trace/xe_hotspots/xe_audit)")
 
     eff_fw = _detect_framework(manifest) if framework == "auto" else framework
     headroom = _load_json_report(headroom_path, ("headroom",)) if headroom_path else None

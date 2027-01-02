@@ -8,9 +8,8 @@ from typing import Any
 from .common import run_cmd
 from .docker_tool import run_cuobjdump
 
-
 _SASS_INST_RE = re.compile(r"/\*([0-9a-fA-F]+)\*/\s+(?:\{\s*)?(@!?U?P(?:T|\d+)\s+)?([A-Z][A-Z0-9_.]*)\s*(.*?);")
-_ARCH_HDR_RE = re.compile(r"code\s+for\s+(sm_\w+)", re.I)
+_ARCH_HDR_RE = re.compile(r"code\s+for\s+(sm_\w+)", re.IGNORECASE)
 _SASS_REG_RE = re.compile(r"\b(U?R\d+)\b")
 _SASS_MEM_ADDR64_RE = re.compile(r"\[(U?R\d+)\.64\b")
 _SASS_HEX_TGT_RE = re.compile(r"\b0x([0-9a-fA-F]+)\b")
@@ -25,7 +24,19 @@ _SASS_FP_ALU_BASES = {"FMNMX", "FSETP", "FSEL"}
 _SASS_INT32_BASES = {"IADD3", "IMAD", "LOP3", "PRMT", "SHF", "SHL", "SHR", "BFE", "BFI", "ISETP", "ISEL", "POPC", "LEA", "FLO", "IMNMX"}
 _SASS_CONV_BASES = {"I2FP", "F2IP", "F2FP", "I2F", "F2I", "F2F"}
 _SASS_TC_INT_BASES = {"IMMA", "BMMA", "IDP", "IDP4A", "IGMMA", "BGMMA"}
+_SASS_MMA_ONLY_BASES = {
+    "IMMA", "HMMA", "DMMA", "BMMA", "QMMA",
+    "HGMMA", "IGMMA", "BGMMA", "QGMMA", "OMMA",
+    "UTCMMA", "UTCIMMA", "UTCOMMA",
+}
+_CUB_SWEEP_SUBS = ("sweepKernel", "SweepKernel", "KeyKernel", "RegionKernel")
 _SASS_FP16_64_BASES = {"HFMA2", "HMUL2", "HADD2", "HMMA", "HGMMA", "DFMA", "DMUL", "DADD", "DMMA"}
+_SASS_FP64_BASES = {"DFMA", "DMUL", "DADD", "DMMA"}
+_SASS_ATOM_DISCARD_SUBOPS = frozenset({"ADD", "MIN", "MAX", "AND", "OR", "XOR", "INC", "DEC"})
+_SASS_BYTE_HALF_TYPES = frozenset({"U8", "S8", "U16", "S16"})
+# BAN-03 bounds: allow at most 2 byte loads/stores or 4 half loads/stores for `!can_overread` tail boundaries.
+_MAX_SCALAR_U8_OPS = 2
+_MAX_SCALAR_U16_OPS = 4
 # Archs with 1:1 FP32:INT32 pipe throughput (64 FP32/SM -> 2.0 cyc/warp vs 1.0 cyc/warp on 128-FP32 sm_86/89/90/100/120)
 _TWO_CYC_FFMA_ARCHS = frozenset({"sm_70", "sm_75", "sm_80"})
 
@@ -135,23 +146,14 @@ def _sass_compute_addr64_live_out(
     return live_out
 
 
-_DIV_LDC_OP_RE = re.compile(r"c\[[^\]]+\]\[\s*(?:[^\]]*\+\s*)?R\d+\b")
+# Exclude reserved constant bank c[0x4] (CUDA 12.4+ cudaGraphSetConditional runtime ABI handle lookup at offset 0).
+_DIV_LDC_OP_RE = re.compile(r"c\[(?:0x(?:0*[0-35-9a-fA-F]|0*[1-9a-fA-F][0-9a-fA-F]+)|[0-35-9]|[1-9]\d+)\]\[\s*(?:[^\]]*\+\s*)?R\d+\b")
 _REG_NUM_RE = re.compile(r"^R(\d+)(?:\.[A-Za-z0-9_]+)*$")
 
 
-def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tuple[
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-]:
-    """Count per-kernel SASS pipe ops, MUFU sub-opcodes, scalar F2I/I2F, byte-wide SMEM, divergent LDC c[bank][R*], and half-zeroed IMMA.16832."""
-    if cuobj:
-        res = run_cmd([cuobj, "-sass", str(binary_path)], timeout=120)
-    else:
-        res = run_cuobjdump(binary_path, ["-sass"])
+def audit_sass_binary(binary_path: Path, cuobj: str | None = None) -> dict[str, list[dict[str, Any]]]:
+    """Count per-kernel SASS pipe ops and emit orthogonal hardware/KB defect warnings."""
+    res = run_cmd([cuobj, "-sass", str(binary_path)], timeout=120) if cuobj else run_cuobjdump(binary_path, ["-sass"])
     if res.returncode != 0:
         raise RuntimeError(f"cuobjdump -sass failed on `{binary_path}` (rc={res.returncode}): {(res.stderr or res.stdout or '').strip()[:240]}")
     rows: list[dict[str, Any]] = []
@@ -160,6 +162,11 @@ def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tupl
     smem_bw_warnings: list[dict[str, Any]] = []
     div_ldc_warnings: list[dict[str, Any]] = []
     half_zero_imma_warnings: list[dict[str, Any]] = []
+    atom_discard_warnings: list[dict[str, Any]] = []
+    accidental_fp64_warnings: list[dict[str, Any]] = []
+    scalar_ldg_stg_warnings: list[dict[str, Any]] = []
+    scalar_f2i_i2f_warnings: list[dict[str, Any]] = []
+    compiler_name_heuristic_hits: list[dict[str, Any]] = []
     raw_sass = res.stdout or ""
     arch_marks = [(m.start(), m.group(1).lower()) for m in _ARCH_HDR_RE.finditer(raw_sass)]
     fn_matches = list(re.finditer(r"Function\s*:\s*", raw_sass))
@@ -177,8 +184,9 @@ def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tupl
         if not lines:
             continue
         sym = lines[0].strip()
-        tot = ffma = fp_alu = int32 = imad_arith_wh = imad_ptr = conv_packed = scalar_f2i_i2f = mufu = tc_int = fp16_64 = bars = 0
-        lds_byte = sts_byte = div_ldc = half_zero_imma_k32 = 0
+        tot = ffma = fp_alu = int32 = imad_arith_wh = imad_ptr = conv_packed = scalar_f2i_i2f = mufu = tc_int = fp16_64 = fp64 = bars = mma_ops = 0
+        lds_byte = sts_byte = div_ldc = half_zero_imma_k32 = atom_discard = 0
+        ldg_u8 = ldg_u16 = stg_u8 = stg_u16 = 0
         mufu_sub: dict[str, int] = {"RCP": 0, "RSQ": 0, "EX2": 0, "LG2": 0, "TANH": 0, "TRIG": 0}
         parsed_insts: list[tuple[int, str, str, str, list[str], str, set[str], set[str], set[str]]] = []
         has_imad_wide_or_x = False
@@ -202,6 +210,8 @@ def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tupl
         zero_regs: set[str] = set()
         for idx, (_pc, _pred, op_full, base, parts_op, operands, dsts, _addrs, _srcs) in enumerate(parsed_insts):
             tot += 1
+            if base in _SASS_MMA_ONLY_BASES:
+                mma_ops += 1
             if base in ("BRA", "CALL", "RET", "EXIT", "BRX", "BSSY", "BSYNC"):
                 zero_regs.clear()
             if base == "LDC" and _DIV_LDC_OP_RE.search(operands):
@@ -239,6 +249,21 @@ def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tupl
                 lds_byte += 1
             elif base == "STS" and any(tok in ("U8", "S8", "8") for tok in parts_op[1:]):
                 sts_byte += 1
+            elif base == "LDG" and any(tok in _SASS_BYTE_HALF_TYPES for tok in parts_op[1:]):
+                if any(tok in ("U8", "S8") for tok in parts_op[1:]):
+                    ldg_u8 += 1
+                else:
+                    ldg_u16 += 1
+            elif base == "STG" and any(tok in _SASS_BYTE_HALF_TYPES for tok in parts_op[1:]):
+                if any(tok in ("U8", "S8") for tok in parts_op[1:]):
+                    stg_u8 += 1
+                else:
+                    stg_u16 += 1
+            elif base in ("ATOMG", "ATOM") and any(tok in _SASS_ATOM_DISCARD_SUBOPS for tok in parts_op[1:]):
+                # Discarded destination register (RZ / PT) on a returning global atomic -> use fire-and-forget RED.E.*
+                at_parts = [p.strip() for p in operands.split(",") if p.strip()]
+                if (len(at_parts) >= 2 and at_parts[0] in ("PT", "RZ") and (at_parts[1] in ("RZ", "PT") or "[" in at_parts[1])) or (at_parts and at_parts[0] == "RZ"):
+                    atom_discard += 1
             if base == "IMAD" and ".HI" in op_full:
                 imad_arith_wh += 1
             elif base == "IMAD" and ".WIDE" in op_full:
@@ -265,7 +290,7 @@ def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tupl
             elif base in _SASS_INT32_BASES:
                 int32 += 1
             elif base in _SASS_CONV_BASES:
-                if base in ("F2I", "I2F", "F2F"):
+                if base in ("F2I", "I2F", "F2F") and ".F64" not in op_full and ".S64" not in op_full:
                     scalar_f2i_i2f += 1
                 else:
                     conv_packed += 1
@@ -280,6 +305,8 @@ def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tupl
                 tc_int += 1
             elif base in _SASS_FP16_64_BASES:
                 fp16_64 += 1
+                if base in _SASS_FP64_BASES:
+                    fp64 += 1
             elif base == "BAR" and ".SYNC" in op_full:
                 bars += 1
         if tot == 0:
@@ -315,14 +342,32 @@ def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tupl
             "mufu_breakdown": {k: v for k, v in mufu_sub.items() if v > 0},
             "mufu_share_pct": mufu_share,
             "tc_int_ops": tc_int,
+            "mma_ops": mma_ops,
             "fp16_64_ops": fp16_64,
+            "fp64_ops": fp64,
             "bar_sync_ops": bars,
+            "ldg_u8_ops": ldg_u8,
+            "ldg_u16_ops": ldg_u16,
+            "stg_u8_ops": stg_u8,
+            "stg_u16_ops": stg_u16,
+            "atom_discard_ops": atom_discard,
             "imad_wide_hi_cycles": round(imad_wh_cyc, 1),
             "est_arith_cycles": round(est_arith_cyc, 1),
             "est_pipe_cycles": round(est_cyc, 1),
             "imad_wide_hi_share_pct": wh_share,
         }
         rows.append(rec)
+        if "cutlass" in sym or ("cub" in sym and any(sub in sym for sub in _CUB_SWEEP_SUBS)):
+            kind_s = "cutlass" if "cutlass" in sym else "cub+SweepKernel"
+            compiler_name_heuristic_hits.append({
+                "symbol": sym,
+                "heuristic": kind_s,
+                "mma_ops": mma_ops,
+                "advice": (
+                    f"Kernel symbol `{sym}` activates undocumented `ptxas`/`cicc` `{kind_s}` name heuristic; "
+                    "replace with explicit `#pragma nv_mma_throughput` (CUDA 13.x+) + clock-locked `ablate`."
+                ),
+            })
         if div_ldc > 0:
             div_ldc_warnings.append({
                 "symbol": sym,
@@ -366,11 +411,50 @@ def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tupl
             })
         is_ex2_rcp_pair = mufu_sub["EX2"] > 0 and mufu_sub["RCP"] > 0
         non_tanh_mufu = mufu_sub["EX2"] + mufu_sub["RCP"] + mufu_sub["RSQ"]
-        offloadable_mufu = non_tanh_mufu + mufu_sub["LG2"] + mufu_sub["TRIG"]
+        # MUFU.SIN/COS (`TRIG`) is the hardware SFU target of FP64 Cody-Waite RoPE (no 3-FFMA substitute).
+        offloadable_mufu = non_tanh_mufu + mufu_sub["LG2"]
         offloadable_mufu_share = round(100.0 * (8.0 * offloadable_mufu) / est_arith_cyc, 1) if est_arith_cyc > 0 else 0.0
-        # Pure `MUFU.TANH`-only (0 EX2/RCP/RSQ/LG2/TRIG and 0 scalar F2I/I2F) is ALREADY the target
-        # single-instruction `tanh.approx.f32` activation path; only flag offloadable SFU ops or VQ_MUFU clashes.
-        if is_ex2_rcp_pair or (offloadable_mufu >= 4 and offloadable_mufu_share >= 15.0) or (mufu >= 2 and scalar_f2i_i2f > 0):
+        if atom_discard > 0:
+            atom_discard_warnings.append({
+                "symbol": sym,
+                "atom_discard_ops": atom_discard,
+                "advice": (
+                    "Global atomic with discarded destination (`ATOMG`/`ATOM` -> `RZ`/`PT`) stalls waiting for L2 return; "
+                    "emit fire-and-forget `RED.E.*` (or remove unused return value so `ptxas` lowers it)."
+                ),
+            })
+        if fp64 > 0:
+            accidental_fp64_warnings.append({
+                "symbol": sym,
+                "fp64_ops": fp64,
+                "advice": (
+                    "FP64 instructions (`DFMA`/`DMUL`/`DADD`/`DMMA`) run at 1:64 rate on consumer GPUs. "
+                    "Suffix float literals with `f` (or annotate intentional Cody-Waite/Horner FP64 RoPE with `// FP64_MATH_OK(reason=..., proof=<numeric >=20 chars>)`)."
+                ),
+            })
+        if (
+            ldg_u8 > _MAX_SCALAR_U8_OPS
+            or ldg_u16 > _MAX_SCALAR_U16_OPS
+            or stg_u8 > _MAX_SCALAR_U8_OPS
+            or stg_u16 > _MAX_SCALAR_U16_OPS
+        ):
+            scalar_ldg_stg_warnings.append({
+                "symbol": sym,
+                "ldg_u8_ops": ldg_u8,
+                "ldg_u16_ops": ldg_u16,
+                "stg_u8_ops": stg_u8,
+                "stg_u16_ops": stg_u16,
+                "advice": (
+                    "Scalar byte/half global load/store storm exceeds BAN-03 tail bounds (`LDG/STG U8 > 2` or `U16 > 4`). "
+                    "Align slice strides to 16 B (`LDG.128`/`STG.128`) or load 4 B `uint32_t` + `__funnelshift_r`/`__byte_perm` "
+                    "(or annotate unavoidable tail/scatter with `// BYTE_LDG_OK(reason=..., proof=<numeric >=20 chars>)`)."
+                ),
+            })
+        # Pure `MUFU.TANH`-only (or `MUFU.SIN/COS` with 0 EX2/RCP/RSQ/LG2 and 0 scalar FP32 F2I/I2F)
+        # is already the target hardware path; only flag offloadable SFU ops or FP32 VQ_MUFU clashes.
+        emitted_mufu_warn = False
+        if is_ex2_rcp_pair or (offloadable_mufu >= 4 and offloadable_mufu_share >= 15.0) or (non_tanh_mufu + mufu_sub["LG2"] + mufu_sub["TANH"] >= 2 and scalar_f2i_i2f > 0):
+            emitted_mufu_warn = True
             is_high_mufu = (
                 is_ex2_rcp_pair
                 or non_tanh_mufu >= 8
@@ -400,12 +484,60 @@ def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tupl
                 "scalar_f2i_i2f_ops": scalar_f2i_i2f,
                 "advice": "; ".join(hints),
             })
+        f2i_cyc = 8.0 * scalar_f2i_i2f
+        if not emitted_mufu_warn and scalar_f2i_i2f >= 8 and est_arith_cyc > 0 and (f2i_cyc / est_arith_cyc) >= 0.15:
+            scalar_f2i_i2f_warnings.append({
+                "symbol": sym,
+                "scalar_f2i_i2f_ops": scalar_f2i_i2f,
+                "scalar_f2i_i2f_share_pct": round(100.0 * f2i_cyc / est_arith_cyc, 1),
+                "advice": (
+                    f"{scalar_f2i_i2f}x standalone scalar F2I/I2F/F2F (8.0 cyc/warp on VQ_MUFU) consumes "
+                    f"{100.0 * f2i_cyc / est_arith_cyc:.1f}% of arith cycles; use `cvt.pack.sat.s8.s32.b32` (`2x F2IP.S8`), "
+                    "`I2FP`, or magic-bias `0x4B400000` (`12582912.0f`)."
+                ),
+            })
     rows.sort(key=lambda r: (-r["imad_wide_hi_cycles"], -r["est_pipe_cycles"]))
     warnings.sort(key=lambda w: -w["imad_wide_hi_cycles"])
     mufu_warnings.sort(key=lambda w: (0 if w.get("severity") == "HIGH" else 1, -w["mufu_cycles"], -w["scalar_f2i_i2f_ops"]))
     smem_bw_warnings.sort(key=lambda w: -(w["lds_byte_ops"] + w["sts_byte_ops"]))
     div_ldc_warnings.sort(key=lambda w: -w["divergent_ldc_ops"])
     half_zero_imma_warnings.sort(key=lambda w: -w["half_zero_imma_k32_ops"])
-    return rows, warnings, mufu_warnings, smem_bw_warnings, div_ldc_warnings, half_zero_imma_warnings
+    atom_discard_warnings.sort(key=lambda w: -w["atom_discard_ops"])
+    accidental_fp64_warnings.sort(key=lambda w: -w["fp64_ops"])
+    scalar_ldg_stg_warnings.sort(key=lambda w: -(w["ldg_u8_ops"] + w["ldg_u16_ops"] + w["stg_u8_ops"] + w["stg_u16_ops"]))
+    scalar_f2i_i2f_warnings.sort(key=lambda w: -w["scalar_f2i_i2f_ops"])
+    return {
+        "rows": rows,
+        "imad_wide_hi_warnings": warnings,
+        "mufu_offload_warnings": mufu_warnings,
+        "smem_byte_wide_warnings": smem_bw_warnings,
+        "divergent_ldc_warnings": div_ldc_warnings,
+        "half_zero_imma_k32_warnings": half_zero_imma_warnings,
+        "atom_discard_warnings": atom_discard_warnings,
+        "accidental_fp64_warnings": accidental_fp64_warnings,
+        "scalar_ldg_stg_warnings": scalar_ldg_stg_warnings,
+        "scalar_f2i_i2f_warnings": scalar_f2i_i2f_warnings,
+        "compiler_name_heuristic_hits": compiler_name_heuristic_hits,
+    }
+
+
+def _audit_sass_pipe_cycles(binary_path: Path, cuobj: str | None = None) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
+    """Legacy 6-tuple wrapper over `audit_sass_binary`."""
+    res = audit_sass_binary(binary_path, cuobj=cuobj)
+    return (
+        res["rows"],
+        res["imad_wide_hi_warnings"],
+        res["mufu_offload_warnings"],
+        res["smem_byte_wide_warnings"],
+        res["divergent_ldc_warnings"],
+        res["half_zero_imma_k32_warnings"],
+    )
 
 

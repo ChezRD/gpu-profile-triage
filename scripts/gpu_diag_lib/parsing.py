@@ -315,7 +315,9 @@ def _load_json_report(path: Path, expected_kinds: tuple[str, ...] | None = None)
         kind = data.get("kind")
         if not kind and "findings" in data and "manifest_sha256" in data:
             kind = "manifest"
-        if kind not in expected_kinds:
+        _xe_equiv = {"nsys": "xe_trace", "ncu": "xe_hotspots", "audit": "xe_audit"}
+        _allowed = set(expected_kinds) | {_xe_equiv[k] for k in expected_kinds if k in _xe_equiv}
+        if kind not in _allowed:
             raise RuntimeError(f"`{path}` has kind={kind!r}; expected one of {expected_kinds}.")
     return data
 

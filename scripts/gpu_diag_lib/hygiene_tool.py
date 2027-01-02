@@ -5,18 +5,25 @@ import json
 import re
 import shutil
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from .common import get_work_tmp_root, run_cmd
 from .cuda_ast import mask_cpp, prefetch_cuda_asts
-from .kb_routing import surface_kb_pairs_for_signals
 from .hygiene_scanners import (
+    _scan_compiler_pragma_opportunities,
+    _scan_cross_ctx_hazards,
     _scan_dead_helpers,
     _scan_naming_recommendations,
+    _scan_stub_and_deadlock_defects,
     _scan_sync_hazards,
     _scan_tu_zoo_and_contracts,
 )
+from .if_constexpr_ast import scan_if_constexpr_defects
+from .kb_routing import surface_kb_pairs_for_signals
+from .smem_align_ast import scan_smem_cvta_align_defects
+from .splitk_ast import scan_splitk_defects
 
 _STATIC_BANS: list[tuple[str, re.Pattern[str], str]] = [
     ("BAN-14_MMA_H", re.compile(r"#\s*include\s*[<\"](?:[^>\"]*/)?mma\.h[>\"]"), "Forbidden `<mma.h>` header (use direct PTX `mma.sync`)"),
@@ -26,6 +33,32 @@ _STATIC_BANS: list[tuple[str, re.Pattern[str], str]] = [
     ("BAN-18_FP16OUT", re.compile(r"\bfp16out\b|\bEP_HALF\b"), "Forbidden FP16 output epilogue (`fp16out`/`EP_HALF`)"),
 ]
 _ARCH_IFDEF_RE = re.compile(r"^\s*#\s*(?:if|ifdef|elif)\b[^\n]*__CUDA_ARCH__")
+_ARCH_PRAGMA_IF_RE = re.compile(r"^\s*#\s*(?:if|ifdef)\b[^\n]*__CUDA_ARCH__")
+_MMA_TP_PRAGMA_LINE_RE = re.compile(r"^\s*#\s*pragma\s+nv_mma_throughput\b")
+_ENDIF_LINE_RE = re.compile(r"^\s*#\s*endif\b")
+
+
+def cuda_arch_ifdef_exempt_lines(code_str_lines: list[str]) -> set[int]:
+    """Return 1-based `#if`/`#ifdef __CUDA_ARCH__` lines guarding only `#pragma nv_mma_throughput`."""
+    exempt: set[int] = set()
+    n = len(code_str_lines)
+    for i, ln in enumerate(code_str_lines):
+        if not _ARCH_PRAGMA_IF_RE.search(ln) or re.search(r"!\s*defined\s*\(\s*__CUDA_ARCH__\s*\)", ln):
+            continue
+        pragma_hits = 0
+        for j in range(i + 1, n):
+            s = code_str_lines[j].strip()
+            if not s:
+                continue
+            if _ENDIF_LINE_RE.match(s):
+                if pragma_hits >= 1:
+                    exempt.add(i + 1)
+                break
+            if _MMA_TP_PRAGMA_LINE_RE.match(s):
+                pragma_hits += 1
+                continue
+            break
+    return exempt
 
 
 def _find_jscpd_bin() -> str | None:
@@ -106,9 +139,7 @@ def _span_is_sig_tail_short_prologue(code_lines: list[str], start: int, end: int
                     brace_pos = i + 1 + m_open.end()
                     break
                 # Span ends cleanly at `)` of a multi-line parameter list with zero body statements
-                if not has_stmt_punct and not frag[i + 1 :].strip():
-                    return True
-                return False
+                return bool(not has_stmt_punct and not frag[i + 1:].strip())
             if depth == 0 and not has_stmt_punct:
                 m_open = _SIG_CLOSE_QUAL_RE.match(frag[i + 1 :])
                 if m_open and not _CTRL_KW_BEFORE_PAREN_RE.search(frag[:i]):
@@ -154,7 +185,7 @@ def _run_jscpd_clones(
     try:
         cmd = [
             jscpd_bin,
-            "--formats-exts", "cpp:cu,cuh,hpp,h,cpp",
+            "--formats-exts", "cpp:cu,cuh,hpp,h,cpp,c,tmpl",
             "--min-lines", str(max(1, min_lines)),
             "--min-tokens", str(max(1, min_tokens)),
             "--reporters", "json",
@@ -298,11 +329,15 @@ def run_hygiene(
         "hardcoded_launch_magic": 0,
         "smem_bank_conflict_risks": 0,
         "sync_hazards": 0,
+        "cross_ctx_hazards": 0,
+        "splitk_hazards": 0,
         "unroll_hazards": 0,
         "dead_helper_count": 0,
         "duplicate_clones": 0,
         "duplicate_lines": 0,
         "naming_recommendations": 0,
+        "compiler_name_hacks": 0,
+        "mma_throughput_opportunities": 0,
     }
     file_stats: list[dict[str, Any]] = []
     file_texts: dict[Path, str] = {f: f.read_bytes().decode("utf-8", errors="replace") for f in files}
@@ -332,6 +367,7 @@ def run_hygiene(
 
         code_lines = mask_cpp(txt, mask_strings=True).splitlines()
         code_with_str_lines = mask_cpp(txt, mask_strings=False).splitlines()
+        arch_exempt = cuda_arch_ifdef_exempt_lines(code_with_str_lines) if (check_arch_ifdef and is_cu) else set()
         for idx, ln in enumerate(lines, 1):
             if any(ord(ch) >= 128 for ch in ln):
                 non_ascii_lines.append(idx)
@@ -340,7 +376,7 @@ def run_hygiene(
             stripped = ln.strip()
             if not code_str_ln.strip():
                 continue
-            if check_arch_ifdef and is_cu and _ARCH_IFDEF_RE.search(code_str_ln):
+            if check_arch_ifdef and is_cu and _ARCH_IFDEF_RE.search(code_str_ln) and idx not in arch_exempt:
                 arch_lines.append(idx)
                 counts["arch_ifdef_hits"] += 1
                 violations.append({
@@ -386,6 +422,20 @@ def run_hygiene(
 
     _scan_tu_zoo_and_contracts(files, violations, counts)
     _scan_sync_hazards(files, violations, counts)
+    c_extra_files: list[Path] = []
+    for sp in src_paths:
+        if sp.is_dir():
+            for cp in sorted(sp.rglob("*.c")):
+                rp = cp.resolve()
+                if rp not in seen:
+                    seen.add(rp)
+                    c_extra_files.append(cp)
+    _scan_cross_ctx_hazards([*files, *c_extra_files], violations, counts)
+    _scan_stub_and_deadlock_defects(files, violations, counts)
+    scan_smem_cvta_align_defects(files, violations, counts)
+    scan_splitk_defects(files, violations, counts)
+    scan_if_constexpr_defects(files, violations, counts)
+    _scan_compiler_pragma_opportunities(files, violations, counts)
     naming_recs = _scan_naming_recommendations(files) if check_naming else []
     counts["naming_recommendations"] = len(naming_recs)
 

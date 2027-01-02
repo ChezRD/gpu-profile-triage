@@ -32,6 +32,18 @@ SASS_METHOD_SIGNATURES: dict[str, dict[str, Any]] = {
         ],
         "note": "128-bit aligned global vector transfers (with any cache modifier) and zero scalarized U8/U16 degradation.",
     },
+    "dp4a_s8": {
+        "require_any": [r"\bIDP\.4A\.S8\b"],
+        "require_all": [],
+        "forbid_any": [r"\bHMMA\b", r"\bIMAD\.WIDE\b"],
+        "note": "Pascal/legacy sm_61 INT8 dp4a path (allows native epilogue I2F since I2FP requires sm_80+).",
+    },
+    "dp4a_s8_sm70": {
+        "require_any": [r"\bIDP\.4A\.S8\b"],
+        "require_all": [],
+        "forbid_any": [r"\bHMMA\b"],
+        "note": "Volta sm_70 INT8 dp4a path (allows Volta 64-bit pointer-stride IMAD.WIDE in prologue/epilogue; audit_tool enforces 0 arithmetic IMAD.WIDE/HI).",
+    },
     "imma_s8": {
         "require_any": [
             r"\bIMMA\.(?:16832|8816)\.(?:S8|U8)(?:\.(?:S8|U8))?(?:\.SAT)?\b",
@@ -41,6 +53,22 @@ SASS_METHOD_SIGNATURES: dict[str, dict[str, Any]] = {
         "forbid_any": [r"\bHMMA\b", r"\bI2F\b"],
         "note": "Pure INT8 (S8/U8/mixed) Tensor Core or dp4a path with zero FP16 HMMA or I2F fallback.",
     },
+    "imma_s8_sm80": {
+        "require_any": [
+            r"\bIMMA\.16832\.(?:S8|U8)(?:\.(?:S8|U8))?(?:\.SAT)?\b",
+        ],
+        "require_all": [],
+        "forbid_any": [r"\bHMMA\b"],
+        "note": "Ampere datacenter sm_80 IMMA.16832.S8 path (sm_80 hardware lowers cvt.rn.f32.s32 to I2F rather than sm_86+ I2FP.F32.S32).",
+    },
+    "attn_imma_s8": {
+        "require_any": [
+            r"\bIMMA\.(?:16832|8816)\.(?:S8|U8)(?:\.(?:S8|U8))?(?:\.SAT)?\b",
+        ],
+        "require_all": [],
+        "forbid_any": [r"\bHMMA\b", r"\bI2F(?!\.RP\b)\b"],
+        "note": "Attention IMMA.S8 verify path (forbids HMMA and all data-path I2F conversions; allows nvcc I2F.RP emitted for runtime int/int prologue division).",
+    },
     "imma_u8": {
         "require_any": [
             r"\bIMMA\.(?:16832|8816)\.(?:U8\.(?:S8|U8)|S8\.U8)(?:\.SAT)?\b",
@@ -49,6 +77,14 @@ SASS_METHOD_SIGNATURES: dict[str, dict[str, Any]] = {
         "require_all": [],
         "forbid_any": [r"\bHMMA\b", r"\bI2F\b"],
         "note": "Unsigned or mixed-sign INT8 (U8.S8 / S8.U8 / U8.U8, optional .SAT) Tensor Core or dp4a path with zero HMMA/I2F fallback.",
+    },
+    "imma_s4": {
+        "require_any": [
+            r"\bIMMA\.(?:16864|8832)\.(?:S4|U4)(?:\.(?:S4|U4))?(?:\.SAT)?\b",
+        ],
+        "require_all": [],
+        "forbid_any": [r"\bHMMA\b"],
+        "note": "Native INT4 (IMMA.16864.S4.S4 on sm_80..sm_89 or 8832 on sm_75) with zero HMMA fallback.",
     },
     "bmma_1bit": {
         "require_any": [r"\bBMMA\b"],
@@ -209,10 +245,76 @@ SASS_METHOD_SIGNATURES: dict[str, dict[str, Any]] = {
         "forbid_any": [r"\bLDC(?:\.[A-Z0-9]+)*\b[^\n]*c\[[^\]]+\]\[\s*(?:[^\]]*\+\s*)?R\d+\b"],
         "note": "Zero divergent constant-cache `LDC c[bank][R*]` lookups (11.0x slower than 4-word `table16` PRMT register LUT on sm_89).",
     },
+    "hmma_884": {
+        "require_any": [r"\bHMMA\.884\b"],
+        "require_all": [],
+        "forbid_any": [],
+        "note": "Volta sm_70 HMMA.884 Tensor Core instructions (M>=16 FP16-staged path).",
+    },
+    "imma_8816_s8": {
+        "require_any": [r"\bIMMA\.8816\.S8\.S8\b"],
+        "require_all": [],
+        "forbid_any": [r"\bHMMA\b"],
+        "note": "Turing sm_75 native INT8 Tensor Core IMMA.8816.S8.S8 with zero HMMA fallback.",
+    },
+    "imma_8832_s4": {
+        "require_any": [r"\bIMMA\.8832\.S4\.S4\b"],
+        "require_all": [],
+        "forbid_any": [r"\bHMMA\b"],
+        "note": "Turing sm_75 native INT4 Tensor Core IMMA.8832.S4.S4 with zero HMMA fallback.",
+    },
+    "bmma_88128_xor": {
+        "require_any": [r"\bBMMA\.88128\.XOR\.POPC\b"],
+        "require_all": [],
+        "forbid_any": [r"\bHMMA\b"],
+        "note": "Turing sm_75 1-bit Binary Tensor Core BMMA.88128.XOR.POPC.",
+    },
+    "bmma_168256_and": {
+        "require_any": [r"\bBMMA\.168256\.AND\.POPC\b"],
+        "require_all": [],
+        "forbid_any": [r"\bHMMA\b"],
+        "note": "Ampere/Ada/Hopper 1-bit Binary Tensor Core BMMA.168256.AND.POPC (sm_80..sm_90a).",
+    },
+    "wgmma_mma": {
+        "require_any": [r"\b(?:QGMMA|IGMMA|HGMMA|WGMMA)\b"],
+        "require_all": [],
+        "forbid_any": [],
+        "note": "Hopper sm_90a warpgroup-level async Tensor Core MMA (QGMMA/IGMMA/HGMMA).",
+    },
+    "tcgen05_utcmma": {
+        "require_any": [r"\bUTC(?:IMMA|OMMA|HMMA)\b"],
+        "require_all": [],
+        "forbid_any": [],
+        "note": "Blackwell DC sm_100a/sm_103a 5th-gen tcgen05 TMEM Tensor Core instructions.",
+    },
+    "credux_f32": {
+        "require_any": [r"\bCREDUX\.(?:MAX|MIN)\.F32\b"],
+        "require_all": [],
+        "forbid_any": [],
+        "note": "Blackwell DC sm_100a-only hardware FP32 warp reduction (rejected on sm_120a).",
+    },
+    "omma_sf": {
+        "require_any": [r"\bOMMA\.SF\.16864\b"],
+        "require_all": [],
+        "forbid_any": [],
+        "note": "Consumer Blackwell sm_120a/sm_121a block-scaled FP4 Tensor Core OMMA.SF.16864.",
+    },
+    "ldsm_mt1616": {
+        "require_any": [r"\bLDSM\.8\.MT1616\b"],
+        "require_all": [],
+        "forbid_any": [],
+        "note": "Blackwell sm_120a+ 8-bit 16x16 transposed matrix load from SMEM (LDSM.8.MT1616).",
+    },
+    "pdl_gdc": {
+        "require_any": [],
+        "require_all": [r"\bACQBULK\b", r"\bPREEXIT\b"],
+        "forbid_any": [],
+        "note": "Hopper+ sm_90+ Programmatic Dependent Launch (griddepcontrol.wait + launch_dependents).",
+    },
 }
 
-_FUNC_HDR_RE = re.compile(r"^\s*Function\s*:\s*(\S+)", re.M)
-_ARCH_HDR_RE = re.compile(r"^\s*code\s+for\s+(sm_\w+)", re.M | re.I)
+_FUNC_HDR_RE = re.compile(r"^\s*Function\s*:\s*(\S+)", re.MULTILINE)
+_ARCH_HDR_RE = re.compile(r"^\s*code\s+for\s+(sm_\w+)", re.MULTILINE | re.IGNORECASE)
 _SASS_ADDR_INSN_RE = re.compile(r"^\s*/\*([0-9a-fA-F]+)\*/\s+(.*)$")
 
 
@@ -291,7 +393,7 @@ def _load_signatures(custom_path: Path | None) -> dict[str, dict[str, Any]]:
 
 
 def _match_counts(patterns: list[str], insn_text: str) -> dict[str, int]:
-    return {p: len(re.findall(p, insn_text, re.I)) for p in patterns}
+    return {p: len(re.findall(p, insn_text, re.IGNORECASE)) for p in patterns}
 
 
 def verify_sass_binary(
@@ -330,7 +432,7 @@ def verify_sass_binary(
         )
 
     if kernel_regex:
-        kpat = re.compile(kernel_regex, re.I)
+        kpat = re.compile(kernel_regex, re.IGNORECASE)
         funcs = [f for f in all_funcs if kpat.search(f["mangled"]) or kpat.search(f["demangled"])]
         if not funcs:
             avail = [f["demangled"] for f in all_funcs[:12]]
@@ -453,7 +555,7 @@ _OPCODE_BUCKETS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
-_RES_ARCH_RE = re.compile(r"(?:^|\b)(?:arch\s*=\s*|code\s+for\s+)(sm_\w+)", re.I)
+_RES_ARCH_RE = re.compile(r"(?:^|\b)(?:arch\s*=\s*|code\s+for\s+)(sm_\w+)", re.IGNORECASE)
 
 
 def _parse_resource_usage(res_text: str) -> dict[tuple[str, str], dict[str, int]]:
@@ -520,7 +622,7 @@ def inspect_sass_binary(
     if resources_only and sass_text_override is None and not grep_regex:
         all_keys = list(res_map.keys())
         dem_map = _demangle_names([nm for _, nm in all_keys])
-        kpat = re.compile(kernel_regex, re.I) if kernel_regex else None
+        kpat = re.compile(kernel_regex, re.IGNORECASE) if kernel_regex else None
         funcs_out: list[dict[str, Any]] = []
         for arch_k, raw_name in all_keys:
             dem = dem_map.get(raw_name, raw_name)
@@ -567,7 +669,7 @@ def inspect_sass_binary(
         )
 
     if kernel_regex:
-        kpat = re.compile(kernel_regex, re.I)
+        kpat = re.compile(kernel_regex, re.IGNORECASE)
         funcs = [f for f in all_funcs if kpat.search(f["mangled"]) or kpat.search(f["demangled"])]
         if not funcs:
             avail = [f["demangled"] for f in all_funcs[:12]]
@@ -578,7 +680,7 @@ def inspect_sass_binary(
     else:
         funcs = all_funcs
 
-    gpat = re.compile(grep_regex, re.I) if grep_regex else None
+    gpat = re.compile(grep_regex, re.IGNORECASE) if grep_regex else None
     ctx_n = max(0, int(context_lines))
     funcs_out = []
     for f in funcs:

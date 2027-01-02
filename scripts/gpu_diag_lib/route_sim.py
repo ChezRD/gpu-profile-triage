@@ -25,8 +25,8 @@ def load_router_trace(path: Path, phase: str | None = None) -> dict[int, list[tu
                 layers[int(rec["layer"])].append((int(rec["t"]), [int(e) for e in rec["experts"]]))
             except (ValueError, KeyError, TypeError) as exc:
                 raise RuntimeError(f"{path}:{line_no}: malformed router trace line ({exc})") from exc
-    for lid in layers:
-        layers[lid].sort(key=lambda x: x[0])
+    for evs in layers.values():
+        evs.sort(key=lambda x: x[0])
     return dict(layers)
 
 

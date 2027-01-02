@@ -94,7 +94,7 @@ def run_ablation(
         raise RuntimeError("Provide `--champion <cmd>` for `ablate`.")
     if not variants:
         raise RuntimeError("Provide at least one `--variant name=<cmd>` for `ablate`.")
-    m_re = re.compile(metric_regex, re.M) if metric_regex else None
+    m_re = re.compile(metric_regex, re.MULTILINE) if metric_regex else None
 
     with gpu_lock(gpu=gpu_idx, enabled=use_gpu_lock), locked_gpu_clocks(clocks_mhz, gpu_idx=gpu_idx):
         champ = _time_command(

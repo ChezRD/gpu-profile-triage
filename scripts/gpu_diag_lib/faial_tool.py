@@ -23,7 +23,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -34,14 +36,16 @@ from .common import (
     parse_mixed_json_objects,
     run_cmd,
 )
-from .docker_tool import DockerExecSession, acquire_docker_session, run_in_docker_session
-
-
+from .docker_tool import (
+    DockerExecSession,
+    acquire_docker_session,
+    docker_namespace,
+    resolve_fail_fast,
+    resolve_jobs,
+    run_in_docker_session,
+)
 from .faial_ast import (
     _CAT_JSON_SHIM_SH,
-    _FAIAL_COST_UNDEF_VAR_RE,
-    _FAIAL_COST_UNKNOWN_CALL_RE,
-    _FAIAL_COST_UNKNOWN_READ_RE,
     _FAIAL_FATAL_RE,
     _FAIAL_QF_BV_NOTE_RE,
     _FAIAL_WARN_RE,
@@ -51,6 +55,16 @@ from .faial_ast import (
     _parse_block_dim_threads,
     _summarize_faial_error,
     fold_cu_to_json_ast,
+)
+from .faial_tool_parts.cost_eval import evaluate_cost_mode
+from .faial_tool_parts.drf_eval import evaluate_drf_mode
+from .verify_cache import (
+    acquire_cpu_slot,
+    build_verify_cache_key,
+    hash_cuda_tu_closure,
+    read_verify_cache,
+    verify_cache_enabled,
+    write_verify_cache,
 )
 
 __all__ = [
@@ -79,6 +93,16 @@ def resolve_faial_backend(
     return "docker", {}
 
 
+_CTA_BARRIER_SOURCE_RE = re.compile(
+    r"\b__syncthreads(?:_count|_and|_or)?\s*\("
+    r"|\b(?:bar|barrier)(?:\.cta)?\.(?:sync|arrive)(?:\.aligned)?\b"
+)
+_ORIG_RUN_CMD = run_cmd
+_ORIG_ACQUIRE_DOCKER_SESSION = acquire_docker_session
+_ORIG_RUN_IN_DOCKER_SESSION = run_in_docker_session
+_ORIG_RESOLVE_FAIAL_BACKEND = resolve_faial_backend
+
+
 def run_faial(
     target: Path,
     *,
@@ -100,9 +124,12 @@ def run_faial(
     array_name: str | None = None,
     strict_cost: bool = False,
     ua_overfetch_ratio: float = 2.0,
+    include_header_kernels: bool = False,
     image: str = FAIAL_DOCKER_IMAGE_DEFAULT,
     auto_build: bool | None = None,
     reuse_mode: str | None = None,
+    jobs: int | None = None,
+    fail_fast: bool | None = None,
 ) -> dict[str, Any]:
     """Run Faial (`drf`, `bc`, `ua`, `ua-sat`, `active`, `cost`, or `all`) over a reusable warm Docker session."""
     if not target.exists():
@@ -124,10 +151,54 @@ def run_faial(
         modes_to_run = ["drf", "bc", "ua"]
     elif mode == "cost":
         modes_to_run = ["bc", "ua"]
-    elif mode in ("drf", "bc", "ua", "ua-sat", "active", "count"):
+    elif mode in ("drf", "sync", "bc", "ua", "ua-sat", "active", "count"):
         modes_to_run = [mode]
     else:
-        raise RuntimeError(f"Unsupported faial mode `{mode}` (expected drf|bc|ua|ua-sat|active|cost|all)")
+        raise RuntimeError(f"Unsupported faial mode `{mode}` (expected drf|sync|bc|ua|ua-sat|active|count|cost|all)")
+
+    faial_cache_key: str | None = None
+    unmocked = (
+        run_cmd is _ORIG_RUN_CMD
+        and acquire_docker_session is _ORIG_ACQUIRE_DOCKER_SESSION
+        and run_in_docker_session is _ORIG_RUN_IN_DOCKER_SESSION
+        and resolve_faial_backend is _ORIG_RESOLVE_FAIAL_BACKEND
+    )
+    if unmocked and verify_cache_enabled() and reuse_mode is None:
+        tu_sha = hash_cuda_tu_closure(target.resolve(), inc_dirs)
+        if tu_sha is not None:
+            import hashlib as _hl
+
+            extra_hashes: dict[str, str] = {}
+            for lbl, ep in (("rules", rules_path), ("shims", shims_path), ("atomic", DOCKER_DIR / "faial_shims" / "cuda" / "atomic")):
+                if ep is not None and ep.is_file():
+                    extra_hashes[lbl] = _hl.sha256(ep.read_bytes()).hexdigest()
+            faial_cache_key = build_verify_cache_key(
+                "faial",
+                {
+                    "tu_sha": tu_sha,
+                    "extra": extra_hashes,
+                    "ns": docker_namespace(),
+                    "image": image,
+                    "mode": mode,
+                    "arch": arch,
+                    "block_dim": str(block_dim),
+                    "grid_dim": grid_dim,
+                    "kernel": kernel,
+                    "defines": sorted(defines or ()),
+                    "params": sorted(params or ()),
+                    "instantiations": list(instantiations or ()),
+                    "fold_constexpr": bool(fold_constexpr),
+                    "strict_cost": bool(strict_cost),
+                    "ua_overfetch_ratio": float(ua_overfetch_ratio),
+                    "include_header_kernels": bool(include_header_kernels),
+                    "logic": logic,
+                    "array_name": array_name,
+                },
+            )
+            hit = read_verify_cache(faial_cache_key)
+            if hit is not None:
+                hit["source"] = str(target.resolve())
+                return hit
 
     tmp_root = get_work_tmp_root()
     work_dir = Path(tempfile.mkdtemp(prefix="gd_faial_", dir=str(tmp_root)))
@@ -201,6 +272,17 @@ def run_faial(
                 session is not None
                 and docker_meta.get("is_managed_image", docker_meta.get("image") == FAIAL_DOCKER_IMAGE_DEFAULT)
             )
+            eff_modes = list(modes_to_run)
+            if mode == "all" and patched_faial and "sync" not in eff_modes:
+                try:
+                    _src_txt = actual_target.read_text(encoding="utf-8", errors="replace")
+                except Exception:
+                    _src_txt = ""
+                if _CTA_BARRIER_SOURCE_RE.search(_src_txt):
+                    eff_modes.append("sync")
+
+            eff_fail_fast = resolve_fail_fast(fail_fast)
+            cancel_event: threading.Event | None = threading.Event() if eff_fail_fast else None
 
             def _exec_faial_bin(
                 bin_name: str,
@@ -209,19 +291,29 @@ def run_faial(
                 env: dict[str, str],
                 timeout: int,
             ) -> subprocess.CompletedProcess[str]:
+                cancel_kw: dict[str, Any] = {"cancel_event": cancel_event} if cancel_event is not None else {}
                 if session is not None:
-                    return run_in_docker_session(session, f"/opt/faial/bin/{bin_name}", args, timeout=timeout, env=env)
+                    return run_in_docker_session(
+                        session,
+                        f"/opt/faial/bin/{bin_name}",
+                        args,
+                        timeout=timeout,
+                        env=env,
+                        **cancel_kw,
+                    )
                 host_env = {**os.environ, **{k: v for k, v in env.items() if k != "LD_LIBRARY_PATH"}}
                 if "PATH" in env:
                     host_env["PATH"] = f"{work_dir}:{os.environ.get('PATH', '')}"
                 if Path("/opt/faial/lib").is_dir():
                     prev_ld = os.environ.get("LD_LIBRARY_PATH", "")
                     host_env["LD_LIBRARY_PATH"] = f"/opt/faial/lib:{prev_ld}" if prev_ld else "/opt/faial/lib"
-                return run_cmd([host_faial_bins[bin_name], *args], timeout=timeout, env=host_env)
+                with acquire_cpu_slot(cancel_event=cancel_event):
+                    return run_cmd([host_faial_bins[bin_name], *args], timeout=timeout, env=host_env, **cancel_kw)
 
             def _get_precomputed_json(for_cost: bool) -> tuple[Path | None, str | None, dict[str, Any]]:
-                if for_cost in precomputed_cache:
-                    return precomputed_cache[for_cost]
+                cache_key = bool(for_cost and not patched_faial)
+                if cache_key in precomputed_cache:
+                    return precomputed_cache[cache_key]
                 clang_flags: list[str] = ["--print-id"]
                 if session is None:
                     shims_dir = (DOCKER_DIR / "faial_shims").resolve()
@@ -239,7 +331,7 @@ def run_faial(
                     clang_flags.append(f"-D{df}")
                 if shims_path is not None:
                     clang_flags.extend(["-include", str(shims_path.resolve())])
-                if for_cost and not patched_faial:
+                if cache_key:
                     if not warp_shim_file.is_file():
                         warp_shim_file.write_text(_WARP_SHIMS_CUH, encoding="utf-8")
                     clang_flags.extend(["-include", str(warp_shim_file)])
@@ -255,24 +347,27 @@ def run_faial(
                 )
                 if res.returncode != 0:
                     err_msg = (res.stderr or res.stdout or "").strip()[-400:]
-                    precomputed_cache[for_cost] = (None, f"cu-to-json failed (rc={res.returncode}): {err_msg}", {})
-                    return precomputed_cache[for_cost]
+                    precomputed_cache[cache_key] = (None, f"cu-to-json failed (rc={res.returncode}): {err_msg}", {})
+                    return precomputed_cache[cache_key]
                 try:
                     ast = json.loads(res.stdout)
                 except Exception as exc:
-                    precomputed_cache[for_cost] = (None, f"cu-to-json emitted invalid JSON: {exc}", {})
-                    return precomputed_cache[for_cost]
+                    precomputed_cache[cache_key] = (None, f"cu-to-json emitted invalid JSON: {exc}", {})
+                    return precomputed_cache[cache_key]
                 folded_ast, meta = fold_cu_to_json_ast(
                     ast,
                     fold_constexpr=fold_constexpr,
                     kernel_filter=(kernel or ""),
+                    target_file=str(target.resolve()),
+                    include_header_kernels=bool(include_header_kernels),
                 )
-                out_json = work_dir / ("ast_cost.json" if for_cost else "ast_drf.json")
+                out_json = work_dir / ("ast_cost.json" if cache_key else "ast_drf.json")
                 out_json.write_text(json.dumps(folded_ast), encoding="utf-8")
-                precomputed_cache[for_cost] = (out_json, None, meta)
-                return precomputed_cache[for_cost]
+                precomputed_cache[cache_key] = (out_json, None, meta)
+                return precomputed_cache[cache_key]
 
             drf_res: dict[str, Any] | None = None
+            sync_res: dict[str, Any] | None = None
             cost_results: dict[str, Any] = {}
             failures: list[str] = []
             cost_warnings: list[str] = []
@@ -308,7 +403,10 @@ def run_faial(
                         if (
                             isinstance(pr, dict)
                             and pr.get("kind") == "FunctionTemplateDecl"
-                            and not any(isinstance(s, dict) and s.get("kind") == "FunctionDecl" for s in (pr.get("inner") or []))
+                            and not any(
+                                isinstance(s, dict) and s.get("kind") in ("FunctionDecl", "CXXMethodDecl")
+                                for s in (pr.get("inner") or [])
+                            )
                         ):
                             continue
                         kept_in.append(pr)
@@ -354,20 +452,108 @@ def run_faial(
                 except Exception:
                     return {}
 
-            for m in modes_to_run:
+            precomputed_by_mode: dict[str, tuple[Path | None, str | None, dict[str, Any]]] = {}
+            for _m_pre in eff_modes:
+                _jp_pre, _pe_pre, _meta_pre = _get_precomputed_json(for_cost=_m_pre not in ("drf", "sync"))
+                precomputed_by_mode[_m_pre] = (_jp_pre, _pe_pre, _meta_pre)
+                if _meta_pre:
+                    ast_meta = _meta_pre
+
+            ph_ks = (ast_meta or {}).get("pruned_header_kernels") or []
+            ph_fs = (ast_meta or {}).get("pruned_header_files") or []
+            if ph_ks and ph_fs:
+                all_notes.append(
+                    f"Isolated target file `{target.name}`: skipped {len(ph_ks)} kernel(s) from transitively "
+                    f"included header(s) {', '.join(ph_fs[:4])}; pass `--include-header-kernels` to analyze them too."
+                )
+
+            def _run_one_mode(
+                m: str,
+            ) -> tuple[
+                str,
+                dict[str, Any] | None,
+                dict[str, Any] | None,
+                dict[str, Any],
+                list[str],
+                list[str],
+                list[str],
+                list[str],
+                list[str],
+            ]:
+                drf_res: dict[str, Any] | None = None
+                sync_res: dict[str, Any] | None = None
+                cost_results: dict[str, Any] = {}
+                failures: list[str] = []
+                cost_warnings: list[str] = []
+                all_warnings: list[str] = []
+                all_notes: list[str] = []
+                kernels_analyzed: list[str] = []
+                exec_tmp_m = work_dir / f"tmp_{m}"
+                exec_tmp_m.mkdir(parents=True, exist_ok=True)
+
+                def _mode_result() -> tuple[
+                    str,
+                    dict[str, Any] | None,
+                    dict[str, Any] | None,
+                    dict[str, Any],
+                    list[str],
+                    list[str],
+                    list[str],
+                    list[str],
+                    list[str],
+                ]:
+                    if eff_fail_fast and cancel_event is not None:
+                        if not failures and cancel_event.is_set():
+                            return _cancelled_result(int((time.monotonic() - t0) * 1000))
+                        if failures:
+                            cancel_event.set()
+                    return (m, drf_res, sync_res, cost_results, failures, cost_warnings, all_warnings, all_notes, kernels_analyzed)
+
+                def _cancelled_result(elapsed_ms_c: int = 0) -> tuple[
+                    str,
+                    dict[str, Any] | None,
+                    dict[str, Any] | None,
+                    dict[str, Any],
+                    list[str],
+                    list[str],
+                    list[str],
+                    list[str],
+                    list[str],
+                ]:
+                    if m == "drf":
+                        c_drf: dict[str, Any] | None = {"verdict": "CANCELLED", "exit_code": 0, "kernels": [], "races": [], "warnings": [], "notes": [], "elapsed_ms": elapsed_ms_c}
+                        return (m, c_drf, None, {}, [], [], [], [], [])
+                    if m == "sync":
+                        c_sync: dict[str, Any] | None = {"verdict": "CANCELLED", "exit_code": 0, "kernels": [], "divergent": [], "warnings": [], "elapsed_ms": elapsed_ms_c}
+                        return (m, None, c_sync, {}, [], [], [], [], [])
+                    return (
+                        m,
+                        None,
+                        None,
+                        {m: {"verdict": "CANCELLED", "exit_code": 0, "max_numeric_cost": None, "kernels": [], "warnings": [], "elapsed_ms": elapsed_ms_c}},
+                        [],
+                        [],
+                        [],
+                        [],
+                        [],
+                    )
+
                 t0 = time.monotonic()
                 is_drf = (m == "drf")
-                json_path, parse_err, meta = _get_precomputed_json(for_cost=not is_drf)
-                if meta:
-                    ast_meta = meta
+                is_sync = (m == "sync")
+                if cancel_event is not None and cancel_event.is_set():
+                    return _cancelled_result(0)
+                json_path, parse_err, _meta_m = precomputed_by_mode[m]
                 if parse_err or json_path is None:
                     elapsed_ms = int((time.monotonic() - t0) * 1000)
                     failures.append(f"FAIAL_{m.upper()}_PARSE_ERROR: {parse_err}")
                     if is_drf:
                         drf_res = {"verdict": "PARSE_ERROR", "exit_code": 2, "kernels": [], "races": [], "warnings": [], "notes": [], "elapsed_ms": elapsed_ms}
+                    elif is_sync:
+                        sync_res = {"verdict": "PARSE_ERROR", "exit_code": 2, "kernels": [], "divergent": [], "warnings": [], "elapsed_ms": elapsed_ms}
                     else:
                         cost_results[m] = {"verdict": "PARSE_ERROR", "exit_code": 2, "max_numeric_cost": None, "kernels": [], "warnings": [], "elapsed_ms": elapsed_ms}
-                    continue
+                    return _mode_result()
 
                 lb_tbl = (ast_meta or {}).get("kernel_launch_bounds") or {}
                 k_present = (ast_meta or {}).get("kernel_names_present") or []
@@ -389,7 +575,7 @@ def run_faial(
                     "LD_LIBRARY_PATH": "/opt/faial/lib",
                     "PATH": f"{work_dir}:/opt/faial/bin:/usr/local/bin:/usr/bin:/bin",
                     "GD_PRECOMPUTED_JSON": str(json_path),
-                    "TMPDIR": str(exec_tmp),
+                    "TMPDIR": str(exec_tmp_m),
                 }
                 if is_drf:
                     bin_name = "faial-drf"
@@ -415,6 +601,24 @@ def run_faial(
                         tool_args.append(f"--logic={logic}")
                     if array_name:
                         tool_args.append(f"--array={array_name}")
+                    for p in (params or []):
+                        tool_args.extend(["-p", p])
+                    tool_args.append(str(actual_target))
+                elif is_sync:
+                    bin_name = "faial-sync"
+                    tool_args = [
+                        "--block-dim", eff_block_dim,
+                        "--json",
+                    ]
+                    if patched_faial:
+                        tool_args.extend([
+                            f"--cu-to-json={cat_shim}",
+                            "--ignore-warp-ops",
+                            "--opaque-calls=skip-without-arrays",
+                            "--allow-ro-indirect-ptrs",
+                        ])
+                    if grid_dim:
+                        tool_args.extend(["--grid-dim", str(grid_dim)])
                     for p in (params or []):
                         tool_args.extend(["-p", p])
                     tool_args.append(str(actual_target))
@@ -455,6 +659,8 @@ def run_faial(
                     rc = 124
 
                 elapsed_ms = int((time.monotonic() - t0) * 1000)
+                if cancel_event is not None and cancel_event.is_set():
+                    return _cancelled_result(elapsed_ms)
                 objs = parse_mixed_json_objects(combined)
                 # Scan warnings/fatals on stderr (or combined only when no JSON parsed) so filenames like
                 # `check-data-race.cu` or JSON `"error"` strings never false-trigger `_FAIAL_FATAL_RE`/`_FAIAL_WARN_RE`.
@@ -470,822 +676,179 @@ def run_faial(
                     if isinstance(obj.get("rejected"), list):
                         parsed_rejected.extend(r for r in obj["rejected"] if isinstance(r, dict))
 
-                if is_drf:
-                    # Automatic `--logic=QF_BV` retry when Z3 default solver times out on bitwise/modular indexing
-                    # (exact bitvector solver is often 5-10x faster on `&`/`^`/`<<`/`>>` SMEM/trellis kernels).
-                    def _has_z3_timeout(ks: list[dict[str, Any]], os_to: bool) -> list[str]:
-                        out_to = [
-                            str(k.get("kernel_name") or k.get("name") or "?")
-                            for k in ks
-                            if str(k.get("status") or "").lower() == "timeout"
-                        ]
-                        if os_to and not out_to:
-                            out_to.append("<process>")
-                        return out_to
-
-                    to_kernels = _has_z3_timeout(parsed_kernels, timed_out)
-                    if to_kernels and not logic:
-                        retry_args = list(tool_args)
-                        retry_args.insert(len(retry_args) - 1, "--logic=QF_BV")
-                        t_r0 = time.monotonic()
-                        try:
-                            r_proc = _exec_faial_bin(bin_name, retry_args, env=exec_env, timeout=timeout_secs)
-                            r_timed_out = False
-                            r_stdout = r_proc.stdout or ""
-                            r_stderr = r_proc.stderr or ""
-                            r_combined = r_stdout + "\n" + r_stderr
-                            r_rc = r_proc.returncode
-                        except Exception as r_exc:
-                            r_timed_out = "Timeout" in type(r_exc).__name__ or "timed out" in str(r_exc).lower()
-                            r_stdout = ""
-                            r_stderr = str(r_exc)
-                            r_combined = r_stderr
-                            r_rc = 124
-                        r_ms = int((time.monotonic() - t_r0) * 1000)
-                        r_objs = parse_mixed_json_objects(r_combined)
-                        r_kernels = [
-                            k for obj in r_objs if isinstance(obj.get("kernels"), list)
-                            for k in obj["kernels"] if isinstance(k, dict)
-                        ]
-                        r_rejected = [
-                            r for obj in r_objs if isinstance(obj.get("rejected"), list)
-                            for r in obj["rejected"] if isinstance(r, dict)
-                        ]
-                        if not _has_z3_timeout(r_kernels, r_timed_out) and (r_kernels or r_rejected):
-                            timed_out = r_timed_out
-                            stdout_s, stderr_s, combined, rc = r_stdout, r_stderr, r_combined, r_rc
-                            objs = r_objs
-                            diag_text = stderr_s if objs else combined
-                            qfbv_notes = list(dict.fromkeys(nm.group(0).strip() for nm in _FAIAL_QF_BV_NOTE_RE.finditer(diag_text)))
-                            raw_warns = list(dict.fromkeys(wm.group(0).strip() for wm in _FAIAL_WARN_RE.finditer(diag_text)))
-                            fatals = list(dict.fromkeys(re.sub(r"\s+", " ", fm.group(0)).strip() for fm in _FAIAL_FATAL_RE.finditer(diag_text)))
-                            parsed_kernels = r_kernels
-                            parsed_rejected = r_rejected
-                            elapsed_ms += r_ms
-                            note_qfbv = (
-                                f"Z3 default solver timed out on {', '.join(to_kernels[:3])}; "
-                                f"auto-retried with `--logic=QF_BV` ({r_ms}ms)."
-                            )
-                            if note_qfbv not in all_notes:
-                                all_notes.append(note_qfbv)
-
-                    # Mixed-launch-bounds DRF re-verification: if a multi-kernel file was run at `-b 128`
-                    # and a kernel declaring `__launch_bounds__(32)` reported a race/error (e.g. impossible
-                    # thread t1=(32,0,0)), re-verify that kernel at its real `-b 32` before reporting races.
-                    eff_threads = _parse_block_dim_threads(eff_block_dim)
-                    if eff_threads is not None and lb_tbl and parsed_kernels and not timed_out and rc in (0, 1):
-                        reverify_by_lb: dict[int, set[str]] = {}
-                        for k_ent in parsed_kernels:
-                            kn_i = str(k_ent.get("kernel_name") or k_ent.get("name") or "")
-                            st_i = str(k_ent.get("status") or "").lower()
-                            has_issue = bool(k_ent.get("errors") or k_ent.get("races") or (st_i and st_i not in ("drf", "ok", "pass")))
-                            if not has_issue or not kn_i:
-                                continue
-                            k_lb = _lookup_kmeta(lb_tbl, kn_i)
-                            if isinstance(k_lb, int) and 0 < k_lb < eff_threads:
-                                reverify_by_lb.setdefault(k_lb, set()).add(kn_i.split("<", 1)[0].split("::")[-1].strip())
-                        if reverify_by_lb:
-                            try:
-                                base_ast = json.loads(json_path.read_text(encoding="utf-8"))
-                            except Exception:
-                                base_ast = None
-                            if isinstance(base_ast, dict):
-                                replacements: dict[str, dict[str, Any]] = {}
-                                for k_lb, base_names in reverify_by_lb.items():
-                                    sub_ast = _keep_only_bases(base_ast, base_names)
-                                    sub_json = work_dir / f"ast_drf_lb_{k_lb}.json"
-                                    sub_json.write_text(json.dumps(sub_ast), encoding="utf-8")
-                                    sub_env = {**exec_env, "GD_PRECOMPUTED_JSON": str(sub_json)}
-                                    sub_args = list(tool_args)
-                                    bi = sub_args.index("-b")
-                                    sub_args[bi + 1] = str(k_lb)
-                                    try:
-                                        sub_p = _exec_faial_bin(bin_name, sub_args, env=sub_env, timeout=timeout_secs)
-                                        if sub_p.returncode in (0, 1):
-                                            sub_comb = (sub_p.stdout or "") + "\n" + (sub_p.stderr or "")
-                                            for sub_obj in parse_mixed_json_objects(sub_comb):
-                                                for sk in (sub_obj.get("kernels") or []):
-                                                    if isinstance(sk, dict):
-                                                        skn = str(sk.get("kernel_name") or sk.get("name") or "")
-                                                        if skn:
-                                                            replacements[skn] = sk
-                                    except Exception:
-                                        continue
-                                if replacements:
-                                    new_parsed: list[dict[str, Any]] = []
-                                    for k_ent in parsed_kernels:
-                                        kn_i = str(k_ent.get("kernel_name") or k_ent.get("name") or "")
-                                        if kn_i in replacements:
-                                            rep_k = replacements[kn_i]
-                                            k_lb = _lookup_kmeta(lb_tbl, kn_i)
-                                            rep_st = str(rep_k.get("status") or "").lower()
-                                            rep_ok = not (rep_k.get("errors") or rep_k.get("races")) and (not rep_st or rep_st in ("drf", "ok", "pass"))
-                                            if rep_ok:
-                                                note_rv = (
-                                                    f"Launch-bounds re-verify: {kn_i} declares __launch_bounds__({k_lb}) "
-                                                    f"< -b {eff_block_dim}; re-verified at -b {k_lb} -> DRF PASS "
-                                                    f"(eliminated impossible tid >= {k_lb} witness)."
-                                                )
-                                                if note_rv not in all_notes:
-                                                    all_notes.append(note_rv)
-                                            new_parsed.append(rep_k)
-                                        else:
-                                            new_parsed.append(k_ent)
-                                    parsed_kernels = new_parsed
-                                    if all(
-                                        not (k.get("errors") or k.get("races") or k.get("unknowns"))
-                                        and (not str(k.get("status") or "").strip() or str(k.get("status")).lower() in ("drf", "ok", "pass"))
-                                        for k in parsed_kernels
-                                    ) and not parsed_rejected and not fatals:
-                                        rc = 0
-
-                    races: list[str] = []
-                    z3_timeouts: list[str] = []
-                    race_witnesses: list[dict[str, Any]] = []
-                    unknowns_found: list[str] = []
-                    k_names: list[str] = []
-                    has_cidd_only_race = False
-
-                    def _extract_witnesses(kn_i: str, err_list: Any) -> tuple[list[str], list[dict[str, Any]], bool]:
-                        if not isinstance(err_list, list):
-                            return [], [], False
-                        summaries: list[str] = []
-                        structured: list[dict[str, Any]] = []
-                        seen_keys: set[tuple[str, str, str, str, str]] = set()
-                        approxs: set[str] = set()
-                        for err in err_list:
-                            if not isinstance(err, dict):
-                                continue
-                            approx = str(err.get("approx_analysis") or "EXACT").strip() or "EXACT"
-                            approxs.add(approx)
-                            ce = err.get("counter_example") or {}
-                            t1 = ce.get("task1") or {}
-                            t2 = ce.get("task2") or {}
-                            loc1_d = t1.get("location") or {}
-                            loc2_d = t2.get("location") or {}
-                            f1 = str(loc1_d.get("filename") or "")
-                            l1 = loc1_d.get("line")
-                            f2 = str(loc2_d.get("filename") or "")
-                            l2 = loc2_d.get("line")
-                            loc1 = f"{Path(f1).name}:{l1}" if f1 and l1 is not None else (f1 or "?")
-                            loc2 = f"{Path(f2).name}:{l2}" if f2 and l2 is not None else (f2 or "?")
-                            m1 = str(t1.get("mode") or "?")
-                            m2 = str(t2.get("mode") or "?")
-                            key = (approx, loc1, m1, loc2, m2)
-                            if key in seen_keys:
-                                continue
-                            seen_keys.add(key)
-                            lc1 = t1.get("locals") or {}
-                            lc2 = t2.get("locals") or {}
-                            tid1 = f"({lc1.get('threadIdx.x', '?')},{lc1.get('threadIdx.y', '0')},{lc1.get('threadIdx.z', '0')})"
-                            tid2 = f"({lc2.get('threadIdx.x', '?')},{lc2.get('threadIdx.y', '0')},{lc2.get('threadIdx.z', '0')})"
-                            idxs = ce.get("indices")
-                            idx_s = f"[{','.join(str(x) for x in idxs)}]" if isinstance(idxs, list) and idxs else "?"
-                            if loc1 == loc2:
-                                desc = f"{kn_i} [{approx}] {loc1} (t1={tid1} {m1} vs t2={tid2} {m2}, idx={idx_s})"
-                            else:
-                                desc = f"{kn_i} [{approx}] {loc1} (t1={tid1} {m1}) vs {loc2} (t2={tid2} {m2}, idx={idx_s})"
-                            summaries.append(desc)
-                            structured.append({
-                                "kernel": kn_i,
-                                "approx_analysis": approx,
-                                "loc1": {"filename": f1, "line": l1, "mode": m1, "tid": tid1},
-                                "loc2": {"filename": f2, "line": l2, "mode": m2, "tid": tid2},
-                                "indices": idxs if isinstance(idxs, list) else [],
-                                "summary": desc,
-                            })
-                        cidd_only = bool(approxs) and approxs.issubset({"CIDD", "CI", "DD"})
-                        return summaries, structured, cidd_only
-
-                    for k in parsed_kernels:
-                        kn = str(k.get("kernel_name") or k.get("name") or "")
-                        if kn:
-                            k_names.append(kn)
-                            if kn not in kernels_analyzed:
-                                kernels_analyzed.append(kn)
-                        st = str(k.get("status") or "").lower()
-                        raw_errs = k.get("errors") or k.get("races")
-                        w_sums, w_struct, cidd_only = _extract_witnesses(kn, raw_errs)
-                        if w_struct:
-                            race_witnesses.extend(w_struct)
-                        if cidd_only:
-                            has_cidd_only_race = True
-                        if w_sums:
-                            races.extend(w_sums)
-                        elif raw_errs:
-                            races.append(f"{kn}: {raw_errs}")
-                        elif st == "timeout":
-                            z3_timeouts.append(f"{kn}: z3 timeout ({z3_timeout_ms}ms)")
-                        elif st and st not in ("drf", "ok", "pass"):
-                            races.append(f"{kn}: {st}")
-                        if k.get("unknowns"):
-                            unknowns_found.append(f"{kn}: {k.get('unknowns')}")
-                    if not parsed_kernels and re.search(r"is DRF!", combined):
-                        for km in re.finditer(r"Kernel '([^']+)' is DRF!", combined):
-                            if km.group(1) not in kernels_analyzed:
-                                kernels_analyzed.append(km.group(1))
-                                k_names.append(km.group(1))
-                    rejected_summaries: list[str] = []
-                    rejected_struct: list[dict[str, Any]] = []
-                    for rej in parsed_rejected:
-                        r_kn = str(rej.get("kernel_name") or rej.get("name") or "?")
-                        r_reason = str(rej.get("reason") or "rejected")
-                        r_path = rej.get("path") if isinstance(rej.get("path"), list) else []
-                        r_loc = rej.get("location") if isinstance(rej.get("location"), dict) else {}
-                        r_fn = str(r_loc.get("filename") or "")
-                        r_ln = r_loc.get("line")
-                        loc_s = f"{Path(r_fn).name}:{r_ln}" if r_fn and r_ln is not None else r_fn
-                        path_s = " -> ".join(str(x) for x in r_path) if r_path else ""
-                        detail_parts = [r_reason]
-                        if path_s:
-                            detail_parts.append(f"via `{path_s}`")
-                        if loc_s:
-                            detail_parts.append(f"at {loc_s}")
-                        r_desc = (
-                            f"{r_kn} ({', '.join(detail_parts)}) -> "
-                            "define/inline the callee or verify runtime DRF via `gpu_diag.py sanitize` (4/4) + `ncu` (`sass-conflicts`)."
-                        )
-                        rejected_summaries.append(r_desc)
-                        rejected_struct.append({
-                            "kernel_name": r_kn,
-                            "reason": r_reason,
-                            "path": [str(x) for x in r_path],
-                            "location": {"filename": r_fn, "line": r_ln},
-                            "summary": r_desc,
-                        })
-                    empty_kernels = (len(k_names) == 0 and rc == 0 and not races and not rejected_summaries)
-                    # Downgrade benign Z3 QF_BV fallback warning to `notes` whenever Z3 decided the query cleanly
-                    # (DRF or concrete RACE, without timeout, unknown, crash, rejection, or empty kernel list).
-                    z3_decided = (
-                        not timed_out
-                        and rc in (0, 1)
-                        and not unknowns_found
-                        and not fatals
-                        and not empty_kernels
-                        and not rejected_summaries
-                    )
-                    if z3_decided and qfbv_notes:
-                        qfbv_set = set(qfbv_notes)
-                        warns = [w for w in raw_warns if w not in qfbv_set]
-                        for n in qfbv_notes:
-                            if n not in all_notes:
-                                all_notes.append(n)
-                    else:
-                        warns = raw_warns
-                    for w in warns:
-                        if w not in all_warnings:
-                            all_warnings.append(w)
-
-                    verdict = "PASS"
-                    if timed_out or (z3_timeouts and not races):
-                        verdict = "TIMEOUT"
-                        if timed_out:
-                            failures.append(f"FAIAL_DRF_TIMEOUT({timeout_secs}s)")
-                        for zt in z3_timeouts[:4]:
-                            failures.append(f"FAIAL_DRF_TIMEOUT: {zt}")
-                    elif rejected_summaries and not races and not unknowns_found and not fatals:
-                        verdict = "REJECTED"
-                        failures.extend(f"FAIAL_DRF_REJECTED: {rs}" for rs in rejected_summaries[:5])
-                    elif rc != 0 or races or unknowns_found or fatals:
-                        verdict = "RACE" if (races or re.search(r"DATA RACE", combined, re.I)) else ("UNKNOWN" if unknowns_found else "ERROR")
-                        if races:
-                            for r_desc in races[:4]:
-                                failures.append(f"FAIAL_DRF_{verdict}(rc={rc}): {r_desc}")
-                            if rejected_summaries:
-                                failures.extend(f"FAIAL_DRF_REJECTED: {rs}" for rs in rejected_summaries[:3])
-                            if has_cidd_only_race:
-                                mut_tbl = (ast_meta or {}).get("kernel_mutable_loop_vars") or {}
-                                mut_hits: list[str] = []
-                                for w in race_witnesses:
-                                    mv = _lookup_kmeta(mut_tbl, str(w.get("kernel") or ""))
-                                    if mv:
-                                        for vn in mv:
-                                            if vn not in mut_hits:
-                                                mut_hits.append(vn)
-                                if mut_hits:
-                                    failures.append(
-                                        f"FAIAL_DRF_CIDD_HINT: over-approx [CIDD] likely from loop-carried mutable state "
-                                        f"({', '.join(mut_hits[:4])}, e.g. `cur = nxt` / `cur ^= 1`) -> compute buffer slot "
-                                        "directly from the loop counter (`int cur = step & 1; int nxt = cur ^ 1;`), "
-                                        "or verify via `gpu_diag.py sanitize`."
-                                    )
-                                else:
-                                    failures.append(
-                                        "FAIAL_DRF_CIDD_HINT: over-approx [CIDD] on data-dependent index (e.g. __ballot_sync/__popc scatter) -> "
-                                        "verify SMEM arrays with `--array <smem_name>` and prove global scatter via `gpu_diag.py sanitize`."
-                                    )
-                            trans_files = sorted({
-                                Path(w["loc1"]["filename"]).name
-                                for w in race_witnesses
-                                if w.get("loc1", {}).get("filename")
-                                and Path(w["loc1"]["filename"]).name != target.name
-                            })
-                            if trans_files and not kernel:
-                                all_notes.append(
-                                    f"DRF race witness(es) come from transitively included header(s) {', '.join(trans_files[:4])}: "
-                                    "pass `--kernel <name>` to isolate or verify those header(s) directly with their own `-b <block_dim>`."
-                                )
-                        else:
-                            failures.append(f"FAIAL_DRF_{verdict}(rc={rc}): {_summarize_faial_error(combined, fatals, unknowns_found)}")
-                        if rejected_summaries:
-                            failures.extend(f"FAIAL_DRF_REJECTED: {rs}" for rs in rejected_summaries[:5])
-                    elif rejected_summaries:
-                        verdict = "REJECTED"
-                        failures.extend(f"FAIAL_DRF_REJECTED: {rs}" for rs in rejected_summaries[:5])
-                    elif empty_kernels:
-                        k_params_drf = (ast_meta or {}).get("kernel_params") or []
-                        if k_params_drf:
-                            verdict = "DROPPED_KERNEL"
-                            p_preview = ", ".join(str(x) for x in k_params_drf[:6])
-                            failures.append(
-                                f"FAIAL_DRF_DROPPED_KERNEL: target __global__ kernel was present in AST (params={p_preview}) "
-                                "but faial-drf returned 0 kernels -> verify runtime DRF via `gpu_diag.py sanitize` (4/4) + `ncu` (`sass-conflicts`)."
-                            )
-                        else:
-                            verdict = "EMPTY_KERNELS"
-                            failures.append(
-                                "FAIAL_DRF_EMPTY_KERNELS: 0 __global__ kernels analyzed (if targeting a .cuh header, pass `--instantiate 'k<...>(...)'`)."
-                            )
-                    if warns:
-                        failures.extend(f"FAIAL_DRF_WARNING: {w}" for w in warns[:5])
-                    drf_res = {
-                        "verdict": verdict,
-                        "exit_code": rc,
-                        "kernels": k_names,
-                        "rejected": rejected_struct,
-                        "races": races,
-                        "race_witnesses": race_witnesses,
-                        "unknowns": unknowns_found,
-                        "warnings": warns,
-                        "notes": qfbv_notes if z3_decided else [],
-                        "elapsed_ms": elapsed_ms,
-                    }
-                else:
-                    k_params = set((ast_meta or {}).get("kernel_params") or [])
-                    k_widths_tbl = (ast_meta or {}).get("kernel_mem_widths") or {}
-                    k_costs: list[dict[str, Any]] = []
-                    k_errs: list[str] = []
-                    for k in parsed_kernels:
-                        kn = str(k.get("kernel_name") or k.get("name") or "")
-                        if kn and kn not in kernels_analyzed:
+                if is_sync:
+                    sync_div: list[str] = []
+                    k_names_sync: list[str] = []
+                    for sk in parsed_kernels:
+                        kn = str(sk.get("name") or sk.get("kernel_name") or "?")
+                        k_names_sync.append(kn)
+                        if kn not in kernels_analyzed:
                             kernels_analyzed.append(kn)
-                        if "error" in k and k["error"]:
-                            k_errs.append(f"{kn}: {k['error']}")
-                            k_costs.append({"kernel": kn, "error": str(k["error"])})
-                            continue
-                        tc_raw = str(k.get("total_cost") if k.get("total_cost") is not None else "").strip()
-                        tc_int: int | None = int(tc_raw) if re.fullmatch(r"\d+", tc_raw) else None
-                        k_costs.append({
-                            "kernel": kn,
-                            "total_cost": tc_raw,
-                            "numeric_cost": tc_int,
-                            "exact_index": int(k.get("exact_index") or 0),
-                            "approximate_index": int(k.get("approximate_index") or 0),
-                            "total_index": int(k.get("total_index") or 0),
-                            "total_loop": int(k.get("total_loop") or 0),
-                            "accesses": list(k.get("accesses") or []),
-                        })
-
-                    empty_kernels = (len(k_costs) == 0)
-                    base_clean = (not timed_out and rc == 0 and not fatals and not empty_kernels and not k_errs)
-                    cost_notes: list[str] = []
-
-                    # Hardware sub-warp bank-conflict refinement for 16B (uint4, 4 quarter-warps of 8 threads)
-                    # and 8B (uint2, 2 half-warps of 16 threads) SMEM arrays.
-                    # Our patched Docker `faial-cost` models 8B/16B SMEM natively in half/quarter-warps on the
-                    # primary pass (re-running `--warp-size 8/16` on top would double-divide!). Only record
-                    # hardware_warp_size metadata there, while preserving `--warp-size` fallback for unpatched
-                    # host `faial-cost` and raw-buffer `reinterpret_cast<uint4*>` (`wide_ptr_cast_bytes`).
-                    if m == "bc" and base_clean:
-                        native_subwarp = patched_faial
-                        need_ws: dict[int, list[dict[str, Any]]] = {}
-                        mixed_probe: list[tuple[int, dict[str, Any]]] = []
-                        for kc in k_costs:
-                            if kc.get("error"):
+                        for res_i in (sk.get("results") or []):
+                            if not isinstance(res_i, dict):
                                 continue
-                            km = _lookup_kmeta(k_widths_tbl, kc["kernel"]) or {}
-                            sbytes = km.get("smem_bytes") or []
-                            wcasts = km.get("wide_ptr_cast_bytes") or []
-                            narrow_cast = bool(km.get("has_narrow_ptr_cast"))
-                            if native_subwarp:
-                                if sbytes == [16] and not narrow_cast:
-                                    kc["hardware_warp_size"] = 8
-                                    continue
-                                if sbytes == [8] and not narrow_cast:
-                                    kc["hardware_warp_size"] = 16
-                                    continue
-                            has_nz = (kc.get("numeric_cost") is not None and kc["numeric_cost"] > 0) or (
-                                kc.get("numeric_cost") is None and bool(kc.get("total_cost"))
-                            )
-                            if not has_nz:
-                                continue
-                            if not native_subwarp and sbytes == [16] and not narrow_cast:
-                                need_ws.setdefault(8, []).append(kc)
-                            elif not native_subwarp and sbytes == [8] and not narrow_cast:
-                                need_ws.setdefault(16, []).append(kc)
-                            elif (not native_subwarp) and (16 in sbytes or 8 in sbytes) and (len(sbytes) > 1 or narrow_cast):
-                                ws_p = 8 if 16 in sbytes else 16
-                                mixed_probe.append((ws_p, kc))
-                            elif (not native_subwarp) and sbytes and (16 in wcasts or 8 in wcasts):
-                                ws_p = 8 if 16 in wcasts else 16
-                                mixed_probe.append((ws_p, kc))
-
-                        ws_cache: dict[int, dict[str, dict[str, Any]]] = {}
-                        for ws_val, kc_list in need_ws.items():
-                            sub_map = _run_cost_helper("bc", ["--warp-size", str(ws_val)], exec_env, eff_block_dim_in=eff_block_dim)
-                            ws_cache[ws_val] = sub_map
-                            for kc in kc_list:
-                                hk = sub_map.get(kc["kernel"])
-                                if not hk or hk.get("error"):
-                                    continue
-                                new_raw = str(hk.get("total_cost") if hk.get("total_cost") is not None else "").strip()
-                                new_int = int(new_raw) if re.fullmatch(r"\d+", new_raw) else None
-                                raw_32 = kc["total_cost"]
-                                kc["raw_ws32_cost"] = raw_32
-                                kc["hardware_warp_size"] = ws_val
-                                kc["total_cost"] = new_raw
-                                kc["numeric_cost"] = new_int
-                                width_lbl = "16B (uint4/float4)" if ws_val == 8 else "8B (uint2/double)"
-                                wf_lbl = "quarter-warp (--warp-size 8)" if ws_val == 8 else "half-warp (--warp-size 16)"
-                                note_v = (
-                                    f"COST[bc] {kc['kernel']} uses pure {width_lbl} SMEM: evaluated at hardware "
-                                    f"{wf_lbl} -> cost={new_raw} (vs 32-thread 4B artifact {raw_32})."
-                                )
-                                cost_notes.append(note_v)
-                                if note_v not in all_notes:
-                                    all_notes.append(note_v)
-
-                        for ws_p, kc in mixed_probe:
-                            if ws_p not in ws_cache:
-                                ws_cache[ws_p] = _run_cost_helper("bc", ["--warp-size", str(ws_p)], exec_env, eff_block_dim_in=eff_block_dim)
-                            hk = ws_cache[ws_p].get(kc["kernel"])
-                            if hk and not hk.get("error"):
-                                p_raw = str(hk.get("total_cost") if hk.get("total_cost") is not None else "").strip()
-                                kc["subwarp_probe_cost"] = p_raw
-                                if p_raw == "0":
-                                    note_m = (
-                                        f"COST[bc] {kc['kernel']} mixes 16B/8B and <=4B SMEM: --warp-size {ws_p} gives 0 "
-                                        f"(ws=32 cost={kc['total_cost']} may be a 16B/8B quarter-warp artifact or a 2-way 4B conflict) -> "
-                                        "verify exact bank conflicts via `ncu` (`sass-conflicts`)."
-                                    )
-                                    cost_notes.append(note_m)
-                                    if note_m not in all_notes:
-                                        all_notes.append(note_m)
-
-                    # Classify `faial-cost` warnings BEFORE evaluating exact vs approx-only nonzero cost so that
-                    # unmodeled data-dependent reads/intrinsics (`unknown read`, `unknown function call: __popc`,
-                    # `@AccessState*`, local loop vars) are cleanly accounted for (`nonparam_warn_count`) and
-                    # downgraded to `[NOTE]` on a clean run (never falsely billed as proven exact BC=31).
-                    warns: list[str] = []
-                    nonparam_vars: list[str] = []
-                    nonparam_warn_count = 0
-                    param_undef_vars: list[str] = []
-                    for w in raw_warns:
-                        mur = _FAIAL_COST_UNKNOWN_READ_RE.search(w)
-                        if mur and base_clean:
-                            rv = f"$read_{mur.group(1)}"
-                            if rv not in nonparam_vars:
-                                nonparam_vars.append(rv)
-                            nonparam_warn_count += 1
-                            continue
-                        muc = _FAIAL_COST_UNKNOWN_CALL_RE.search(w)
-                        if muc and base_clean:
-                            cv = f"{muc.group(1)}()"
-                            if cv not in nonparam_vars:
-                                nonparam_vars.append(cv)
-                            nonparam_warn_count += 1
-                            continue
-                        muv = _FAIAL_COST_UNDEF_VAR_RE.search(w)
-                        if muv and base_clean:
-                            uv = muv.group(1)
-                            is_nonparam = (
-                                uv.startswith("@")
-                                or bool(re.fullmatch(r"u\d+", uv))
-                                or (bool(k_params) and uv not in k_params)
-                            )
-                            if is_nonparam:
-                                if uv not in nonparam_vars:
-                                    nonparam_vars.append(uv)
-                                nonparam_warn_count += 1
-                                continue
-                            if uv not in param_undef_vars:
-                                param_undef_vars.append(uv)
-                        elif muv:
-                            uv = muv.group(1)
-                            if not uv.startswith("@") and not re.fullmatch(r"u\d+", uv) and (not k_params or uv in k_params):
-                                if uv not in param_undef_vars:
-                                    param_undef_vars.append(uv)
-                            elif uv not in nonparam_vars:
-                                nonparam_vars.append(uv)
-                        warns.append(w)
-
-                    # In multi-kernel files, isolate per-kernel nonparam warning counts so an unmodeled
-                    # `$read_*` warning in one kernel never masks a sibling kernel's proven exact BC or UA.
-                    per_kernel_nonparam: dict[str, int] = {}
-                    if nonparam_warn_count > 0 and len(k_costs) > 1 and base_clean:
-                        try:
-                            cost_base_ast = json.loads(json_path.read_text(encoding="utf-8"))
-                        except Exception:
-                            cost_base_ast = None
-                        if isinstance(cost_base_ast, dict):
-                            for kc in k_costs:
-                                if kc.get("error"):
-                                    continue
-                                kn_i = str(kc.get("kernel") or "")
-                                tc_i = kc.get("numeric_cost")
-                                if not kn_i or (tc_i is not None and tc_i <= 0):
-                                    per_kernel_nonparam[kn_i] = 0
-                                    continue
-                                if int(kc.get("approximate_index") or 0) > 0:
-                                    per_kernel_nonparam[kn_i] = nonparam_warn_count
-                                    continue
-                                base_nm = kn_i.split("<", 1)[0].split("::")[-1].strip()
-                                sub_ast = _keep_only_bases(cost_base_ast, {base_nm})
-                                sub_json = work_dir / f"ast_cost_iso_{m}_{abs(hash(kn_i)) & 0xFFFFFF}.json"
-                                sub_json.write_text(json.dumps(sub_ast), encoding="utf-8")
-                                sub_env = {**exec_env, "GD_PRECOMPUTED_JSON": str(sub_json)}
-                                try:
-                                    iso_p = _exec_faial_bin(bin_name, tool_args, env=sub_env, timeout=timeout_secs)
-                                    iso_comb = (iso_p.stdout or "") + "\n" + (iso_p.stderr or "")
-                                    iso_raw_w = [wm.group(0).strip() for wm in _FAIAL_WARN_RE.finditer(iso_comb)]
-                                    iso_np = 0
-                                    for iw in iso_raw_w:
-                                        if _FAIAL_COST_UNKNOWN_READ_RE.search(iw) or _FAIAL_COST_UNKNOWN_CALL_RE.search(iw):
-                                            iso_np += 1
-                                        else:
-                                            imuv = _FAIAL_COST_UNDEF_VAR_RE.search(iw)
-                                            if imuv:
-                                                iuv = imuv.group(1)
-                                                if iuv.startswith("@") or re.fullmatch(r"u\d+", iuv) or (bool(k_params) and iuv not in k_params):
-                                                    iso_np += 1
-                                    per_kernel_nonparam[kn_i] = iso_np
-                                except Exception:
-                                    per_kernel_nonparam[kn_i] = nonparam_warn_count
-
-                    # Recompute numeric/symbolic/exact BC summaries after hardware vector-SMEM refinement.
-                    max_numeric_cost: int | None = None
-                    symbolic_nonzero_kernels: list[str] = []
-                    exact_bc_nonzero_kernels: list[dict[str, Any]] = []
-                    approx_only_bc_kernels: list[str] = []
-                    data_dep_bc_notes: list[str] = []
-                    for kc in k_costs:
-                        if kc.get("error"):
-                            continue
-                        tc_int = kc.get("numeric_cost")
-                        tc_raw = str(kc.get("total_cost") or "")
-                        k_np = per_kernel_nonparam.get(kc["kernel"], nonparam_warn_count)
-                        approx_idx = max(int(kc.get("approximate_index") or 0), k_np)
-                        tot_loop = int(kc.get("total_loop") or 0)
-                        accs = [a for a in (kc.get("accesses") or []) if isinstance(a, dict)]
-                        exact_acc_hits = sorted(
-                            [a for a in accs if a.get("exact") and isinstance(a.get("cost"), int) and a["cost"] > 0],
-                            key=lambda a: (-int(a.get("cost") or 0), int(a.get("line") or 0)),
-                        )
-                        data_dep_hits = [a for a in accs if a.get("data_dependent") and not a.get("exact")]
-                        if exact_acc_hits:
-                            kc["exact_bc_accesses"] = exact_acc_hits
-                        if data_dep_hits:
-                            kc["data_dependent_accesses"] = data_dep_hits
-                            if m == "bc":
-                                dd_lbl = ", ".join(
-                                    f"{a.get('array', '?')}@{a.get('file', '?')}:{a.get('line', 0)}({a.get('mode', '?')},{a.get('access_bytes', 4)}B)"
-                                    for a in data_dep_hits[:4]
-                                )
-                                data_dep_bc_notes.append(f"{kc['kernel']}: {dd_lbl}")
-                        if tc_int is not None:
-                            max_numeric_cost = tc_int if max_numeric_cost is None else max(max_numeric_cost, tc_int)
-                            if m == "bc" and tc_int > 0:
-                                if exact_acc_hits:
-                                    # Per-access breakdown proves at least one deterministic bank conflict
-                                    # even when another access in the same kernel is data-dependent.
-                                    exact_bc_nonzero_kernels.append(kc)
-                                elif accs:
-                                    # Patch 0009 per-access attribution is present: any nonzero total_cost without
-                                    # exact positive entries is purely unmodeled/data-dependent.
-                                    if approx_idx > 0 or data_dep_hits:
-                                        approx_only_bc_kernels.append(f"{kc['kernel']}={tc_int}(unmodeled={max(approx_idx, len(data_dep_hits))})")
-                                    else:
-                                        exact_bc_nonzero_kernels.append(kc)
-                                else:
-                                    # Legacy unpatched faial-cost fallback (no per-access JSON)
-                                    is_sim_fallback = approx_idx > 0 and (
-                                        (tot_loop == 0 and tc_int <= 31 * approx_idx)
-                                        or (tot_loop > 0 and (tc_int % 31 == 0 or k_np > 0))
-                                    )
-                                    if not is_sim_fallback:
-                                        exact_bc_nonzero_kernels.append(kc)
-                                    else:
-                                        approx_only_bc_kernels.append(f"{kc['kernel']}={tc_int}(unmodeled={approx_idx})")
-                        elif tc_raw:
-                            symbolic_nonzero_kernels.append(f"{kc['kernel']}={tc_raw[:64]}")
-                            if m == "bc":
-                                if exact_acc_hits or approx_idx == 0:
-                                    exact_bc_nonzero_kernels.append(kc)
-                                else:
-                                    approx_only_bc_kernels.append(f"{kc['kernel']}={tc_raw[:48]}(unmodeled={approx_idx})")
-                    if data_dep_bc_notes:
-                        note_dd = (
-                            f"COST[bc] data-dependent SMEM gather(s) (potential runtime bank conflicts): {'; '.join(data_dep_bc_notes[:4])}"
-                        )
-                        cost_notes.append(note_dd)
-                        if note_dd not in all_notes:
-                            all_notes.append(note_dd)
-
-                    # Global coalescing (UA / UA-SAT) over-fetch analysis:
-                    # For element width W in {1,2,4,8,16}B, 100% coalesced 32-thread warp = W 32B sectors/access.
-                    uncoalesced_kernels: list[dict[str, Any]] = []
-                    if m in ("ua", "ua-sat") and base_clean:
-                        count_map: dict[str, dict[str, Any]] | None = None
-                        for kc in k_costs:
-                            if kc.get("error"):
-                                continue
-                            tc_int = kc.get("numeric_cost")
-                            k_np = per_kernel_nonparam.get(kc["kernel"], nonparam_warn_count)
-                            approx_idx = max(int(kc.get("approximate_index") or 0), k_np)
-                            tot_idx = int(kc.get("total_index") or 0)
-                            tot_loop = int(kc.get("total_loop") or 0)
-                            if tc_int is None or tc_int <= 0 or approx_idx > 0:
-                                continue
-                            km = _lookup_kmeta(k_widths_tbl, kc["kernel"]) or {}
-                            denom: int | None = None
-                            if tot_loop == 0 and tot_idx > 0:
-                                denom = tot_idx
-                            elif tot_loop > 0 and int(km.get("smem_decl_count") or 0) == 0:
-                                if count_map is None:
-                                    count_map = _run_cost_helper("count", [], exec_env, eff_block_dim_in=eff_block_dim)
-                                ck = count_map.get(kc["kernel"])
-                                c_raw = str(ck.get("total_cost") or "").strip() if ck else ""
-                                if re.fullmatch(r"\d+", c_raw) and int(c_raw) > 0:
-                                    denom = int(c_raw)
-                            if denom and denom > 0:
-                                g_max = max(1, int(km.get("global_max_bytes") or 4))
-                                ideal_per_acc = float(g_max)
-                                sec_per_acc = float(tc_int) / float(denom)
-                                ratio = sec_per_acc / ideal_per_acc
-                                kc["sectors_per_access"] = round(sec_per_acc, 2)
-                                kc["ideal_sectors_per_access"] = ideal_per_acc
-                                kc["overfetch_ratio"] = round(ratio, 2)
-                                if ratio >= ua_overfetch_ratio:
-                                    uncoalesced_kernels.append({
-                                        "kernel": kc["kernel"],
-                                        "total_cost": tc_int,
-                                        "access_count": denom,
-                                        "sectors_per_access": round(sec_per_acc, 2),
-                                        "ideal_sectors_per_access": ideal_per_acc,
-                                        "overfetch_ratio": round(ratio, 2),
-                                    })
-
-                    verdict = "PASS"
-                    mode_cost_warnings: list[str] = []
+                            prop = str(res_i.get("property") or "?")
+                            locs = [str(x) for x in (res_i.get("divergent") or [])]
+                            if (res_i.get("is_uniform") is False) or locs:
+                                sync_div.append(f"{kn} [{prop}] ({', '.join(locs[:4]) or 'non-uniform'})")
+                    for rj in parsed_rejected:
+                        sync_div.append(f"rejected:{rj.get('name') or rj.get('kernel_name') or '?'}")
                     if timed_out:
-                        verdict = "TIMEOUT"
-                        failures.append(f"FAIAL_COST_{m.upper()}_TIMEOUT({timeout_secs}s)")
-                    elif rc != 0 or fatals:
-                        verdict = "ERROR"
-                        failures.append(f"FAIAL_COST_{m.upper()}_ERROR(rc={rc}): {_summarize_faial_error(combined, fatals, [])}")
-                    elif empty_kernels:
-                        if k_params:
-                            verdict = "DROPPED_KERNEL"
-                            failures.append(
-                                f"FAIAL_COST_{m.upper()}_DROPPED_KERNEL: target __global__ kernel was present in AST "
-                                "but faial-cost returned `kernels: []` -> verify bank conflicts/coalescing via `ncu` (`sass-conflicts`)."
-                            )
-                        else:
-                            verdict = "EMPTY_KERNELS"
-                            failures.append(
-                                f"FAIAL_COST_{m.upper()}_EMPTY_KERNELS: faial-cost returned `kernels: []` (RC=0 silent skip is FAIL)."
-                            )
-                    elif k_errs:
-                        verdict = "UNSUPPORTED"
-                        failures.extend(f"FAIAL_COST_{m.upper()}_KERNEL_ERROR: {ke}" for ke in k_errs[:5])
-                    elif m == "bc" and exact_bc_nonzero_kernels:
-                        for ek in exact_bc_nonzero_kernels[:6]:
-                            exact_hits = ek.get("exact_bc_accesses") or []
-                            loc_detail = ""
-                            if exact_hits:
-                                loc_detail = " at " + ", ".join(
-                                    f"{a.get('array', '?')}@{a.get('file', '?')}:{a.get('line', 0)}"
-                                    f"({a.get('mode', '?')},{a.get('access_bytes', 4)}B)={a.get('cost')}"
-                                    for a in exact_hits[:4]
-                                )
-                            cw = (
-                                f"FAIAL_COST_BC_NONZERO: {ek['kernel']} has proven exact bank conflicts "
-                                f"(cost={ek['total_cost']}{loc_detail}) -> add XOR swizzle or +4B/+16B SMEM padding "
-                                "(or verify 0 excessive wavefronts via `ncu` `sass-conflicts`). "
-                                "See KB recipe `smem-xor-swizzle-faial-bc-and-cost-proof`."
-                            )
-                            mode_cost_warnings.append(cw)
-                            if cw not in cost_warnings:
-                                cost_warnings.append(cw)
-                        if strict_cost:
-                            verdict = "NONZERO_COST"
-                            exact_syms = [
-                                f"{ek['kernel']}={str(ek.get('total_cost') or '')[:64]}"
-                                for ek in exact_bc_nonzero_kernels
-                                if ek.get("numeric_cost") is None
-                            ]
-                            if exact_syms:
-                                failures.append(
-                                    f"FAIAL_COST_{m.upper()}_NONZERO(max={max_numeric_cost}, "
-                                    f"symbolic={len(exact_syms)}: {exact_syms[0]})"
-                                )
-                            else:
-                                failures.append(f"FAIAL_COST_{m.upper()}_NONZERO(max={max_numeric_cost})")
-                        else:
-                            verdict = "WARN_NONZERO"
-                    elif m in ("ua", "ua-sat") and uncoalesced_kernels:
-                        for uk in uncoalesced_kernels[:6]:
-                            cw = (
-                                f"FAIAL_COST_UA_UNCOALESCED: {uk['kernel']} emits {uk['sectors_per_access']} sectors/access "
-                                f"vs {int(uk['ideal_sectors_per_access'])}B coalesced ideal {uk['ideal_sectors_per_access']} "
-                                f"({uk['overfetch_ratio']}x over-fetch, total={uk['total_cost']}/{uk['access_count']} accesses) -> "
-                                "coalesce inner warp stride or stage via SMEM. "
-                                "See KB recipe `vectorized-16b-stride-alignment-and-subwarp-shfl-mask-trap`."
-                            )
-                            mode_cost_warnings.append(cw)
-                            if cw not in cost_warnings:
-                                cost_warnings.append(cw)
-                        if strict_cost:
-                            verdict = "UNCOALESCED"
-                            top_u = uncoalesced_kernels[0]
-                            failures.append(
-                                f"FAIAL_COST_{m.upper()}_UNCOALESCED({top_u['kernel']}: "
-                                f"{top_u['sectors_per_access']}/{top_u['ideal_sectors_per_access']}={top_u['overfetch_ratio']}x)"
-                            )
-                        else:
-                            verdict = "WARN_UNCOALESCED"
-
-                    for w in warns:
-                        if w not in all_warnings:
-                            all_warnings.append(w)
-                    if warns:
-                        failures.extend(f"FAIAL_COST_{m.upper()}_WARNING: {w}" for w in warns[:5])
-                    if approx_only_bc_kernels and m == "bc":
-                        note_ap = (
-                            f"COST[bc] approximate/unmodeled index fallback on {', '.join(approx_only_bc_kernels[:4])} "
-                            "(faial-cost substitutes worst-case 31 per data-dependent read/intrinsic; not a proven exact BC) -> "
-                            "verify bank conflicts via `ncu` (`sass-conflicts`)."
-                        )
-                        cost_notes.append(note_ap)
-                        if note_ap not in all_notes:
-                            all_notes.append(note_ap)
-                    remediation_cmd: str | None = None
-                    if param_undef_vars:
-                        def _suggest_shape(vname: str) -> int:
-                            vl = vname.lower()
-                            if vl in ("n", "k", "l", "seq_len", "ctx_len", "kv_len", "vocab", "hidden"):
-                                return 4096
-                            if "stride" in vl or vl in ("m", "d", "head_dim", "hd", "dim", "rows", "cols"):
-                                return 128
-                            return 128
-
-                        p_flags = " ".join(f"-p {v}={_suggest_shape(v)}" for v in param_undef_vars[:6])
-                        k_flag = (
-                            f" --kernel {kernel}"
-                            if kernel
-                            else (f" --kernel {k_costs[0]['kernel']}" if (len(k_costs) > 1 and k_costs[0].get("kernel")) else "")
-                        )
-                        remediation_cmd = f"gpu_diag.py faial {target} --mode {m} -b {block_dim}{k_flag} {p_flags}"
-                        multi_k_hint = (
-                            " (multi-kernel file: keep `--kernel <name>` because `-p` errors on kernels lacking that param)"
-                            if (len(k_costs) > 1 and not kernel)
-                            else ""
-                        )
-                        note_p = (
-                            f"COST[{m}] undefined kernel parameter(s) {', '.join(param_undef_vars[:6])}: "
-                            f"re-run `{remediation_cmd}`{multi_k_hint} so faial-cost can simulate exact addresses."
-                        )
-                        cost_notes.append(note_p)
-                        all_notes.append(note_p)
-                    if nonparam_vars:
-                        note_np = (
-                            f"COST[{m}] unmodeled data-dependent/non-param index var(s) {', '.join(nonparam_vars[:4])}: "
-                            "cannot be overridden via `-p`; verify bank conflicts/coalescing via `ncu` (`sass-conflicts`)."
-                        )
-                        cost_notes.append(note_np)
-                        all_notes.append(note_np)
-                    cost_results[m] = {
-                        "verdict": verdict,
+                        s_verdict = "TIMEOUT"
+                        failures.append(f"FAIAL_SYNC_TIMEOUT({timeout_secs}s)")
+                    elif sync_div:
+                        s_verdict = "DIVERGENT"
+                        for sd in sync_div[:8]:
+                            failures.append(f"FAIAL_SYNC_DIVERGENT: {sd}")
+                    elif rc != 0 or fatals or not parsed_kernels:
+                        s_verdict = "ERROR"
+                        failures.append(f"FAIAL_SYNC_ERROR(rc={rc}): {(fatals[0] if fatals else '0 kernels analyzed')}")
+                    else:
+                        s_verdict = "PASS"
+                    sync_res = {
+                        "verdict": s_verdict,
                         "exit_code": rc,
-                        "max_numeric_cost": max_numeric_cost,
-                        "symbolic_nonzero_count": len(symbolic_nonzero_kernels),
-                        "symbolic_nonzero_kernels": symbolic_nonzero_kernels,
-                        "exact_nonzero_count": len(exact_bc_nonzero_kernels),
-                        "approx_only_count": len(approx_only_bc_kernels),
-                        "uncoalesced_kernels": uncoalesced_kernels,
-                        "cost_warnings": mode_cost_warnings,
-                        "kernels": k_costs,
-                        "warnings": warns,
-                        "notes": cost_notes,
-                        "remediation_cmd": remediation_cmd,
+                        "kernels": k_names_sync,
+                        "divergent": sync_div,
+                        "warnings": raw_warns,
                         "elapsed_ms": elapsed_ms,
                     }
+                    return _mode_result()
+                if is_drf:
+                    drf_res = evaluate_drf_mode(
+                        target=target,
+                        work_dir=work_dir,
+                        json_path=json_path,
+                        ast_meta=ast_meta,
+                        bin_name=bin_name,
+                        tool_args=tool_args,
+                        exec_env=exec_env,
+                        eff_block_dim=eff_block_dim,
+                        lb_tbl=lb_tbl,
+                        logic=logic,
+                        kernel=kernel,
+                        z3_timeout_ms=z3_timeout_ms,
+                        timeout_secs=timeout_secs,
+                        rc=rc,
+                        timed_out=timed_out,
+                        elapsed_ms=elapsed_ms,
+                        combined=combined,
+                        parsed_kernels=parsed_kernels,
+                        parsed_rejected=parsed_rejected,
+                        fatals=fatals,
+                        qfbv_notes=qfbv_notes,
+                        raw_warns=raw_warns,
+                        failures=failures,
+                        all_warnings=all_warnings,
+                        all_notes=all_notes,
+                        kernels_analyzed=kernels_analyzed,
+                        _exec_faial_bin=_exec_faial_bin,
+                        _keep_only_bases=_keep_only_bases,
+                        _lookup_kmeta=_lookup_kmeta,
+                    )
+                else:
+                    evaluate_cost_mode(
+                        m=m,
+                        target=target,
+                        work_dir=work_dir,
+                        json_path=json_path,
+                        ast_meta=ast_meta,
+                        bin_name=bin_name,
+                        tool_args=tool_args,
+                        exec_env=exec_env,
+                        block_dim=block_dim,
+                        eff_block_dim=eff_block_dim,
+                        kernel=kernel,
+                        strict_cost=strict_cost,
+                        ua_overfetch_ratio=ua_overfetch_ratio,
+                        patched_faial=patched_faial,
+                        timeout_secs=timeout_secs,
+                        rc=rc,
+                        timed_out=timed_out,
+                        elapsed_ms=elapsed_ms,
+                        combined=combined,
+                        parsed_kernels=parsed_kernels,
+                        fatals=fatals,
+                        raw_warns=raw_warns,
+                        cost_results=cost_results,
+                        failures=failures,
+                        cost_warnings=cost_warnings,
+                        all_warnings=all_warnings,
+                        all_notes=all_notes,
+                        kernels_analyzed=kernels_analyzed,
+                        _exec_faial_bin=_exec_faial_bin,
+                        _keep_only_bases=_keep_only_bases,
+                        _lookup_kmeta=_lookup_kmeta,
+                        _run_cost_helper=_run_cost_helper,
+                    )
+                return _mode_result()
+
+            eff_jobs = resolve_jobs(jobs, default_cap=4)
+            results_by_mode: dict[str, Any] = {}
+            if len(eff_modes) > 1 and eff_jobs > 1:
+                with ThreadPoolExecutor(max_workers=min(len(eff_modes), eff_jobs)) as pool:
+                    fut_to_mode = {pool.submit(_run_one_mode, m): m for m in eff_modes}
+                    for fut in as_completed(fut_to_mode):
+                        if fut.cancelled():
+                            continue
+                        m_key = fut_to_mode[fut]
+                        res_m = fut.result()
+                        results_by_mode[m_key] = res_m
+                        if eff_fail_fast and res_m[4]:
+                            if cancel_event is not None:
+                                cancel_event.set()
+                            for other_fut in fut_to_mode:
+                                if not other_fut.done():
+                                    other_fut.cancel()
+                    for m_key in eff_modes:
+                        if m_key not in results_by_mode:
+                            if m_key == "drf":
+                                results_by_mode[m_key] = (m_key, {"verdict": "CANCELLED", "exit_code": 0, "kernels": [], "races": [], "warnings": [], "notes": [], "elapsed_ms": 0}, None, {}, [], [], [], [], [])
+                            elif m_key == "sync":
+                                results_by_mode[m_key] = (m_key, None, {"verdict": "CANCELLED", "exit_code": 0, "kernels": [], "divergent": [], "warnings": [], "elapsed_ms": 0}, {}, [], [], [], [], [])
+                            else:
+                                results_by_mode[m_key] = (m_key, None, None, {m_key: {"verdict": "CANCELLED", "exit_code": 0, "max_numeric_cost": None, "kernels": [], "warnings": [], "elapsed_ms": 0}}, [], [], [], [], [])
+                mode_outputs = [results_by_mode[m] for m in eff_modes]
+            else:
+                mode_outputs = []
+                for m in eff_modes:
+                    res_m = _run_one_mode(m)
+                    mode_outputs.append(res_m)
+                    if eff_fail_fast and res_m[4] and cancel_event is not None:
+                        cancel_event.set()
+
+            cancelled_modes: list[str] = []
+            for m_out, m_drf, m_sync, m_cost, m_fails, m_cwarns, m_warns, m_notes, m_ks in mode_outputs:
+                if (
+                    (m_drf is not None and m_drf.get("verdict") == "CANCELLED")
+                    or (m_sync is not None and m_sync.get("verdict") == "CANCELLED")
+                    or any(isinstance(v, dict) and v.get("verdict") == "CANCELLED" for v in m_cost.values())
+                ):
+                    cancelled_modes.append(m_out)
+                if m_drf is not None:
+                    drf_res = m_drf
+                if m_sync is not None:
+                    sync_res = m_sync
+                cost_results.update(m_cost)
+                failures.extend(m_fails)
+                for cw in m_cwarns:
+                    if cw not in cost_warnings:
+                        cost_warnings.append(cw)
+                for w in m_warns:
+                    if w not in all_warnings:
+                        all_warnings.append(w)
+                for n in m_notes:
+                    if n not in all_notes:
+                        all_notes.append(n)
+                for kn in m_ks:
+                    if kn not in kernels_analyzed:
+                        kernels_analyzed.append(kn)
 
         from .kb_routing import surface_kb_pairs_for_signals
 
         faial_signals = [str(x) for x in failures] + [str(x) for x in cost_warnings]
         kb_guidance = surface_kb_pairs_for_signals(faial_signals, max_pairs=4)
-        return {
+        result_payload = {
             "kind": "faial",
             "source": str(target.resolve()),
             "wrapper_used": wrapper_used,
@@ -1297,15 +860,26 @@ def run_faial(
             "toolchain": "host_faial" if faial_backend == "host" else f"docker:{docker_meta.get('image')}",
             "docker": docker_meta,
             "passed": len(failures) == 0,
+            "early_exit": bool(cancelled_modes),
+            "cancelled_modes": cancelled_modes,
             "cost_warning_count": len(cost_warnings),
             "cost_warnings": cost_warnings,
             "kernels_analyzed": kernels_analyzed,
             "drf": drf_res,
+            "sync": sync_res,
             "cost": cost_results,
             "warnings": all_warnings,
             "notes": all_notes,
             "failures": failures,
             "kb_guidance": kb_guidance,
         }
+        if (
+            faial_cache_key is not None
+            and result_payload["passed"]
+            and not result_payload["early_exit"]
+            and (faial_backend == "host" or bool(docker_meta.get("container_reused")))
+        ):
+            write_verify_cache(faial_cache_key, result_payload)
+        return result_payload
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

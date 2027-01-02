@@ -231,21 +231,29 @@ def build_proof_packet(
     else:
         _add_gate("ncu_microarch_coverage", False, True, None, "missing --ncu report", "ncu_microarch_coverage: no NCU hardware counter report attached")
 
-    # 4. Pure-INT & 0-spill audit (also blocks unannotated SMEM byte-wide LDS.S8/STS.U8 warnings)
+    # 4. Pure-INT & 0-spill audit (also blocks unannotated SMEM byte-wide LDS.S8/STS.U8 warnings & cross-ctx hazards)
     if au is not None:
         sm = au.get("summary") or {}
         smem_bw_cnt = int(sm.get("smem_byte_wide_warning_count") or len(au.get("smem_byte_wide_warnings") or []))
-        au_ok = bool(au.get("pure_int_gate_passed")) and smem_bw_cnt == 0
+        cross_ctx_high_cnt = int(
+            sm.get("cross_ctx_high_error_count")
+            or sum(1 for h in (au.get("cross_ctx_hazards") or []) if str(h.get("severity") or "").upper() == "HIGH")
+        )
+        au_ok = bool(au.get("pure_int_gate_passed")) and smem_bw_cnt == 0 and cross_ctx_high_cnt == 0
         _add_gate(
             "pure_int_zero_spill_audit",
             au_ok,
             True,
             audit_path,
-            f"spills={sm.get('binary_spill_count', 0)} fp_errs={sm.get('fp_materialization_error_count', 0)} bans={sm.get('ban_hit_count', 0)} smem_bw={smem_bw_cnt}",
+            f"spills={sm.get('binary_spill_count', 0)} fp_errs={sm.get('fp_materialization_error_count', 0)} bans={sm.get('ban_hit_count', 0)} smem_bw={smem_bw_cnt} cross_ctx_high={cross_ctx_high_cnt}",
             (
-                f"pure_int_zero_spill_audit: {smem_bw_cnt} unresolved SMEM byte-wide access warning(s)"
-                if (bool(au.get("pure_int_gate_passed")) and smem_bw_cnt > 0)
-                else "pure_int_zero_spill_audit: audit --strict-int failed"
+                f"pure_int_zero_spill_audit: {cross_ctx_high_cnt} HIGH cross-context/cross-stream shared mutable state hazard(s)"
+                if cross_ctx_high_cnt > 0
+                else (
+                    f"pure_int_zero_spill_audit: {smem_bw_cnt} unresolved SMEM byte-wide access warning(s)"
+                    if (bool(au.get("pure_int_gate_passed")) and smem_bw_cnt > 0)
+                    else "pure_int_zero_spill_audit: audit --strict-int failed"
+                )
             ),
         )
     else:
@@ -338,9 +346,13 @@ def build_proof_packet(
                 continue
             mkey, tms = hit
             proved_hit = match_kernel_lookup(mkey, ncu_dram_lookup)
-            if proved_hit is None and bn in ncu_dram_proved_base and ns_base_counts.get(bn) == 1:
-                if _ns_compatible(mkey, ncu_dram_proved_base[bn]):
-                    proved_hit = ncu_dram_proved_base[bn]
+            if (
+                proved_hit is None
+                and bn in ncu_dram_proved_base
+                and ns_base_counts.get(bn) == 1
+                and _ns_compatible(mkey, ncu_dram_proved_base[bn])
+            ):
+                proved_hit = ncu_dram_proved_base[bn]
             if proved_hit is not None:
                 continue
             if mkey not in unproved_hot or tms > unproved_hot[mkey][0]:
@@ -486,7 +498,7 @@ def build_proof_packet(
         "kind": "proof_packet",
         "schema_version": SCHEMA_VERSION,
         "status": status,
-        "created_at_utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "created_at_utc": _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "workload": workload.strip() or "unspecified",
         "claim": claim.strip() or "unspecified",
         "git": git_info,
@@ -548,9 +560,8 @@ def validate_proof_packet(
                 issues.append(f"gates[{idx}] must be an object")
                 continue
             ev = g.get("evidence_path")
-            if check_paths and isinstance(ev, str) and ev.strip():
-                if not Path(ev).exists():
-                    issues.append(f"gates[{idx}].evidence_path does not exist: {ev}")
+            if check_paths and isinstance(ev, str) and ev.strip() and not Path(ev).exists():
+                issues.append(f"gates[{idx}].evidence_path does not exist: {ev}")
             if (strict or data.get("status") == "verdict") and g.get("required_for_verdict") and not g.get("passed"):
                 issues.append(f"required gate `{g.get('name')}` did not pass")
 

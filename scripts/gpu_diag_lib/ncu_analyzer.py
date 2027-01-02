@@ -26,7 +26,7 @@ def _read_ncu_csv_text(text: str) -> list[dict[str, str]]:
     header_idx = None
     header_slice = 0
     for idx, ln in enumerate(lines):
-        if ln.startswith('"ID",') or ln.startswith("ID,"):
+        if ln.startswith(('"ID",', "ID,")):
             header_idx = idx
             break
         pos = ln.find('"ID","Process ID"')
@@ -41,7 +41,7 @@ def _read_ncu_csv_text(text: str) -> list[dict[str, str]]:
         return []
     body_lines = lines[header_idx:]
     if header_slice > 0:
-        body_lines = [body_lines[0][header_slice:]] + body_lines[1:]
+        body_lines = [body_lines[0][header_slice:], *body_lines[1:]]
     reader = csv.DictReader(io.StringIO("\n".join(body_lines)))
     return list(reader)
 
@@ -186,6 +186,8 @@ def _classify_ncu_kernel(k: dict[str, Any], *, theoretical_kv_bytes: float | Non
     l1_hit = _pick_metric(m, "l1tex__t_sector_hit_rate.pct", "L1/TEX Hit Rate")
     waves = _pick_metric(m, "launch__waves_per_multiprocessor", "Waves Per SM")
     sm_cnt = _pick_metric(m, "device__attribute_multiprocessor_count")
+    static_smem_b = _pick_metric(m, "launch__shared_mem_per_block_static")
+    dyn_smem_b = _pick_metric(m, "launch__shared_mem_per_block_dynamic")
     theo_occ = _pick_metric(m, "sm__maximum_warps_per_active_cycle_pct", "Theoretical Occupancy")
     ach_occ = _pick_metric(m, "sm__warps_active.avg.pct_of_peak_sustained_active", "Achieved Occupancy")
 
@@ -197,6 +199,16 @@ def _classify_ncu_kernel(k: dict[str, Any], *, theoretical_kv_bytes: float | Non
     bc_ldgsts = _pick_metric(m, "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ldgsts.sum") or 0.0
     bc_all = _pick_metric(m, "l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum") or 0.0
     bc_total = max(bc_ld + bc_st + bc_atom + bc_ldgsts, bc_all)
+    wf_ld = _pick_metric(m, "l1tex__data_pipe_lsu_wavefronts_mem_shared_op_ld.sum")
+    wf_st = _pick_metric(m, "l1tex__data_pipe_lsu_wavefronts_mem_shared_op_st.sum")
+    wf_all = _pick_metric(m, "l1tex__data_pipe_lsu_wavefronts_mem_shared.sum")
+    wf_total: float | None = None
+    if wf_all is not None or wf_ld is not None or wf_st is not None:
+        wf_cand = max(float(wf_all or 0.0), float(wf_ld or 0.0) + float(wf_st or 0.0))
+        if wf_cand > 0.0:
+            wf_total = wf_cand
+    bc_pct_of_wf = round(100.0 * bc_total / wf_total, 2) if (wf_total is not None and wf_total > 0.0) else None
+    bc_ld_pct = round(100.0 * bc_ld / float(wf_ld), 2) if (wf_ld is not None and float(wf_ld) > 0.0) else None
     ld_sec = _pick_metric(m, "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum")
     ld_req = _pick_metric(m, "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum")
     ld_bps = _pick_metric(m, "smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.ratio")
@@ -266,9 +278,81 @@ def _classify_ncu_kernel(k: dict[str, Any], *, theoretical_kv_bytes: float | Non
         and ((regs_per_thr is not None and regs_per_thr >= 128) or (waves is not None and waves < 1.0))
     ):
         diags.append({"pattern": "TILE_QUANTIZATION_SUSPECT", "severity": "HIGH", "evidence": f"dram={dram_pct}%, sm={sm_pct}%, occ={ach_occ}%, regs={regs_per_thr}, waves={waves}", "fix": "Likely tile quantization + reg-limited occupancy (NOT recoverable DRAM BW). Sweep seq/M (8->64): flat time proves oversized tile; pick BM32/BM64 by expected M (never blindly downshape small-M CTAs). See KB recipe `attention-tile-quantization-not-bandwidth`."})
+    sass_split = k.get("sass_sh_exc_split") if isinstance(k.get("sass_sh_exc_split"), dict) else None
+    mio_low = (
+        (mio_pct is not None and mio_pct < 5.0)
+        or (mio_pct is None and mio_rat is not None and mio_rat < 0.8)
+    )
+    sass_has_non_ldgsts = bool(
+        sass_split is not None
+        and (
+            int(sass_split.get("non_ldgsts") or 0) > 0
+            or int(sass_split.get("non_ldgsts_conflict_lines") or 0) > 0
+        )
+    )
+    sass_ldgsts_only = bool(
+        sass_split is not None
+        and int(sass_split.get("ldgsts") or 0) > 0
+        and not sass_has_non_ldgsts
+    )
+    if sass_ldgsts_only:
+        mio_s = f"{mio_pct:.1f}%" if mio_pct is not None else (f"{mio_rat:.2f}x" if mio_rat is not None else "n/a")
+        for r_obj in k.get("ncu_rules", []):
+            if str(r_obj.get("rule") or "") == "UncoalescedSharedAccess":
+                if mio_low:
+                    r_obj["ldgsts_hidden"] = True
+                    r_obj["note"] = (
+                        f"100% of sh_exc ({int(sass_split['ldgsts'])}) is on LDGSTS.128 with 0 LDS/LDSM/STS "
+                        f"conflicts and MIO={mio_s} (<5%); hidden behind compute "
+                        "(see KB `ldgsts-128b-excessive-wavefronts-and-row-width-split`)."
+                    )
+                else:
+                    r_obj["ldgsts_hidden"] = False
+                    r_obj["note"] = (
+                        f"100% of sh_exc ({int(sass_split['ldgsts'])}) is on LDGSTS.128 with MIO={mio_s} (>=5%): "
+                        "do NOT tune SMEM XOR-swizzle; widen BK=128, align global rows, or use LDG.128+STS.128 "
+                        "(see KB `ldgsts-128b-excessive-wavefronts-and-row-width-split`)."
+                    )
     if bc_total > 10_000:
         bc_extra = f", atom={int(bc_atom)}, ldgsts={int(bc_ldgsts)}" if (bc_atom > 0 or bc_ldgsts > 0) else ""
-        diags.append({"pattern": "SMEM_BANK_CONFLICTS", "severity": "HIGH", "evidence": f"shared_ld_bc={int(bc_ld)}, shared_st_bc={int(bc_st)}{bc_extra}", "fix": "Apply XOR swizzle or +4B row padding; prove 0-BC with z3-layout + faial-bc / faial-cost --metric bc. See KB recipe `cute-swizzle-bms-xor-and-ldmatrix-stmatrix-cookbook`."})
+        rate_s = f", bc_rate={bc_pct_of_wf:.2f}% of {int(wf_total)} SMEM wf" if (bc_pct_of_wf is not None and wf_total is not None) else ""
+        sass_s = (
+            f", sass_sh_exc=LDGSTS {sass_split['ldgsts_pct']}%/non-LDGSTS {int(sass_split.get('non_ldgsts') or 0)}"
+            if sass_split is not None
+            else ""
+        )
+        if (
+            bc_pct_of_wf is not None
+            and bc_pct_of_wf < 2.0
+            and (bc_ld_pct is None or bc_ld_pct < 2.0)
+            and mio_low
+            and not sass_has_non_ldgsts
+        ):
+            diags.append({
+                "pattern": "SMEM_BANK_CONFLICTS_LOW_IMPACT",
+                "severity": "INFO",
+                "evidence": f"shared_ld_bc={int(bc_ld)}, shared_st_bc={int(bc_st)}{bc_extra}{rate_s}, mio={mio_pct}%{sass_s}",
+                "fix": "Sub-2% SMEM bank conflicts with MIO < 5% and 0 LDS/LDSM/STS excessive wavefronts (likely epilogue/async overlap noise); verify with `sass-conflicts` before rewriting K-loop swizzle. See KB recipe `ldgsts-128b-excessive-wavefronts-and-row-width-split`.",
+            })
+        elif (
+            bc_pct_of_wf is not None
+            and bc_pct_of_wf < 5.0
+            and mio_low
+            and not sass_has_non_ldgsts
+        ):
+            diags.append({
+                "pattern": "SMEM_BANK_CONFLICTS",
+                "severity": "MEDIUM",
+                "evidence": f"shared_ld_bc={int(bc_ld)}, shared_st_bc={int(bc_st)}{bc_extra}{rate_s}, mio={mio_pct}%{sass_s}",
+                "fix": "Moderate (2-5% of SMEM wf) bank conflicts with low MIO; inspect `sass-conflicts` (epilogue vs K-loop) and apply XOR swizzle or +4B padding where profitable. See KB recipe `cute-swizzle-bms-xor-and-ldmatrix-stmatrix-cookbook`.",
+            })
+        else:
+            diags.append({
+                "pattern": "SMEM_BANK_CONFLICTS",
+                "severity": "HIGH",
+                "evidence": f"shared_ld_bc={int(bc_ld)}, shared_st_bc={int(bc_st)}{bc_extra}{rate_s}{sass_s}",
+                "fix": "Apply XOR swizzle or +4B row padding; prove 0-BC with z3-layout + faial-bc / faial-cost --metric bc. See KB recipe `cute-swizzle-bms-xor-and-ldmatrix-stmatrix-cookbook`.",
+            })
     if (mio_pct is not None and mio_pct > 8.0) or (mio_pct is None and mio_rat is not None and mio_rat > 1.5):
         diags.append({"pattern": "MIO_THROTTLED", "severity": "HIGH", "evidence": f"mio_pct={mio_pct}, mio_ratio={mio_rat}", "fix": "Split cp.async bursts across sub-tiles, hoist preload, prefer LDSM.x4 over .x2, move LUTs out of __constant__ into regs/SMEM. See KB recipe `mio-throttle-split-cp-async-and-ldsm-x4`."})
     if (lsb_pct is not None and lsb_pct > 30.0) or (lsb_pct is None and lsb_rat is not None and lsb_rat > 3.0):
@@ -425,11 +509,16 @@ def _classify_ncu_kernel(k: dict[str, Any], *, theoretical_kv_bytes: float | Non
         "shared_bc_atom": int(bc_atom) if bc_atom else 0,
         "shared_bc_ldgsts": int(bc_ldgsts) if bc_ldgsts else 0,
         "shared_bc_total": int(bc_total) if bc_total else 0,
+        "shared_bc_pct_of_wf": bc_pct_of_wf,
+        "sass_sh_exc_split": sass_split,
         "local_spill_insts": int(local_ld + local_st),
         "waves_per_sm": waves,
         "achieved_occ_pct": ach_occ,
         "theoretical_occ_pct": theo_occ,
         "regs_per_thread": int(regs_per_thr) if regs_per_thr is not None else None,
+        "sm_count": int(sm_cnt) if sm_cnt is not None else None,
+        "static_smem_bytes": int(static_smem_b) if static_smem_b is not None else None,
+        "dynamic_smem_bytes": int(dyn_smem_b) if dyn_smem_b is not None else None,
     }
     return diags
 
@@ -642,8 +731,7 @@ def _build_ncu_kernel_regex(spec: str, raw_regex: bool = False) -> str:
       `k_wy<r2b_ada::MmaTile<32>, GdpWyDefaultPolicy>` -> matches ONLY `r2b_ada`, NOT `r1_turing`
     """
     s = spec.strip()
-    if s.startswith("regex:"):
-        s = s[6:]
+    s = s.removeprefix("regex:")
     if raw_regex:
         return s
     # Leave hand-written regexes untouched
@@ -791,10 +879,10 @@ def capture_ncu(
         raise RuntimeError(f"ncu-capture failed (exit {res.returncode}) for `-k regex:{pat}`:\n{tail}")
 
     if "No kernels were profiled" in combined:
-        seen = re.findall(r"^\s*\d+\.\s+(.+)$", combined, re.M)
+        seen = re.findall(r"^\s*\d+\.\s+(.+)$", combined, re.MULTILINE)
         base = kernel_spec.split("<", 1)[0].replace("regex:", "").strip()
         close = [k for k in seen if base and base in k][:10]
-        hint_list = close if close else seen[:10]
+        hint_list = close or seen[:10]
         hint_txt = ("\nClosest launched demangled kernels:\n  - " + "\n  - ".join(hint_list)) if hint_list else ""
         raise RuntimeError(
             f"ncu-capture matched 0 kernels (`No kernels were profiled`) for spec `{kernel_spec}` "
@@ -828,6 +916,66 @@ def capture_ncu(
         "kernel_regex": pat,
         "size_bytes": report_path.stat().st_size,
     }
+
+
+_LDGSTS_OP_RE = re.compile(r"\bLDGSTS\b")
+
+
+def _parse_sass_sh_exc_split_csv(csv_text: str) -> dict[str, dict[str, Any]]:
+    """Attribute `L1 Wavefronts Shared Excessive` and real `N-Way > base_wf` conflicts by `LDGSTS` vs non-`LDGSTS`."""
+    out: dict[str, dict[str, Any]] = {}
+    cur_kname: str | None = None
+    cur_lines: list[str] = []
+
+    def _flush(kname: str | None, blines: list[str]) -> None:
+        if not kname or not blines:
+            return
+        rows = list(csv.DictReader(io.StringIO("\n".join(blines))))
+        if not rows:
+            return
+        ldgsts_exc = 0
+        non_ldgsts_exc = 0
+        non_ldgsts_lines = 0
+        ldgsts_samples = 0.0
+        tot_samples = 0.0
+        for r in rows:
+            all_s = parse_locale_float(r.get("Warp Stall Sampling (All Samples)", "")) or 0.0
+            tot_samples += all_s
+            sh_exc = int(parse_locale_float(r.get("L1 Wavefronts Shared Excessive", "")) or 0.0)
+            sh_nway_num = parse_locale_float(r.get("L1 Conflicts Shared N-Way", "")) or 0.0
+            access_bits = int(parse_locale_float(r.get("Access Size", "")) or 0.0)
+            base_sh_wf = max(1, access_bits // 32) if access_bits >= 32 else 1
+            sh_cf = (sh_nway_num / float(base_sh_wf)) if sh_nway_num > 0 else 0.0
+            sh_real = (sh_exc > 0) or (sh_cf > 1.05)
+            if not sh_real:
+                continue
+            sass_txt = " ".join((r.get("Source") or "").split())
+            if _LDGSTS_OP_RE.search(sass_txt):
+                ldgsts_exc += sh_exc
+                ldgsts_samples += all_s
+            else:
+                non_ldgsts_exc += sh_exc
+                non_ldgsts_lines += 1
+        tot_exc = ldgsts_exc + non_ldgsts_exc
+        if tot_exc > 0 or non_ldgsts_lines > 0:
+            out[kname] = {
+                "ldgsts": ldgsts_exc,
+                "non_ldgsts": non_ldgsts_exc,
+                "non_ldgsts_conflict_lines": non_ldgsts_lines,
+                "ldgsts_pct": round(100.0 * ldgsts_exc / max(1, tot_exc), 1) if tot_exc > 0 else 0.0,
+                "ldgsts_stall_pct": round(100.0 * ldgsts_samples / max(1.0, tot_samples), 2),
+            }
+
+    for ln in csv_text.splitlines():
+        if ln.startswith('"Kernel Name",'):
+            _flush(cur_kname, cur_lines)
+            parsed = next(csv.reader([ln]))
+            cur_kname = parsed[1].strip() if len(parsed) > 1 else ""
+            cur_lines = []
+        elif cur_kname is not None and ln.strip():
+            cur_lines.append(ln)
+    _flush(cur_kname, cur_lines)
+    return out
 
 
 def analyze_sass_stalls(
@@ -866,7 +1014,7 @@ def analyze_sass_stalls(
             if not rows:
                 return
             stall_cols = [
-                c for c in rows[0].keys()
+                c for c in rows[0]
                 if c and c.startswith("stall_") and "(Not Issued)" not in c and c not in ("stall_selected", "stall_not_selected")
             ]
             has_div_branch_col = "Divergent Branches" in rows[0]
@@ -874,6 +1022,9 @@ def analyze_sass_stalls(
             tot_samples = 0.0
             tot_sh_exc = 0
             tot_gl_exc = 0
+            ldgsts_sh_exc = 0
+            non_ldgsts_sh_exc = 0
+            non_ldgsts_conflict_lines = 0
             for r in rows:
                 all_s = parse_locale_float(r.get("Warp Stall Sampling (All Samples)", "")) or 0.0
                 not_iss = parse_locale_float(r.get("Warp Stall Sampling (Not-issued Samples)", "")) or 0.0
@@ -889,6 +1040,13 @@ def analyze_sass_stalls(
                 base_sh_wf = max(1, access_bits // 32) if access_bits >= 32 else 1
                 sh_conflict_factor = round(sh_nway_num / float(base_sh_wf), 2) if sh_nway_num > 0 else 0.0
                 sh_has_real_conflict = (sh_exc > 0) or (sh_conflict_factor > 1.05)
+                if sh_has_real_conflict:
+                    sass_check = " ".join((r.get("Source") or "").split())
+                    if _LDGSTS_OP_RE.search(sass_check):
+                        ldgsts_sh_exc += sh_exc
+                    else:
+                        non_ldgsts_sh_exc += sh_exc
+                        non_ldgsts_conflict_lines += 1
                 gl_exc = int(parse_locale_float(r.get("L2 Theoretical Sectors Global Excessive", "")) or 0.0)
                 gl_sec = int(parse_locale_float(r.get("L2 Theoretical Sectors Global", "")) or 0.0)
                 gl_ideal = int(parse_locale_float(r.get("L2 Theoretical Sectors Global Ideal", "")) or 0.0)
@@ -911,10 +1069,9 @@ def analyze_sass_stalls(
                 elif sort_by == "divergence":
                     div_br = parse_locale_float(r.get("Divergent Branches", "")) if has_div_branch_col else None
                     sass_txt = " ".join((r.get("Source") or "").split())
-                    if has_div_branch_col and (div_br is None or div_br <= 0.0):
-                        # Predicated epilogue EXIT/RET/BRA with 0 divergent branches is normal tail guard, not divergence.
-                        if re.search(r"\b(?:EXIT|RET|BRA)\b", sass_txt):
-                            continue
+                    # Predicated epilogue EXIT/RET/BRA with 0 divergent branches is normal tail guard, not divergence.
+                    if has_div_branch_col and (div_br is None or div_br <= 0.0) and re.search(r"\b(?:EXIT|RET|BRA)\b", sass_txt):
+                        continue
                     if th_exec <= 0 or active_ratio >= 0.95:
                         continue
                 else:
@@ -972,6 +1129,14 @@ def analyze_sass_stalls(
                 "total_samples": int(tot_samples),
                 "total_shared_wf_excessive": tot_sh_exc,
                 "total_global_sec_excessive": tot_gl_exc,
+                "sh_exc_by_op": {
+                    "ldgsts": ldgsts_sh_exc,
+                    "non_ldgsts": non_ldgsts_sh_exc,
+                    "non_ldgsts_conflict_lines": non_ldgsts_conflict_lines,
+                    "ldgsts_pct": round(100.0 * ldgsts_sh_exc / max(1, ldgsts_sh_exc + non_ldgsts_sh_exc), 1)
+                    if (ldgsts_sh_exc + non_ldgsts_sh_exc) > 0
+                    else 0.0,
+                },
                 "hot_instructions": hot[:top],
             })
 
@@ -1029,7 +1194,7 @@ def analyze_ncu(
         for ent in grouped.values():
             by_name[ent["demangled_name"]].append(ent)
         merged_ents: list[dict[str, Any]] = []
-        for _dem, ents in by_name.items():
+        for ents in by_name.values():
             if len(ents) == 1:
                 ents[0]["launches"] = 1
                 merged_ents.append(ents[0])
@@ -1065,7 +1230,47 @@ def analyze_ncu(
     else:
         final_ents = [{**e, "launches": 1} for e in grouped.values()]
 
-    rm_pats = [re.compile(p, re.I) for p in (raw_metrics or []) if str(p).strip()]
+    # For `.ncu-rep*` inputs where any kernel triggers `UncoalescedSharedAccess` or `bc_total > 10_000`,
+    # run a single lightweight `--page source --print-source sass --csv` attribution so LDGSTS.128 row-split
+    # wavefronts with 0 LDS/LDSM/STS conflicts are distinguished from true SMEM bank conflicts.
+    rep_paths_by_name = {p.name: p for p in paths if p.suffix in (".ncu-rep", ".ncu-repz")}
+    if rep_paths_by_name:
+        reps_needing_sass: set[Path] = set()
+        for ent in final_ents:
+            m_ent = ent.get("metrics") or {}
+            bc_cand = max(
+                (_pick_metric(m_ent, "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum") or 0.0)
+                + (_pick_metric(m_ent, "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum") or 0.0)
+                + (_pick_metric(m_ent, "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_atom.sum") or 0.0)
+                + (_pick_metric(m_ent, "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ldgsts.sum") or 0.0),
+                _pick_metric(m_ent, "l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum") or 0.0,
+            )
+            has_uncoal_sh = any(str(r.get("rule") or "") == "UncoalescedSharedAccess" for r in (ent.get("ncu_rules") or []))
+            if bc_cand > 10_000 or has_uncoal_sh:
+                for sname in str(ent.get("source_file") or "").split(","):
+                    rp = rep_paths_by_name.get(sname.strip())
+                    if rp is not None:
+                        reps_needing_sass.add(rp)
+        if reps_needing_sass:
+            ncu_bin_opt = find_nvidia_bin_optional("ncu")
+            if ncu_bin_opt:
+                split_by_kernel: dict[str, dict[str, Any]] = {}
+                for rp in sorted(reps_needing_sass):
+                    try:
+                        sres = run_cmd(
+                            [ncu_bin_opt, "--import", str(rp), "--page", "source", "--print-source", "sass", "--csv"],
+                            timeout=60,
+                        )
+                        if sres.returncode == 0 and sres.stdout:
+                            split_by_kernel.update(_parse_sass_sh_exc_split_csv(sres.stdout))
+                    except Exception:
+                        continue
+                for ent in final_ents:
+                    sp = split_by_kernel.get(ent["demangled_name"])
+                    if sp is not None:
+                        ent["sass_sh_exc_split"] = sp
+
+    rm_pats = [re.compile(p, re.IGNORECASE) for p in (raw_metrics or []) if str(p).strip()]
     kernels_out: list[dict[str, Any]] = []
     for ent in final_ents:
         ent["ncu_rules"].sort(key=lambda x: -(x["est_speedup_pct"] or 0.0))

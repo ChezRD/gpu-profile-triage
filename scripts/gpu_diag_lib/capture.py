@@ -4,8 +4,9 @@ from __future__ import annotations
 import re
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from .common import (
     atomic_write_json,
@@ -17,6 +18,49 @@ from .common import (
     robust_cv_and_bimodality,
     run_cmd,
 )
+
+_SCRUB_KERNEL_RE = re.compile(
+    r"(?:^|_)(?:cb_)?(?:l2_?scrub|scrub_?l2|l2_?flush|flush_?l2|cache_?flush|cache_?scrub)(?:$|_)",
+    re.IGNORECASE,
+)
+
+
+def _score_nsys_kernels(
+    data: dict[str, Any],
+    *,
+    score_kernel_re: re.Pattern[str] | None = None,
+    rounds: int | None = None,
+) -> dict[str, Any]:
+    """Separate target compute kernel time from L2 scrub/flush helper time in an analyzed nsys trace."""
+    kernels = data.get("kernels") or []
+    div = float(rounds) if (rounds is not None and rounds > 0) else 1.0
+    matched_ms = 0.0
+    compute_ms = 0.0
+    scrub_ms = 0.0
+    matched_names: list[str] = []
+    scrub_names: list[str] = []
+    for k in kernels:
+        name = str(k.get("short_name") or k.get("name") or "").strip()
+        ms = float(k.get("total_ms") or 0.0)
+        if score_kernel_re is not None:
+            if name and score_kernel_re.search(name):
+                matched_ms += ms
+                if name not in matched_names:
+                    matched_names.append(name)
+            continue
+        if name and _SCRUB_KERNEL_RE.search(name):
+            scrub_ms += ms
+            if name not in scrub_names:
+                scrub_names.append(name)
+        else:
+            compute_ms += ms
+    return {
+        "matched_ms": matched_ms / div,
+        "compute_ms": compute_ms / div,
+        "scrub_ms": scrub_ms / div,
+        "matched_names": matched_names,
+        "scrub_names": scrub_names,
+    }
 
 
 def capture_nsys(
@@ -36,13 +80,24 @@ def capture_nsys(
     json_out: Path | None = None,
     timeout_secs: int = 300,
     max_cv_pct: float | None = None,
+    score_kernel: str | None = None,
     cooldown_secs: float = 0.0,
     use_gpu_lock: bool = True,
     gpu_idx: int = 0,
 ) -> dict[str, Any]:
-    """Capture 1..N locked-clock fresh-process nsys traces with `--cuda-graph-trace=node|graph`, bimodality & robust_cv gate."""
+    """Capture 1..N locked-clock fresh-process nsys traces with `--cuda-graph-trace=node|graph`, bimodality & robust_cv gate.
+
+    Note: `--cuda-graph-trace=node` exposes inner graph kernels for attribution but inflates host `cudaGraphLaunch`
+    (~9.7x) and GPU time (+27.5% on 200-node graphs); pass `--cuda-graph-trace graph` for true wall-time comparisons.
+    """
     if not cmd_argv:
         raise RuntimeError("Provide target command after `--` for `nsys-capture`.")
+    score_re: re.Pattern[str] | None = None
+    if score_kernel:
+        try:
+            score_re = re.compile(score_kernel)
+        except re.error as exc:
+            raise RuntimeError(f"Invalid `--score-kernel` regex `{score_kernel}`: {exc}") from None
     nsys_bin = find_nvidia_bin("nsys")
     n_runs = max(1, int(best_of))
     out_base.parent.mkdir(parents=True, exist_ok=True)
@@ -88,22 +143,80 @@ def capture_nsys(
                 run_nsys_rules=nsys_rules,
             )
             s = data["summary"]
-            score = float(s.get("ms_per_round") if s.get("ms_per_round") is not None else s["window_ms"])
-            runs.append({"run": idx, "report": str(rep_path), "score_ms": score, "data": data})
+            win_score = float(s.get("ms_per_round") if s.get("ms_per_round") is not None else s["window_ms"])
+            ks = _score_nsys_kernels(data, score_kernel_re=score_re, rounds=rounds)
+            if score_re is not None and not ks["matched_names"]:
+                raise RuntimeError(
+                    f"`--score-kernel {score_kernel}` matched 0 kernels in run {idx}/{n_runs}."
+                )
+            runs.append({
+                "run": idx,
+                "report": str(rep_path),
+                "score_ms": ks["matched_ms"] if score_re is not None else win_score,
+                "window_score_ms": win_score,
+                "compute_score_ms": ks["compute_ms"],
+                "scrub_score_ms": ks["scrub_ms"],
+                "scrub_names": ks["scrub_names"],
+                "matched_names": ks["matched_names"],
+                "data": data,
+            })
+
+    win_scores = [r["window_score_ms"] for r in runs]
+    comp_scores = [r["compute_score_ms"] for r in runs]
+    scrub_scores = [r["scrub_score_ms"] for r in runs]
+    scrub_names = sorted({n for r in runs for n in r["scrub_names"]})
+    has_scrub_sep = (
+        score_re is None
+        and bool(scrub_names)
+        and all(c > 0.0 for c in comp_scores)
+        and any(sc > 0.0 for sc in scrub_scores)
+    )
+    win_stats = robust_cv_and_bimodality(win_scores)
+    comp_stats = robust_cv_and_bimodality(comp_scores) if has_scrub_sep else None
+
+    cv_basis = "score_kernel" if score_re is not None else "window"
+    scrub_jitter_isolated = False
+    if score_re is not None:
+        scores = [r["score_ms"] for r in runs]
+        stats = robust_cv_and_bimodality(scores)
+        rank_key = "score_ms"
+    elif has_scrub_sep and comp_stats is not None:
+        win_unstable = (
+            win_stats["bimodal"]
+            or win_stats["spread_pct"] > 5.0
+            or (max_cv_pct is not None and win_stats["robust_cv_pct"] > max_cv_pct)
+        )
+        comp_stable = (
+            (not comp_stats["bimodal"])
+            and comp_stats["spread_pct"] <= 5.0
+            and (max_cv_pct is None or comp_stats["robust_cv_pct"] <= max_cv_pct)
+        )
+        if win_unstable and comp_stable:
+            cv_basis = "compute_excl_scrub"
+            scrub_jitter_isolated = True
+            scores = comp_scores
+            stats = comp_stats
+            rank_key = "compute_score_ms"
+        else:
+            scores = win_scores
+            stats = win_stats
+            rank_key = "window_score_ms"
+    else:
+        scores = win_scores
+        stats = win_stats
+        rank_key = "window_score_ms"
 
     # Pick median run (robust against first-run warmup spikes and clock jitter)
-    ordered = sorted(runs, key=lambda r: r["score_ms"])
+    ordered = sorted(runs, key=lambda r: r[rank_key])
     chosen = ordered[len(ordered) // 2]
     chosen_data = dict(chosen["data"])
-    scores = [r["score_ms"] for r in runs]
-    stats = robust_cv_and_bimodality(scores)
+    chosen_data["warnings"] = list(chosen_data.get("warnings") or [])
     spread_pct = stats["spread_pct"]
     robust_cv_pct = stats["robust_cv_pct"]
     bimodal = stats["bimodal"]
     cv_gate_passed = True
-    if max_cv_pct is not None and len(scores) > 1:
-        if robust_cv_pct > max_cv_pct or bimodal:
-            cv_gate_passed = False
+    if max_cv_pct is not None and len(scores) > 1 and (robust_cv_pct > max_cv_pct or bimodal):
+        cv_gate_passed = False
 
     chosen_data["capture"] = {
         "best_of": n_runs,
@@ -112,7 +225,16 @@ def capture_nsys(
         "gpu_lock": use_gpu_lock,
         "selected_run": chosen["run"],
         "selected_report": chosen["report"],
+        "cv_score_basis": cv_basis,
+        "score_kernel": score_kernel,
         "run_scores_ms": [round(x, 4) for x in scores],
+        "window_scores_ms": [round(x, 4) for x in win_scores],
+        "compute_scores_ms": [round(x, 4) for x in comp_scores] if has_scrub_sep else None,
+        "compute_robust_cv_pct": comp_stats["robust_cv_pct"] if comp_stats is not None else None,
+        "compute_spread_pct": comp_stats["spread_pct"] if comp_stats is not None else None,
+        "scrub_scores_ms": [round(x, 4) for x in scrub_scores] if has_scrub_sep else None,
+        "scrub_kernels": scrub_names,
+        "scrub_jitter_isolated": scrub_jitter_isolated,
         "median_ms": stats["median"],
         "mad_ms": stats["mad"],
         "robust_cv_pct": robust_cv_pct,
@@ -123,20 +245,27 @@ def capture_nsys(
         "max_cv_pct": max_cv_pct,
         "cv_gate_passed": cv_gate_passed,
     }
+    if scrub_jitter_isolated:
+        chosen_data["warnings"].append(
+            f"SCRUB_JITTER_ISOLATED: window spread={win_stats['spread_pct']}% (robust_cv={win_stats['robust_cv_pct']}%) "
+            f"was driven by L2 scrub/flush helper(s) {scrub_names} ({min(scrub_scores):.3f}..{max(scrub_scores):.3f} ms), "
+            f"while target compute kernels held robust_cv={robust_cv_pct}% (spread={spread_pct}%, "
+            f"{min(comp_scores):.3f}..{max(comp_scores):.3f} ms); CV gate evaluated on non-scrub compute kernels."
+        )
     if bimodal and stats["clusters"]:
         cl = stats["clusters"]
-        chosen_data.setdefault("warnings", []).append(
+        chosen_data["warnings"].append(
             f"BIMODAL_REGIME_DETECTED: best-of-{n_runs} spread={spread_pct}%, max_gap={cl['gap_pct_of_mean']}% "
             f"-> mode_low={cl['low_median']} ms (n={cl['low_count']}), mode_high={cl['high_median']} ms (n={cl['high_count']}). "
             "Report BOTH operating modes, NOT their valley mean; inspect clocks/P-state/thermal throttling."
         )
     elif spread_pct > 5.0:
-        chosen_data.setdefault("warnings", []).append(
+        chosen_data["warnings"].append(
             f"HIGH_RUN_VARIANCE: best-of-{n_runs} spread={spread_pct}% robust_cv={robust_cv_pct}% ({min(scores):.3f}..{max(scores):.3f} ms); verify pinned clocks & quiet box."
         )
     if not cv_gate_passed:
-        chosen_data.setdefault("warnings", []).append(
-            f"CV_GATE_FAILED: robust_cv={robust_cv_pct}% > --max-cv {max_cv_pct}% (bimodal={bimodal}); capture rejected fail-closed."
+        chosen_data["warnings"].append(
+            f"CV_GATE_FAILED: robust_cv={robust_cv_pct}% > --max-cv {max_cv_pct}% (bimodal={bimodal}, basis={cv_basis}); capture rejected fail-closed."
         )
     if json_out is not None:
         atomic_write_json(json_out, chosen_data)
@@ -149,13 +278,16 @@ def _select_kernels_from_nsys(
     top_n: int = 8,
     min_cov_pct: float = 75.0,
 ) -> list[str]:
-    """Select smallest prefix of hot NSYS kernels reaching `min_cov_pct` (up to `top_n`)."""
-    kernels = sorted(
+    """Select smallest prefix of hot non-scrub NSYS kernels reaching `min_cov_pct` (up to `top_n`)."""
+    all_kernels = sorted(
         nsys_data.get("kernels") or [],
         key=lambda k: (-float(k.get("pct_kernel_time") or 0.0), -float(k.get("total_ms") or 0.0)),
     )
-    if not kernels:
+    if not all_kernels:
         raise RuntimeError("`--from-nsys` report contains 0 kernels.")
+    non_scrub = [k for k in all_kernels if not _SCRUB_KERNEL_RE.search(str(k.get("short_name") or ""))]
+    kernels = non_scrub or all_kernels
+    tot_ms = sum(float(k.get("total_ms") or 0.0) for k in kernels)
     chosen: list[str] = []
     cum_pct = 0.0
     for k in kernels:
@@ -164,7 +296,10 @@ def _select_kernels_from_nsys(
             continue
         if sn not in chosen:
             chosen.append(sn)
-            cum_pct += float(k.get("pct_kernel_time") or 0.0)
+            if tot_ms > 0.0 and non_scrub:
+                cum_pct += 100.0 * float(k.get("total_ms") or 0.0) / tot_ms
+            else:
+                cum_pct += float(k.get("pct_kernel_time") or 0.0)
         if len(chosen) >= top_n or (cum_pct >= min_cov_pct and len(chosen) >= 1):
             break
     return chosen

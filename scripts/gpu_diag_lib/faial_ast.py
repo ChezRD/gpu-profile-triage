@@ -1,6 +1,7 @@
 """Faial AST constexpr folding, template wrappers, warp shims, and error/type helpers."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import re
 from pathlib import Path
@@ -9,14 +10,14 @@ from typing import Any
 _FAIAL_QF_BV_NOTE_RE = re.compile(
     r"WARNING:\s*(?:arithmetic solver cannot handle[^\n\"]*falling back to bit-vector arithmetic[^\n\"]*"
     r"|user set bit-vector logic[^\n\"]*)",
-    re.I,
+    re.IGNORECASE,
 )
 _FAIAL_WARN_RE = re.compile(
     r"WARNING:\s*(?:UA:|BC:|asm:\s*dropping|arithmetic solver|cannot|could not|ignoring|unsupported)[^\n\"]*"
     r"|Unsupported loop range[^\n\"]*"
     r"|Not_implemented\([^\n\"]*"
     r"|D_lang\.lower_switch[^\n\"]*",
-    re.I,
+    re.IGNORECASE,
 )
 _FAIAL_FATAL_RE = re.compile(
     r"ToolError[^\n]*|Parse error[^\n]*|fatal error:[^\n]*|cu-to-json[^\n]*(?:failed|error)[^\n]*"
@@ -24,19 +25,19 @@ _FAIAL_FATAL_RE = re.compile(
     r"|Failure\(\"Internal error:[^\n]*|Fatal error:[^\n]*|unknown option[^\n]*|kernel '[^']+' not found[^\n]*"
     r"|(?:^|\n)\s*(?:ERROR|Error|FATAL|faial)[^\n]*(?:\bDATA RACE\b|\bdata-race\b|\btimed?\s*out\b)[^\n]*"
     r"|Kernel\s+'[^']+'\s+has\s+data-race[^\n]*|\bDATA RACE\b\s*[:!][^\n]*|\bZ3\s+timed?\s*out\b[^\n]*",
-    re.I,
+    re.IGNORECASE,
 )
 _FAIAL_COST_UNDEF_VAR_RE = re.compile(
-    r"could not simulate cost\b.*?undefined variable:\s*(@?[A-Za-z_][A-Za-z0-9_]*)",
-    re.I,
+    r"could not simulate cost\b.*?undefined variable:\s*(@?[A-Za-z_][A-Za-z0-9_.]*)",
+    re.IGNORECASE,
 )
 _FAIAL_COST_UNKNOWN_READ_RE = re.compile(
     r"could not simulate cost\b.*?unknown read:\s*([A-Za-z_][A-Za-z0-9_]*)",
-    re.I,
+    re.IGNORECASE,
 )
 _FAIAL_COST_UNKNOWN_CALL_RE = re.compile(
     r"could not simulate cost\b.*?unknown function call:\s*([A-Za-z_][A-Za-z0-9_]*)",
-    re.I,
+    re.IGNORECASE,
 )
 
 _TYPE_ELEM_BYTES_MAP: dict[str, int] = {
@@ -113,7 +114,7 @@ def _summarize_faial_error(combined: str, fatals: list[str], unknowns: list[str]
     ]
     err_lines = [
         ln for ln in sig_lines
-        if re.search(r"error|exception|fatal|fail|invalid|unsupported|syntax|parse|not found|undeclared", ln, re.I)
+        if re.search(r"error|exception|fatal|fail|invalid|unsupported|syntax|parse|not found|undeclared", ln, re.IGNORECASE)
     ]
     if err_lines:
         return " | ".join(err_lines[:2])[:240]
@@ -199,10 +200,7 @@ _INT_OR_BOOL_TYPE_RE = re.compile(
 
 
 def _is_int_or_bool_type(t_obj: Any) -> bool:
-    if isinstance(t_obj, dict):
-        qn = str(t_obj.get("qualType") or t_obj.get("name") or "")
-    else:
-        qn = str(t_obj or "")
+    qn = str(t_obj.get("qualType") or t_obj.get("name") or "") if isinstance(t_obj, dict) else str(t_obj or "")
     qn = re.sub(r"\b(?:const|constexpr|volatile)\b", " ", qn).strip()
     if any(bad in qn for bad in ("float", "double", "half", "*", "[", "&", "struct", "class")):
         return False
@@ -214,6 +212,8 @@ def fold_cu_to_json_ast(
     *,
     fold_constexpr: bool = True,
     kernel_filter: str = "",
+    target_file: str = "",
+    include_header_kernels: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Fold non-std:: integer/bool constexpr DeclRefExprs into literals and optionally prune non-matching __global__ kernels."""
     id_vals: dict[str, int] = {}
@@ -586,9 +586,79 @@ def fold_cu_to_json_ast(
             for qt_c in _type_strings(t_cand):
                 if "*" in qt_c or "[" in qt_c or "&" in qt_c:
                     return False
-        if not _type_strings(ref.get("type")):
-            return False
-        return True
+        return _type_strings(ref.get("type"))
+
+    _CVTA_BUILTINS = frozenset({
+        "__cvta_generic_to_shared", "__cvta_generic_to_global", "__cvta_generic_to_cta",
+    })
+    cvta_wrappers: dict[str, tuple[int, dict[str, Any], Any]] = {}
+
+    def _collect_cvta_wrappers(root: Any) -> None:
+        fns: list[dict[str, Any]] = []
+
+        def _walk_fns(nd: Any) -> None:
+            if isinstance(nd, dict):
+                if nd.get("kind") in ("FunctionDecl", "CXXMethodDecl") and nd.get("id"):
+                    fns.append(nd)
+                for ch in (nd.get("inner") or []):
+                    _walk_fns(ch)
+            elif isinstance(nd, list):
+                for x in nd:
+                    _walk_fns(x)
+
+        _walk_fns(root)
+        changed = True
+        while changed:
+            changed = False
+            for fn in fns:
+                fid = str(fn.get("id") or "")
+                if not fid or fid in cvta_wrappers:
+                    continue
+                inn = fn.get("inner") or []
+                params = [c for c in inn if isinstance(c, dict) and c.get("kind") == "ParmVarDecl"]
+                bodies = [c for c in inn if isinstance(c, dict) and c.get("kind") == "CompoundStmt"]
+                if len(bodies) != 1 or not params:
+                    continue
+                stmts = bodies[0].get("inner") or []
+                if len(stmts) != 1 or not isinstance(stmts[0], dict) or stmts[0].get("kind") != "ReturnStmt":
+                    continue
+                rinn = stmts[0].get("inner") or []
+                if not rinn:
+                    continue
+                expr = _unwrap_casts(rinn[0])
+                if not isinstance(expr, dict) or expr.get("kind") != "CallExpr":
+                    continue
+                einn = expr.get("inner") or []
+                if len(einn) < 2:
+                    continue
+                callee_ref = _unwrap_casts(einn[0])
+                if not isinstance(callee_ref, dict) or callee_ref.get("kind") != "DeclRefExpr":
+                    continue
+                rd = callee_ref.get("referencedDecl") or {}
+                cname = str(rd.get("name") or "")
+                cid = str(rd.get("id") or "")
+                call_args = einn[1:]
+                if cname in _CVTA_BUILTINS and len(call_args) == 1:
+                    target_arg_idx = 0
+                    cvta_ref = callee_ref
+                    cvta_type = expr.get("type") or {"qualType": "unsigned long long"}
+                elif cid in cvta_wrappers:
+                    target_arg_idx, cvta_ref, cvta_type = cvta_wrappers[cid]
+                    if target_arg_idx >= len(call_args):
+                        continue
+                else:
+                    continue
+                arg_expr = _unwrap_casts(call_args[target_arg_idx])
+                if not isinstance(arg_expr, dict) or arg_expr.get("kind") != "DeclRefExpr":
+                    continue
+                ard = arg_expr.get("referencedDecl") or {}
+                aid = str(ard.get("id") or "")
+                param_idx = next((i for i, p in enumerate(params) if str(p.get("id") or "") == aid), -1)
+                if param_idx >= 0:
+                    cvta_wrappers[fid] = (param_idx, cvta_ref, cvta_type)
+                    changed = True
+
+    _collect_cvta_wrappers(ast)
 
     def _lower_pure_calls(nd: Any) -> Any:
         if isinstance(nd, list):
@@ -602,6 +672,31 @@ def fold_cu_to_json_ast(
             inn = nd.get("inner") or []
             args = inn[1:]
             ret_t = nd.get("type") or {"qualType": "float"}
+            fn_node = _unwrap_casts(inn[0]) if inn else None
+            fn_id = str((fn_node.get("referencedDecl") or {}).get("id") or "") if isinstance(fn_node, dict) else ""
+            if fn_id in cvta_wrappers:
+                param_idx, cvta_ref, cvta_type = cvta_wrappers[fn_id]
+                if param_idx < len(args):
+                    ptr_arg = args[param_idx]
+                    # Strip outer void* BitCast injected for `const void*` helper params so faial keeps the typed SMEM array.
+                    while isinstance(ptr_arg, dict) and ptr_arg.get("kind") == "ImplicitCastExpr":
+                        t_s = " ".join(_type_strings(ptr_arg.get("type")))
+                        if "void" in t_s and ptr_arg.get("inner"):
+                            ptr_arg = ptr_arg["inner"][0]
+                        else:
+                            break
+                    return {
+                        "kind": "CStyleCastExpr",
+                        "type": ret_t,
+                        "castKind": "IntegralCast",
+                        "inner": [
+                            {
+                                "kind": "CallExpr",
+                                "type": cvta_type,
+                                "inner": [copy.deepcopy(cvta_ref), ptr_arg],
+                            }
+                        ],
+                    }
             if cname in _PURE_SCALAR_UNARY_MATH and len(args) == 1:
                 return {"kind": "ParenExpr", "type": ret_t, "inner": [args[0]]}
             if cname in _PURE_SCALAR_BINARY_MATH and len(args) == 2:
@@ -621,6 +716,31 @@ def fold_cu_to_json_ast(
         return nd
 
     ast = _lower_pure_calls(ast)
+
+    def _prune_if_constexpr(nd: Any) -> Any:
+        if isinstance(nd, list):
+            return [_prune_if_constexpr(x) for x in nd]
+        if not isinstance(nd, dict):
+            return nd
+        if "inner" in nd and isinstance(nd["inner"], list):
+            nd["inner"] = [_prune_if_constexpr(ch) for ch in nd["inner"]]
+        if (
+            nd.get("kind") == "IfStmt"
+            and not nd.get("hasInit")
+            and not nd.get("hasVar")
+        ):
+            inn = nd.get("inner") or []
+            if len(inn) in (2, 3) and isinstance(inn[0], dict):
+                cond = inn[0]
+                if cond.get("kind") == "ConstantExpr" and "value" in cond:
+                    val = cond.get("value")
+                    if val is True or val == "true":
+                        return inn[1]
+                    if val is False or val == "false":
+                        return inn[2] if len(inn) == 3 else {"kind": "NullStmt"}
+        return nd
+
+    ast = _prune_if_constexpr(ast)
 
     def _has_dependent_array(nd: Any) -> bool:
         if isinstance(nd, dict):
@@ -662,14 +782,14 @@ def fold_cu_to_json_ast(
             new_in = []
             for ch in node["inner"]:
                 if isinstance(ch, dict) and ch.get("kind") == "FunctionTemplateDecl" and isinstance(ch.get("inner"), list):
-                    fn_decls = [s for s in ch["inner"] if isinstance(s, dict) and s.get("kind") == "FunctionDecl"]
+                    fn_decls = [s for s in ch["inner"] if isinstance(s, dict) and s.get("kind") in ("FunctionDecl", "CXXMethodDecl")]
                     has_any_ta = any(_has_template_arg(f) for f in fn_decls)
                     kept = []
                     pruned_here = 0
                     for sub in ch["inner"]:
                         is_uninst_fn = (
                             isinstance(sub, dict)
-                            and sub.get("kind") == "FunctionDecl"
+                            and sub.get("kind") in ("FunctionDecl", "CXXMethodDecl")
                             and (
                                 _has_dependent_array(sub)
                                 or (_is_global_fn(sub) and _refs_template_parm(sub))
@@ -681,7 +801,7 @@ def fold_cu_to_json_ast(
                             pruned_here += 1
                             continue
                         kept.append(_prune_dep_templates(sub))
-                    has_fn = any(isinstance(sub, dict) and sub.get("kind") == "FunctionDecl" for sub in kept)
+                    has_fn = any(isinstance(sub, dict) and sub.get("kind") in ("FunctionDecl", "CXXMethodDecl") for sub in kept)
                     if pruned_here > 0 and not has_fn:
                         continue
                     ch["inner"] = kept
@@ -692,6 +812,99 @@ def fold_cu_to_json_ast(
         return node
 
     ast = _prune_dep_templates(ast)
+
+    pruned_header_kernels: list[str] = []
+    pruned_header_files: set[str] = set()
+    if (not kernel_filter) and (not include_header_kernels) and target_file:
+        try:
+            tgt_res = str(Path(target_file).resolve())
+        except OSError:
+            tgt_res = str(target_file)
+
+        def _node_explicit_file(nd: dict[str, Any]) -> str:
+            loc = nd.get("loc")
+            if isinstance(loc, dict):
+                vf = loc.get("file")
+                if isinstance(vf, str) and vf:
+                    return vf
+                for sub_k in ("spellingLoc", "expansionLoc"):
+                    sub = loc.get(sub_k)
+                    if isinstance(sub, dict):
+                        sf = sub.get("file")
+                        if isinstance(sf, str) and sf:
+                            return sf
+            rng = nd.get("range")
+            if isinstance(rng, dict):
+                beg = rng.get("begin")
+                if isinstance(beg, dict):
+                    bf = beg.get("file")
+                    if isinstance(bf, str) and bf:
+                        return bf
+            return ""
+
+        def _same_file(f_a: str, f_b: str) -> bool:
+            if not f_a or not f_b:
+                return False
+            if f_a == f_b:
+                return True
+            try:
+                return str(Path(f_a).resolve()) == f_b
+            except OSError:
+                return False
+
+        # Clang JSON AST compresses repeated `loc.file` in pre-order; track inherited file across TU.
+        global_file_map: dict[int, str] = {}
+        cur_f = [""]
+
+        def _scan_global_files(node: Any) -> None:
+            if not isinstance(node, dict):
+                return
+            ef = _node_explicit_file(node)
+            if ef:
+                cur_f[0] = ef
+            if _is_global_fn(node):
+                global_file_map[id(node)] = cur_f[0]
+            for ch in (node.get("inner") or []):
+                _scan_global_files(ch)
+
+        _scan_global_files(ast)
+        has_target_global = any(_same_file(gf, tgt_res) for gf in global_file_map.values() if gf)
+        has_header_global = any(bool(gf) and not _same_file(gf, tgt_res) for gf in global_file_map.values())
+        if has_target_global and has_header_global:
+            def _prune_header_globals(node: Any, scope: list[str]) -> Any:
+                if not isinstance(node, dict):
+                    return node
+                next_scope = scope
+                if node.get("kind") == "NamespaceDecl":
+                    ns_nm = str(node.get("name") or "").strip()
+                    if ns_nm:
+                        next_scope = [*scope, ns_nm]
+                if "inner" in node and isinstance(node["inner"], list):
+                    new_in = []
+                    for ch in node["inner"]:
+                        if _is_global_fn(ch):
+                            gf = global_file_map.get(id(ch), "")
+                            if gf and not _same_file(gf, tgt_res):
+                                nm = str(ch.get("name") or "")
+                                fqn = "::".join([*next_scope, nm]) if next_scope else nm
+                                pruned_header_kernels.append(fqn)
+                                pruned_header_files.add(Path(gf).name)
+                                continue
+                        pruned_ch = _prune_header_globals(ch, next_scope)
+                        if (
+                            isinstance(pruned_ch, dict)
+                            and pruned_ch.get("kind") == "FunctionTemplateDecl"
+                            and not any(
+                                isinstance(s, dict) and s.get("kind") in ("FunctionDecl", "CXXMethodDecl")
+                                for s in (pruned_ch.get("inner") or [])
+                            )
+                        ):
+                            continue
+                        new_in.append(pruned_ch)
+                    node["inner"] = new_in
+                return node
+
+            ast = _prune_header_globals(ast, [])
 
     pruned_globals: list[str] = []
     if kernel_filter:
@@ -725,7 +938,10 @@ def fold_cu_to_json_ast(
                     if (
                         isinstance(pruned_ch, dict)
                         and pruned_ch.get("kind") == "FunctionTemplateDecl"
-                        and not any(isinstance(s, dict) and s.get("kind") == "FunctionDecl" for s in (pruned_ch.get("inner") or []))
+                        and not any(
+                            isinstance(s, dict) and s.get("kind") in ("FunctionDecl", "CXXMethodDecl")
+                            for s in (pruned_ch.get("inner") or [])
+                        )
                     ):
                         continue
                     new_in.append(pruned_ch)
@@ -768,6 +984,22 @@ def fold_cu_to_json_ast(
         m_lb = _LAUNCH_BOUNDS_RE.search(snippet)
         return int(m_lb.group(1)) if m_lb else None
 
+    fn_decls_by_id: dict[str, dict[str, Any]] = {}
+
+    def _index_fn_decls(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        if (
+            node.get("kind") in ("FunctionDecl", "CXXMethodDecl")
+            and node.get("id")
+            and any(isinstance(c, dict) and c.get("kind") == "CompoundStmt" for c in (node.get("inner") or []))
+        ):
+            fn_decls_by_id[str(node["id"])] = node
+        for ch in (node.get("inner") or []):
+            _index_fn_decls(ch)
+
+    _index_fn_decls(ast)
+
     def _collect_kernel_meta(node: Any) -> None:
         if not isinstance(node, dict):
             return
@@ -796,6 +1028,35 @@ def fold_cu_to_json_ast(
                         eb = _type_elem_bytes(qt)
                         if eb is not None:
                             global_bytes.add(eb)
+
+            seen_callees: set[str] = set()
+
+            def _collect_callee_global_bytes(cnd: Any) -> None:
+                if not isinstance(cnd, dict):
+                    return
+                ck = cnd.get("kind")
+                if ck in ("CStyleCastExpr", "CXXReinterpretCastExpr"):
+                    cqt = str((cnd.get("type") or {}).get("qualType") or "") if isinstance(cnd.get("type"), dict) else ""
+                    if "*" in cqt:
+                        ceb = _type_elem_bytes(cqt)
+                        if ceb is not None:
+                            global_bytes.add(ceb)
+                elif ck == "CallExpr":
+                    in_c = cnd.get("inner") or []
+                    if in_c and isinstance(in_c[0], dict):
+                        ct = in_c[0]
+                        while ct.get("kind") == "ImplicitCastExpr" and (ct.get("inner") or []):
+                            nxt_ct = ct["inner"][0]
+                            if not isinstance(nxt_ct, dict):
+                                break
+                            ct = nxt_ct
+                        if ct.get("kind") == "DeclRefExpr":
+                            cid2 = str((ct.get("referencedDecl") or {}).get("id") or "")
+                            if cid2 and cid2 in fn_decls_by_id and cid2 not in seen_callees:
+                                seen_callees.add(cid2)
+                                _collect_callee_global_bytes(fn_decls_by_id[cid2])
+                for cc in (cnd.get("inner") or []):
+                    _collect_callee_global_bytes(cc)
 
             def _walk_body(nd: Any, loop_depth: int, outer_var_ids: set[str], local_in_loop_ids: set[str]) -> None:
                 nonlocal smem_decl_count, has_narrow_ptr_cast
@@ -826,6 +1087,20 @@ def fold_cu_to_json_ast(
                                 has_narrow_ptr_cast = True
                             elif eb in (8, 16):
                                 wide_ptr_cast_bytes.add(eb)
+                elif k == "CallExpr":
+                    in_call = nd.get("inner") or []
+                    if in_call and isinstance(in_call[0], dict):
+                        tgt = in_call[0]
+                        while tgt.get("kind") == "ImplicitCastExpr" and (tgt.get("inner") or []):
+                            nxt_t = tgt["inner"][0]
+                            if not isinstance(nxt_t, dict):
+                                break
+                            tgt = nxt_t
+                        if tgt.get("kind") == "DeclRefExpr":
+                            cid = str((tgt.get("referencedDecl") or {}).get("id") or "")
+                            if cid and cid in fn_decls_by_id and cid not in seen_callees:
+                                seen_callees.add(cid)
+                                _collect_callee_global_bytes(fn_decls_by_id[cid])
                 elif k in ("BinaryOperator", "CompoundAssignOperator") and loop_depth > 0:
                     op = str(nd.get("opcode") or "")
                     if op in ("=", "^=", "+=", "-=", "&=", "|="):
@@ -889,6 +1164,8 @@ def fold_cu_to_json_ast(
         "named_unnamed_params": named_unnamed_params,
         "resolved_total": len(id_vals),
         "pruned_globals": pruned_globals,
+        "pruned_header_kernels": pruned_header_kernels,
+        "pruned_header_files": sorted(pruned_header_files),
         "pruned_dependent_templates": pruned_dependent_templates,
         "kernel_params": sorted(kernel_params),
         "kernel_mem_widths": kernel_mem_widths,
@@ -918,8 +1195,8 @@ def _build_template_wrapper(
         s = inst.strip()
         if not s:
             continue
-        if s.startswith("template ") or s.startswith("namespace "):
-            lines.append(s if s.endswith(";") or s.endswith("}") else f"{s};")
+        if s.startswith(("template ", "namespace ")):
+            lines.append(s if s.endswith((";", "}")) else f"{s};")
         else:
             lines.append(f"template __global__ void {s};")
     h = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:10]

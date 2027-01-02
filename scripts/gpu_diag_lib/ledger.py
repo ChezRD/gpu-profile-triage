@@ -108,7 +108,7 @@ def ledger_add(
         "conditions": cond_list,
         "revisit_when": rev,
         "commit_sha": (commit_sha.strip() if commit_sha and commit_sha.strip() else _current_git_sha()),
-        "recorded_at_utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "recorded_at_utc": _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
 
     path.parent.mkdir(parents=True, exist_ok=True)
