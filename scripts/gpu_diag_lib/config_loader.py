@@ -25,6 +25,8 @@ REQUIRED_CONFIG_FILES: tuple[str, ...] = (
     "abi_schema.toml",
     "xe/rungs.toml",
     "xe/isa_gates.toml",
+    "xe/audit_checks.toml",
+    "xe/profiler_rules.toml",
 )
 
 
@@ -98,6 +100,14 @@ def load_xe_rungs_cfg(config_dir: Path | None = None) -> dict[str, Any]:
 
 def load_xe_isa_gates_cfg(config_dir: Path | None = None) -> dict[str, Any]:
     return load_config("xe/isa_gates.toml", config_dir)
+
+
+def load_xe_audit_checks_cfg(config_dir: Path | None = None) -> dict[str, Any]:
+    return load_config("xe/audit_checks.toml", config_dir)
+
+
+def load_xe_profiler_rules_cfg(config_dir: Path | None = None) -> dict[str, Any]:
+    return load_config("xe/profiler_rules.toml", config_dir)
 
 
 _C_FIELD_ALIGN: dict[str, tuple[int, int]] = {

@@ -23,6 +23,10 @@ ze_info_fields = [
     "private_mem_size",
     "private_size",
     "actual_kernel_start_offset",
+    "barrier_count",
+    "has_global_atomics",
+    "has_4gb_buffers",
+    "indirect_stateless_count",
 ]
 
 [dpas_int_bits]
@@ -126,7 +130,7 @@ kind = "forbid_field_gt0"
 field = "byte_slm_ops"
 
 [rules.no_int32_mul_emul]
-desc = "Zero emulated 32x32 INT32 multiply (mach via acc0, 4.9 TOPS vs 23.5 TOPS INT16 on Xe1)"
+desc = "Zero emulated 32x32 INT32 multiply (mach on Xe1 / macl on Xe2+ via acc0, 4.9 TOPS vs 23.5 TOPS INT16 on Xe1)"
 kind = "forbid_field_gt0"
 field = "int32_mul_emul_ops"
 

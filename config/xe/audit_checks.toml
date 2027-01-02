@@ -1,0 +1,529 @@
+# Declarative SSoT for Intel Xe `xe-audit` ISA checks, source traps, OpenCL XMX tables,
+# `xe-sanitize` error/layer rules, and `cli_format` Xe audit summary sections.
+
+schema_version = 1
+
+[opencl_xmx]
+int_dtypes = ["i8", "u8", "i4", "u4", "i2", "u2"]
+xe2_only_dtypes = ["tf32", "bf8", "hf8", "e4m3", "e5m2", "e2m1"]
+
+[opencl_xmx.a_elem_bits]
+tf32 = 32
+f16 = 16
+bf16 = 16
+i8 = 8
+u8 = 8
+bf8 = 8
+hf8 = 8
+e4m3 = 8
+e5m2 = 8
+i4 = 4
+u4 = 4
+e2m1 = 4
+i2 = 2
+u2 = 2
+
+[sanitize]
+vk_layer_json = "/usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json"
+l0_env_vars = { ZE_ENABLE_VALIDATION_LAYER = "1", ZE_ENABLE_PARAMETER_VALIDATION = "1", UR_L0_DEBUG = "1" }
+l0_layer_names = ["ZE_VALIDATION_LAYER", "ZE_PARAMETER_VALIDATION", "UR_L0_DEBUG"]
+error_regex = "(ZE_RESULT_ERROR_[A-Z0-9_]+|VUID-[^\\s:]+|Validation Error:|UR_RESULT_ERROR_[A-Z0-9_]+|SIGSEGV|device lost|out of memory|Engine reset|Timedout job|CAT error|devcoredump)"
+
+# ---------------------------------------------------------------------------
+# ISA kernel-level checks (evaluated per kernel in `xe_audit` & rendered in `cli_format`)
+# Order here defines CLI rendering order in `_print_audit_summary`.
+# ---------------------------------------------------------------------------
+
+[[isa_checks]]
+id = "dg2_block2d"
+result_key = "xe_dg2_block2d_errors"
+summary_key = "dg2_block2d_hang"
+isa_summary_key = "dg2_block2d_hang_kernels"
+hard_fail = true
+alchemist_only = true
+field = "block2d_ops"
+payload_key = "block2d_ops"
+min_val = 1
+extra_fields = ["simd"]
+advice = "Alchemist DG2 (acm-g10/g11) has NO hardware load_block2d/store_block2d (Xe-HPC/Xe2+ only); IGC 26.44 compiles ESIMD lsc_load_2d silently and hangs DG2 CCS0 (Engine reset). Replace with 1D lsc_block_load or restrict to Xe2/Xe3 (--no-alchemist)."
+cli_level = "FAIL"
+cli_tag = "XE_DG2_BLOCK2D_HANG"
+cli_title = "Unsupported load_block2d/store_block2d.ugm on Alchemist DG2 ({n} kernel(s); hangs CCS0!):"
+cli_row_fmt = "block2d_ops={block2d_ops} SIMD={simd}"
+cli_fix = "Replace ESIMD lsc_load_2d with 1D lsc_block_load on DG2, or pass --no-alchemist when auditing Xe2/Xe3 (bmg-g21/lnl-m/ptl-h) binaries."
+
+[[isa_checks]]
+id = "private_mem"
+result_key = "xe_private_mem_warnings"
+summary_key = "private_mem_kernels"
+isa_summary_key = "private_mem_kernels"
+field = "private_mem_bytes"
+payload_key = "private_mem_bytes"
+min_val = 1
+extra_fields = ["spill_mem_bytes:int0", "grf", "simd"]
+advice = "Per-thread scratch/private array (private_size > 0 in .ze_info) allocates HBM/GDDR6 scratch traffic; replace dynamic/indexed local arrays with SLM or subgroup shuffles/registers."
+cli_level = "WARN"
+cli_tag = "XE_PRIVATE_MEM"
+cli_title = "Per-thread scratch/private memory (.ze_info private_size > 0; {n} kernel(s)):"
+cli_row_fmt = "PRIV={private_mem_bytes}B/thr SPILL={spill_mem_bytes}B GRF={grf} SIMD={simd}"
+cli_fix = "Eliminate indexed private/stack arrays; move to SLM (uint/uint4) or subgroup registers."
+
+[[isa_checks]]
+id = "fp64"
+result_key = "accidental_fp64_warnings"
+summary_key = "fp64"
+alchemist_only = true
+field = "fp64_ops"
+payload_key = "fp64_ops"
+min_val = 1
+sort_enabled = false
+slice_limit = 0
+cli_skip = true
+advice = "Alchemist DG2 (A750/A770) has NO native FP64 hardware; FP64 triggers emulation or ocloc AOT failure."
+
+[[isa_checks]]
+id = "slm_d16"
+result_key = "xe_slm_d16_warnings"
+summary_key = "slm_d16"
+isa_summary_key = "slm_d16_kernels"
+field = "slm_d16_ops"
+payload_key = "slm_d16_ops"
+min_val = 1
+advice = "Narrow 16-bit SLM loads/stores (load.slm.d16 / store.slm.d16, e.g. local_accessor<half,1>); pack 2x/8x halves into uint/uint4 for full 2530 GB/s Xe1 SLM bandwidth."
+cli_level = "WARN"
+cli_tag = "XE_SLM_NARROW_D16"
+cli_title = "Narrow 16-bit SLM load/store.d16 ({n} kernel(s)):"
+cli_row_fmt = "SLM.d16={slm_d16_ops}"
+cli_fix = "Pack local_accessor<half,1> into uint/uint4 vector SLM loads/stores (2,530 GB/s on Xe1)."
+
+[[isa_checks]]
+id = "xmx_d32x8t"
+result_key = "xe_xmx_d32x8t_slm_warnings"
+summary_key = "xmx_slm_d32x8t"
+isa_summary_key = "xmx_slm_d32x8t_kernels"
+field = "xmx_slm_d32x8t_ops"
+payload_key = "xmx_slm_d32x8t_ops"
+min_val = 4
+advice = "XMX kernel emits narrow load.slm.d32x8t (e.g. joint_matrix BN_LD=65 stride padding, -6.7% vs 64); pack B into VNNI-tile [sub][n_blk][p][n_loc] for load.slm.d32x32t (+14.3%)."
+cli_level = "WARN"
+cli_tag = "XE_XMX_D32X8T_SLM"
+cli_title = "Narrow XMX load.slm.d32x8t ({n} kernel(s); non-VNNI B-tile):"
+cli_row_fmt = "load.slm.d32x8t={xmx_slm_d32x8t_ops}"
+cli_fix = "Replace BN_LD=65 stride padding with VNNI-tile [sub][n_blk][p][n_loc] (load.slm.d32x32t, +14.3%)."
+
+[[isa_checks]]
+id = "store_ugm_wt_uc"
+result_key = "xe_store_ugm_wt_uc_warnings"
+summary_key = "store_ugm_wt_uc"
+isa_summary_key = "store_ugm_wt_uc_kernels"
+field = "store_ugm_wt_uc_ops"
+payload_key = "store_ugm_wt_uc_ops"
+min_val = 1
+advice = "Uncached/write-through LSC store (store.ugm.{wt,uc}.uc) breaks write-combining on Xe1 (71-72 vs 236 GB/s wb.wb, 3.3x slower); use wb.wb, st.wb, or st.uc."
+cli_level = "WARN"
+cli_tag = "XE_STORE_UGM_WT_UC"
+cli_title = "Uncached/write-through LSC store ({n} kernel(s); 3.3x slower):"
+cli_row_fmt = "store.ugm.{{wt,uc}}.uc={store_ugm_wt_uc_ops}"
+cli_fix = "Switch streaming stores to wb.wb (236 GB/s), st.wb (232 GB/s), or st.uc (192 GB/s)."
+
+[[isa_checks]]
+id = "fence_ugm_evict"
+result_key = "xe_fence_ugm_evict_warnings"
+summary_key = "fence_ugm_evict"
+isa_summary_key = "fence_ugm_evict_kernels"
+field = "fence_ugm_evict_ops"
+payload_key = "fence_ugm_evict_ops"
+min_val = 1
+advice = "Global cache flush fence.ugm.{evict,invalidate} adds ~45 us/launch on Xe1; avoid inside hot loops (and on xe KMD 7.0 it still cannot bypass stale L3 on 0u/1u/4u host USM)."
+cli_level = "WARN"
+cli_tag = "XE_FENCE_UGM_EVICT"
+cli_title = "Global cache flush fence.ugm.{{evict,invalidate}} ({n} kernel(s)):"
+cli_row_fmt = "fence.ugm.{{evict,inv}}={fence_ugm_evict_ops}"
+cli_fix = "Remove global cache evict/invalidate fences from hot loops (~45 us/launch on Xe1)."
+
+[[isa_checks]]
+id = "ieee_div"
+result_key = "xe_ieee_div_slowpath_warnings"
+summary_key = "ieee_div_slowpath"
+isa_summary_key = "ieee_div_slowpath_kernels"
+field = "ieee_div_slowpath_ops"
+payload_key = "ieee_div_slowpath_ops"
+min_val = 1
+advice = "IGC emitted the 24-op IEEE FP32 division slowpath (0x64000000:ud + math.inv, 2.48x slower than native_divide; -cl-denorms-are-zero gives 1.000x). Replace hot `/` with native_divide(a,b) or -cl-fast-relaxed-math."
+cli_level = "WARN"
+cli_tag = "XE_IEEE_DIV_SLOWPATH"
+cli_title = "IGC 24-op IEEE FP32 division slowpath (0x64000000:ud + math.inv; {n} kernel(s), 2.48x slower):"
+cli_row_fmt = "ieee_div={ieee_div_slowpath_ops}"
+cli_fix = "Replace hot `/` with native_divide(a, b) or -cl-fast-relaxed-math (note: -cl-denorms-are-zero gives 1.000x)."
+
+[[isa_checks]]
+id = "indirect_grf"
+result_key = "xe_indirect_grf_warnings"
+summary_key = "indirect_grf_array"
+isa_summary_key = "indirect_grf_array_kernels"
+field = "indirect_grf_ops"
+payload_key = "indirect_grf_ops"
+min_val = 1
+advice = "IGC lowered an un-SRA'd local array to indirect GRF indexing (r[a0.*], 5.9-7.2x slower even with .ze_info spill_size=0 and private_size=0); apply full #pragma unroll."
+cli_level = "WARN"
+cli_tag = "XE_INDIRECT_GRF_ARRAY"
+cli_title = "IGC indirect GRF array indexing r[a0.*] ({n} kernel(s); 5.9-7.2x slower with 0 B spill):"
+cli_row_fmt = "r[a0.*]={indirect_grf_ops}"
+cli_fix = "Apply full #pragma unroll (not partial unroll(4)) so IGC scalar-replaces private acc[] arrays into direct GRFs."
+
+[[isa_checks]]
+id = "low_rcount_dpas"
+result_key = "xe_low_rcount_dpas_warnings"
+summary_key = "low_rcount_dpas"
+isa_summary_key = "low_rcount_dpas_kernels"
+field = "dpas_low_rcount_ops"
+payload_key = "dpas_low_rcount_ops"
+min_val = 1
+advice = "Low repeat-count XMX dpas.8x1/8x2 wastes systolic pipeline depth and risks IGC 26.44 Atomic-chain hangs in tiled GEMMs; pack 8 rows into dpas.8x8 or dpasw.8x8."
+cli_level = "WARN"
+cli_tag = "XE_LOW_RCOUNT_DPAS"
+cli_title = "Low repeat-count XMX dpas.8x1/8x2 ({n} kernel(s)):"
+cli_row_fmt = "dpas.8x1/2={dpas_low_rcount_ops}"
+cli_fix = "Pack 8 rows into dpas.8x8 / dpasw.8x8 (avoids systolic startup waste and IGC 26.44 Atomic-chain hangs)."
+
+[[isa_checks]]
+id = "xmx_scalar_slm"
+result_key = "xe_xmx_scalar_slm_warnings"
+summary_key = "xmx_scalar_slm"
+isa_summary_key = "xmx_scalar_slm_kernels"
+field = "xmx_scalar_slm_d32_ops"
+payload_key = "xmx_scalar_slm_d32_ops"
+min_val = 1
+advice = "XMX kernel emits >=8 scalar load.slm.d32 reads; use cl_intel_subgroup_local_block_io (intel_sub_group_block_read4/8 -> load.slm.d32x32t) for 4-5.3x fewer SLM sends."
+cli_level = "WARN"
+cli_tag = "XE_XMX_SCALAR_SLM"
+cli_title = "XMX kernel with >=8 scalar load.slm.d32 ({n} kernel(s)):"
+cli_row_fmt = "load.slm.d32={xmx_scalar_slm_d32_ops}"
+cli_fix = "Use cl_intel_subgroup_local_block_io (intel_sub_group_block_read4/8 -> load.slm.d32x32t) for 4-5.3x fewer SLM sends."
+
+[[isa_checks]]
+id = "dpas_spill_try_dpasw"
+result_key = "xe_dpas_spill_try_dpasw_warnings"
+summary_key = "dpas_spill_try_dpasw"
+isa_summary_key = "dpas_spill_try_dpasw_kernels"
+custom_eval = true
+advice = "128-GRF XMX dpas kernel spills to scratch without using split dpasw: switch A-tile loads to dpasw (split_matrix_mad) to halve A-matrix GRFs (0 B spill, +10.8% on 4x2 tiles) while keeping 8 threads/EU and free <=8-FMA/dpasw co-issue instead of dropping to 256-GRF."
+cli_level = "WARN"
+cli_tag = "XE_DPAS_SPILL_TRY_DPASW"
+cli_title = "128-GRF XMX dpas kernel spills without dpasw ({n} kernel(s)):"
+cli_row_fmt = "spill={spill_bytes}B dpas={dpas_ops} GRF={grf}"
+cli_fix = "Switch A-tile loads to split_matrix_mad (dpasw) to halve A-tile GRFs (0 B spill, +10.8% on 4x2 tiles) and keep 8 threads/EU + free <=8-FMA co-issue instead of 256-GRF."
+
+[[isa_checks]]
+id = "dummy_dpas_bloat"
+result_key = "xe_dummy_dpas_bloat_warnings"
+summary_key = "dummy_dpas_bloat"
+isa_summary_key = "dummy_dpas_bloat_kernels"
+field = "dpas_dummy_null_src_ops"
+payload_key = "dpas_dummy_null_src_ops"
+min_val = 2
+extra_fields = ["dpas:dpas_ops:int0"]
+advice = "IGC 26.44 inserted >=2 phantom self-referencing `dpas.8x8 rX null rX rX` ops (up to 20% wasted XMX cycles = -17..21% throughput on Xe1); transpose asymmetric ops to narrow-A (i4_i8/i2_i8/i2_i4) or use 2x2 distinct-(A,B) tiles."
+cli_level = "WARN"
+cli_tag = "XE_DUMMY_DPAS_BLOAT"
+cli_title = "Xe1 IGC phantom `dpas.8x8 rX null rX rX` bloat ({n} kernel(s); -17..21% XMX throughput):"
+cli_row_fmt = "dummy_null={dpas_dummy_null_src_ops}/{dpas_ops}"
+cli_fix = "Transpose asymmetric ops to narrow-A (i4_i8/i2_i8/i2_i4) or use 2x2 distinct-(A,B) tiles instead of 1x4 chains."
+
+[[isa_checks]]
+id = "asymmetric_wide_a_dpas"
+result_key = "xe_asymmetric_wide_a_dpas_warnings"
+summary_key = "asymmetric_wide_a_dpas"
+isa_summary_key = "asymmetric_wide_a_dpas_kernels"
+field = "dpas_asymmetric_wide_a_ops"
+payload_key = "dpas_asymmetric_wide_a_ops"
+min_val = 1
+extra_fields = ["simd"]
+advice = "Xe1 SIMD8 asymmetric dpas places the wider type in A (src2) and narrower in B (src1) (e.g. i8_i4/i8_i2/i4_i2), triggering 20% phantom-dpas bloat and 4x2 spills; transpose C^T = B^T x A^T to i4_i8/i2_i8/i2_i4 (+15..26% and 0 B spill)."
+cli_level = "WARN"
+cli_tag = "XE_ASYMMETRIC_WIDE_A_DPAS"
+cli_title = "Xe1 SIMD8 asymmetric dpas with bits(A) > bits(B) ({n} kernel(s)):"
+cli_row_fmt = "wide_a_ops={dpas_asymmetric_wide_a_ops} SIMD={simd}"
+cli_fix = "Compute C^T = B^T x A^T with narrower quantized weights in A (i4_i8/i2_i8/i2_i4 -> +15..26% and 0 B spill on 4x2 tiles)."
+
+[[isa_checks]]
+id = "xmx_sfu_clash"
+result_key = "xe_xmx_sfu_clash_warnings"
+summary_key = "xmx_sfu_clash"
+isa_summary_key = "xmx_sfu_clash_kernels"
+field = "xmx_sfu_clash_ops"
+payload_key = "math_sfu_ops"
+min_val = 1
+extra_fields = ["dpas:dpas_ops:int0"]
+advice = "Xe1 math.* (SFU) clashes with XMX dpas/dpasw (+32..45% slowdown even at 1x SFU/dpasw, unlike CUDA MUFU); replace in-loop transcendentals with FP32 mad polynomials (<=8 FMA/dpasw = 1.001x free in 128-GRF) or bfe/TMU."
+cli_level = "WARN"
+cli_tag = "XE_XMX_SFU_COISSUE_CLASH"
+cli_title = "Xe1 XMX kernel interleaves >=4 math.* SFU ops with >=8 dpas ({n} kernel(s); +32..45% slowdown):"
+cli_row_fmt = "math_sfu={math_sfu_ops} dpas={dpas_ops}"
+cli_fix = "Replace in-loop math.* transcendentals with FP32 mad polynomials (<=8 FMA/dpasw = 1.001x free in 128-GRF) or native bfe/TMU."
+
+[[isa_checks]]
+id = "dpas_int_scale_mach"
+result_key = "xe_dpas_int_scale_mach_warnings"
+summary_key = "dpas_int_scale_mach"
+isa_summary_key = "dpas_int_scale_mach_kernels"
+field = "dpas_int_scale_mach_ops"
+payload_key = "mach_ops"
+min_val = 1
+extra_fields = ["dpas:dpas_ops:int0"]
+advice = "Xe1 XMX kernel emits >=8 emulated 32x32 mach ops alongside dpas (CUDA int16 scale fold & mad24 crash 5.35-10.64x via acc0/spills on IGC 26.44); accumulate per-group scales in FP32 via convert_float8(c) * sc (254.6 TOPS)."
+cli_level = "WARN"
+cli_tag = "XE_DPAS_INT_SCALE_MACH"
+cli_title = "Xe1 XMX kernel emits >=8 emulated 32x32 mach ops alongside dpas ({n} kernel(s); 5.35-10.64x slowdown):"
+cli_row_fmt = "mach={mach_ops} dpas={dpas_ops}"
+cli_fix = "Never fold int16 scales via c*(int)sc or mad24() inside Xe1 dpas/dpasw loops; accumulate in FP32 via convert_float8(c) * sc (254.6 TOPS)."
+
+[[isa_checks]]
+id = "atomic_cas"
+result_key = "xe_atomic_cas_warnings"
+summary_key = "atomic_cas"
+isa_summary_key = "atomic_cas_kernels"
+field = "atomic_icas_ops"
+payload_key = "atomic_icas_ops"
+min_val = 1
+extra_fields = ["atomic_icas_ugm_ops:int0", "atomic_icas_slm_ops:int0"]
+advice = "Software CAS atomic loop (atomic_icas.ugm/slm): 4.1-297x slower than hardware non-FTZ atomic_fadd.ugm; IGC also emulates SLM atomic_fetch_add(float) via atomic_icas.slm — reduce in subgroups or use global atomic_fadd."
+cli_level = "WARN"
+cli_tag = "XE_ATOMIC_CAS_LOOP"
+cli_title = "Software CAS atomic loop atomic_icas.{{ugm,slm}} ({n} kernel(s); 4.1-297x slower):"
+cli_row_fmt = "icas.ugm={atomic_icas_ugm_ops} icas.slm={atomic_icas_slm_ops}"
+cli_fix = "Use hardware non-FTZ atomic_fetch_add(float) on global, and replace SLM FP32 atomics with sub_group_reduce_add."
+
+[[isa_checks]]
+id = "scalar_ugm"
+result_key = "xe_scalar_ugm_warnings"
+summary_key = "scalar_ugm_byte_d16"
+isa_summary_key = "scalar_ugm_byte_d16_kernels"
+field = "scalar_ugm_byte_d16_ops"
+payload_key = "scalar_ugm_byte_d16_ops"
+min_val = 1
+advice = "Byte/16-bit global LSC loads/stores (load/store.ugm.d8u32 or d16u32: 3.1-11.3x slower than aligned uint4 on DG2 GDDR6); pack 16 B-aligned uint4/uint2."
+cli_level = "WARN"
+cli_tag = "XE_SCALAR_UGM_BYTE_D16"
+cli_title = "Byte/16-bit global LSC load/store ({n} kernel(s); 3.1-11.3x slower):"
+cli_row_fmt = "ugm.d8/d16={scalar_ugm_byte_d16_ops}"
+cli_fix = "Pack global reads/writes into 16 B-aligned uint4/uint2 (load/store.ugm.d32x4)."
+
+[[isa_checks]]
+id = "slm_pow2_cliff"
+result_key = "xe_slm_pow2_cliff_warnings"
+summary_key = "slm_pow2_cliff"
+isa_summary_key = "slm_pow2_cliff_kernels"
+alchemist_only = true
+field = "slm_pow2_cliff"
+omit_payload_metric = true
+sort_key = "slm_bytes"
+min_val = 1
+extra_fields = ["slm_bytes:int0", "slm_pow2_rounded:int0"]
+advice = "DG2 rounds SLM/WG up to pow2 hardware tiers (8/16/32/64 KiB): crossing a pow2 boundary by even +4 B halves WGs/Xe-core (1.56-1.93x slower), and >32 KiB drops to 1 WG/XC; trim SLM below the cliff or raise WGS to 256-512."
+cli_level = "WARN"
+cli_tag = "XE_SLM_POW2_CLIFF"
+cli_title = "DG2 power-of-2 SLM rounding cliff ({n} kernel(s); 1.56-1.93x occupancy drop):"
+cli_row_fmt = "slm={slm_bytes}B -> hw_tier={slm_pow2_rounded}B"
+cli_fix = "Trim SLM <= 8/16/32 KiB (even +4 B doubles HW allocation) or widen WGS to 256-512."
+
+[[isa_checks]]
+id = "dp4a_trap"
+result_key = "xe_dp4a_without_dpas_warnings"
+summary_key = "dp4a_without_dpas"
+isa_summary_key = "dp4a_without_dpas_kernels"
+field = "dp4a"
+payload_key = "dp4a_ops"
+min_val = 4
+forbid_truthy = "has_dpas"
+extra_fields = ["simd"]
+advice = "XVE dp4a runs at 5.7-17.5 TOPS (10-30x slower than XMX dpas.s8 174 TOPS / dpas.s4 349 TOPS); pack into XMX dpas/dpasw (sycl/ext/intel/esimd/xmx/dpas.hpp) or use FP16/INT16 (24 TOPS) for GEMV."
+cli_level = "WARN"
+cli_tag = "XE_DP4A_TRAP"
+cli_title = "XVE dp4a without XMX dpas ({n} kernel(s); 5.7-17.5 vs 174-349 TOPS XMX):"
+cli_row_fmt = "dp4a={dp4a_ops} SIMD={simd}"
+cli_fix = "Route M>=8 GEMM through XMX dpas/dpasw (sycl/ext/intel/esimd/xmx/dpas.hpp); use half2/short2 for M=1 GEMV."
+
+[[isa_checks]]
+id = "int32_mul"
+result_key = "xe_int32_mul_emul_warnings"
+summary_key = "int32_mul_emul"
+isa_summary_key = "int32_mul_emul_kernels"
+field = "int32_mul_emul_ops"
+payload_key = "mach_ops"
+min_val = 4
+advice = "Emulated 32x32 INT32 multiply via mach (4.88 TOPS vs 23.51 TOPS INT16 MAD on Xe1); use 16-bit indices, shifts, or FP32/INT16 math."
+cli_level = "WARN"
+cli_tag = "XE_INT32_MUL_EMUL"
+cli_title = "Emulated 32x32 INT32 mul via mach ({n} kernel(s); 4.88 vs 23.51 TOPS INT16):"
+cli_row_fmt = "mach={mach_ops}"
+cli_fix = "Use 16-bit indices, shifts, or FP32 FMA magic-bias instead of 32x32 int32 multiply/mod."
+
+[[isa_checks]]
+id = "swsb_stall"
+result_key = "xe_swsb_stall_warnings"
+summary_key = "swsb_stall"
+isa_summary_key = "swsb_stall_kernels"
+custom_eval = true
+advice = "High SWSB stall/drain density (sync.nop >=18% or sync.allrd/allwr >=16); interleave independent accumulators, reduce fence/barrier frequency, or co-issue XVE FPU mad with XMX dpas."
+cli_level = "WARN"
+cli_tag = "XE_SWSB_STALL"
+cli_title = "High SWSB sync.nop / sync.allrd|allwr density ({n} kernel(s)):"
+cli_row_fmt = "sync.nop={swsb_sync_nops} ({swsb_sync_pct}%) sync.all={swsb_sync_all}"
+cli_fix = "Interleave independent accumulators, reduce fence/barrier drains, or co-issue FPU mad with XMX dpas."
+
+# ---------------------------------------------------------------------------
+# Declarative line/file-level source traps (`xe_audit` source scanner)
+# ---------------------------------------------------------------------------
+
+[[source_traps]]
+code = "INVALID_GRF_FLAG"
+match_raw_line = true
+line_regex = "-ze-opt-large-register-file=0"
+advice = "Unrecognized OpenCL/L0 build option; use -cl-intel-128-GRF-per-thread or omit -ze-opt-large-register-file."
+
+[[source_traps]]
+code = "CCS_NOOP_I915"
+line_regex = "ZE_MEMORY_COMPRESSION_HINTS_EXT_FLAG_COMPRESSED"
+advice = "On DG2 (both i915 and xe KMD 7.0 + L0 26.44), L0 compressed alloc succeeds silently (0x0) as a 0.996-1.000x no-op; verify zero-vs-random D2D ratio >1.15x before relying on Flat CCS."
+
+[[source_traps]]
+code = "L0_CACHE_CONFIG_NOOP_DG2"
+exts = [".cpp", ".hpp", ".h", ".c"]
+line_regex = "\\bzeKernelSetCacheConfig\\s*\\("
+advice = "On DG2 (xe KMD 7.0 + L0 26.44), zeKernelSetCacheConfig(LARGE_DATA|LARGE_SLM) returns 0x0 as a 1.000x no-op; L1/SLM partitioning is controlled strictly by static kernel slm_size."
+
+[[source_traps]]
+code = "L0_GRAPH_CREATE_UNSUPPORTED_DG2"
+exts = [".cpp", ".hpp", ".h", ".c"]
+line_regex = "\\bzeGraphCreateExt\\s*\\("
+advice = "zeGraphCreateExt fails with 0x78000004 (UNSUPPORTED) on DG2 L0 26.44; use pre-recorded CLOSED_REPLAY_CL (1.13 us/launch) or ZE_experimental_mutable_command_list (1.45 us/launch)."
+
+[[source_traps]]
+code = "L0_MEM_ADVISE_NOOP_DG2"
+exts = [".cpp", ".hpp", ".h", ".c"]
+line_regex = "\\bzeCommandListAppendMemAdvise\\s*\\("
+advice = "On DG2 xe KMD 7.0 + L0 26.44, zeCommandListAppendMemAdvise returns 0x0 as a silent no-op while Shared USM stays capped at ~198-201 GB/s (half GDDR6); use zeMemAllocDevice + zeMemAllocHost(0u)."
+
+[[source_traps]]
+code = "L0_ZEX_IMPORT_EU_ZERO_HAZARD"
+exts = [".cpp", ".hpp", ".h", ".c"]
+line_regex = "\\bzexDriverImportExternalPointer\\s*\\("
+bypass_tag = "ZEX_IMPORT_DMA_ONLY_OK"
+advice = "On DG2 xe KMD 7.0, zexDriverImportExternalPointer works for DMA AppendMemoryCopy (use MADV_HUGEPAGE for 90.8x faster import) but silently reads 0x00000000 from GPU EU kernels; use zeMemAllocHost(0u) for EU_H2D/D2H or annotate // ZEX_IMPORT_DMA_ONLY_OK."
+
+[[source_traps]]
+code = "L0_ODIRECT_HOST_USM_EFAULT"
+exts = [".cpp", ".hpp", ".h", ".c"]
+line_regex = "\\bO_DIRECT\\b"
+file_require_regex = "\\bzeMemAllocHost\\s*\\("
+file_forbid_regex = "\\bzexDriverImportExternalPointer\\b|posix_memalign|ODIRECT_BOUNCE_OR_ZEXIMPORT_OK"
+advice = "On DG2 xe KMD 7.0, O_DIRECT pread/io_uring directly into zeMemAllocHost(0u|4u) fails with errno=14 (EFAULT, 0 B read); read into mmap(ANON)+MADV_HUGEPAGE+zexDriverImportExternalPointer (zero-copy BCS0) or a 4 KiB bounce buffer, or annotate // ODIRECT_BOUNCE_OR_ZEXIMPORT_OK."
+
+[[source_traps]]
+code = "L0_ZEX_IMPORT_MAP_SHARED_RO"
+exts = [".cpp", ".hpp", ".h", ".c"]
+line_regex = "\\bmmap\\s*\\([^;]*\\bPROT_READ\\b[^;]*\\bMAP_SHARED\\b"
+line_forbid_substr = ["PROT_WRITE"]
+file_require_regex = "\\bzexDriverImportExternalPointer\\s*\\("
+bypass_tag = "ZEX_IMPORT_FILE_RO_OK"
+advice = "On DG2 xe KMD 7.0, zexDriverImportExternalPointer rejects MAP_SHARED PROT_READ file mappings with 0x70000002 (INVALID_ARGUMENT); use MAP_PRIVATE with PROT_READ|PROT_WRITE or anonymous MADV_HUGEPAGE RAM."
+
+[[source_traps]]
+code = "PLE_MMAP_MADV_NORMAL_AMP"
+exts = [".cpp", ".hpp", ".h", ".c"]
+line_regex = "\\bmmap\\s*\\("
+line_forbid_substr = ["MAP_ANONYMOUS", "MAP_ANON"]
+file_require_regex = "\\b(?:MADV_NORMAL|ple_[A-Za-z0-9_]*|expert[A-Za-z0-9_]*|weight[A-Za-z0-9_]*)\\b"
+file_require_ignorecase = true
+file_forbid_regex = "\\b(?:MADV_RANDOM|MADV_WILLNEED|O_DIRECT|MMAP_SEQ_ACCESS_OK)\\b"
+advice = "File-backed mmap without MADV_RANDOM/MADV_WILLNEED/O_DIRECT suffers 27.8x read amplification (128 KiB readahead, 510.8 ms vs 85.4 ms zero-copy io_uring O_DIRECT or 15.4 ms T1 mlock+T2); switch to io_uring O_DIRECT + mlock or add MADV_RANDOM/WILLNEED (or annotate // MMAP_SEQ_ACCESS_OK)."
+
+[[source_traps]]
+code = "L0_VRAM_OVERCOMMIT_UNPINNED"
+exts = [".cpp", ".hpp", ".h", ".c"]
+line_regex = "\\bzeMemAllocDevice\\s*\\("
+file_require_regex = "\\b(?:zeContextEvictMemory|overcommit|vram_budget|ttm)\\b"
+file_require_ignorecase = true
+file_forbid_regex = "\\b(?:zeContextMakeMemoryResident|VRAM_RESIDENCY_PIN_OK)\\b"
+advice = "On 8 GiB DG2 (totalSize=7,965 MiB, xe KMD 7.0), zeMemAllocDevice returns 0x0 during overcommit while silently TTM-evicting unpinned buffers (69.4x BW collapse: 378->5.5 GB/s); pin hot buffers with zeContextMakeMemoryResident (<=95% totalSize) or annotate // VRAM_RESIDENCY_PIN_OK."
+
+[[source_traps]]
+code = "ESIMD_L3UC_ON_LARGE_M_REUSE"
+exts = [".cpp", ".hpp", ".h", ".sycl"]
+line_regex = "cache_hint::uncached"
+file_require_regex = "\\bxmx::dpas\\b"
+bypass_tag = "ESIMD_L3UC_SMALL_M_OK"
+advice = "ESIMD L1S_L3UC on XMX GEMM weights is 0% tax at M<=16 (1 M-tile) yet collapses 2.13-2.81x at M>=64 by defeating L3 weight reuse; guard L3UC strictly to M<=16 (annotate // ESIMD_L3UC_SMALL_M_OK) and use L1C_L3C + lsc_prefetch(L1UC_L3C) for M>=64."
+
+[[source_traps]]
+code = "OPENCL_LMHEAD_FULL_LOGITS_D2H"
+exts = [".cpp", ".hpp", ".h", ".c"]
+line_regex = "\\b(?:zeCommandListAppendMemoryCopy|clEnqueueReadBuffer)\\s*\\([^;]*logits\\b"
+line_ignorecase = true
+bypass_tag = "LOGITS_D2H_REQUIRED_OK"
+advice = "Copying full [M, V] logits D2H to CPU wastes 1.81-2.64x on large-vocab LM Head (3.192 ms vs 1.763 ms fused W8 or 1.209 ms two-stage W4->W8 at V=245K, M=8); fuse register/SLM argmax/top-K on GPU or annotate // LOGITS_D2H_REQUIRED_OK."
+
+[[source_traps]]
+code = "OPENCL_TOPK_D2H_CPU_SORT"
+exts = [".cpp", ".hpp", ".h", ".c"]
+line_regex = "\\b(?:std::)?(?:nth_element|partial_sort)\\s*\\("
+file_require_regex = "\\b(?:zeCommandListAppendMemoryCopy|clEnqueueReadBuffer)\\b"
+file_require_regex_2 = "logits"
+file_require_2_ignorecase = true
+bypass_tag = "CPU_TOPK_REQUIRED_OK"
+advice = "D2H logits copy + CPU nth_element/partial_sort wastes 2.53-12.40 ms/step at V=245K, K=64; move sampling on-GPU via Radix1024+Bitonic512 (0.128-0.151 ms, 16.8-97.2x, 64/64 exact, 0 D2H) or PerWG-512+Bitonic512 (0.064-0.074 ms, 39.5-168.7x), or annotate // CPU_TOPK_REQUIRED_OK."
+
+[[source_traps]]
+code = "L0_EVENT_POOL_KERNEL_TIMESTAMP"
+exts = [".cpp", ".hpp", ".h", ".c"]
+line_regex = "\\bZE_EVENT_POOL_FLAG_KERNEL_TIMESTAMP\\b"
+bypass_tag = "PROF_TIMESTAMP_OK"
+advice = "ZE_EVENT_POOL_FLAG_KERNEL_TIMESTAMP adds +45% host launch tax (5.85 vs 4.03 us) on DG2; use zeEventCounterBasedCreate (2.12 us) or zexCommandListAppendWaitOnMemory (0 events) for hot sync, or annotate // PROF_TIMESTAMP_OK."
+
+[[source_traps]]
+code = "L0_ZEX_WAIT_MEM_MISSING_HOST_SCOPE"
+exts = [".cpp", ".hpp", ".h", ".c"]
+line_regex = "\\bzexCommandListAppend(?:WaitOnMemory(?:64)?|WriteToMemory)\\s*\\("
+context_window_lines = 7
+context_forbid_regex = "\\bZEX_MEM_ACTION_SCOPE_FLAG_HOST\\b|1u?\\s*<<\\s*2\\b|ZEX_HOST_SCOPE_OK"
+advice = "zexCommandListAppendWaitOnMemory/WriteToMemory without ZEX_MEM_ACTION_SCOPE_FLAG_HOST (1<<2) skips GPU L3 host-coherence invalidation and exposes stale reads on flags=0u host USM; pass HOST scope or annotate // ZEX_HOST_SCOPE_OK."
+
+[[source_traps]]
+code = "OPENCL_TANH_SILU_SLOWPATH"
+exts = [".cl", ".cuh", ".hpp", ".h"]
+line_regex = "\\btanh\\s*\\("
+bypass_tag = "TANH_EXACT_OK"
+advice = "Xe1 lacks hardware math.tanh: OpenCL tanh() bloats to 890 insts / 56 math.* (7.01x slower than native_exp2 + native_recip for SiLU); use x * native_recip(1 + native_exp2(-x * LOG2E)) or annotate // TANH_EXACT_OK."
+
+[[source_traps]]
+code = "OPENCL_SHFL_LUT_INDIRECT_GRF"
+exts = [".cl", ".cuh", ".hpp", ".h"]
+line_regex = "\\bsub_group_shuffle\\s*\\([^,]+,[^;]*&\\s*(?:15|0x[fF])u?\\b"
+advice = "Dynamic 16-entry LUT via SIMD16 sub_group_shuffle(val, idx & 15) emits r[a0.*] indirect GRF indexing on Xe1 (2.26x slower than __constant or SLM LUT: 228 vs 515 Glookup/s); use __constant or SLM LUT."
+
+[[source_traps]]
+code = "HOST_SYSTEM_ATOMIC_RMW"
+match_raw_line = true
+line_regex = "memory_scope::system|memory_scope_all_svm_devices"
+line_require_regex = "atomic_ref|atomic_load|atomic_fetch_"
+advice = "IGC lowers system-scope atomic_load to atomic_or.ugm (PCIe RMW), deadlocking hosts without PCIe AtomicOps; on i915 use volatile+fence, on xe KMD 7.0+ use zero-spin ev_both L0 event handoff."
+
+[[source_traps]]
+code = "UR_L0_IMM_CL_DISABLED"
+match_raw_line = true
+line_regex = "UR_L0_USE_IMMEDIATE_COMMANDLISTS\\s*=\\s*0\\b|setenv\\s*\\(\\s*\"UR_L0_USE_IMMEDIATE_COMMANDLISTS\"\\s*,\\s*\"0\""
+advice = "Disabling UR_L0_USE_IMMEDIATE_COMMANDLISTS triggers 80K+ zeCommandListAppendEventReset ops (77-89 ms GPU + >500 ms host overhead); keep immediate command lists enabled (=1)."
+
+[[source_traps]]
+code = "UNORDERED_CL_HAZARD"
+match_raw_line = true
+line_regex = "\\b(ZE_COMMAND_LIST_FLAG_RELAXED_ORDERING|CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE)\\b"
+advice = "On DG2 + L0 26.44, unordered CCS0 command lists yield 0% inter-launch compute/copy overlap and can break speculative drafter dependencies (96% -> 1.5%); keep in-order CLs and use intra-kernel fused_eu_h2d."
+
+[[source_traps]]
+code = "ROPE_UNREDUCED_NATIVE_TRIG"
+line_regex = "\\bnative_(?:sin|cos)\\s*\\([^)]*\\b(?:theta|angle|freq|pos|rope)\\b"
+line_ignorecase = true
+file_forbid_regex = "\\b6\\.28125f?\\b|\\b0\\.15915494"
+advice = "DG2 native_sin/native_cos collapses to 0.350 error at 1e6 rad (and diverges from compile-time literal folding); wrap RoPE angles with 3-limb FP32 Cody-Waite 2*pi reduction (3.48e-8 err, 2.87x faster than IEEE sin/cos)."

@@ -1,0 +1,55 @@
+# Declarative SSoT for Intel Xe profiler sysfs mappings, trace warning thresholds,
+# and unitrace/VTune hotspot diagnosis rules (`xe_profiler.py`).
+
+schema_version = 1
+
+[sysfs]
+oneapi_lib_dir = "/opt/intel/oneapi/compiler/latest/lib"
+i915_engines = ["ccs0", "rcs0", "bcs0"]
+xe_engines = ["ccs", "rcs", "bcs"]
+throttle_keys = ["pl1", "pl2", "pl4", "prochot", "thermal", "ratl", "vr_tdc", "vr_thermalert"]
+
+[sysfs.xe_freq_map]
+act = "act_freq"
+cur = "cur_freq"
+min = "min_freq"
+max = "max_freq"
+boost = "max_freq"
+RP0 = "rp0_freq"
+RP1 = "rpe_freq"
+RPn = "rpn_freq"
+
+[trace_thresholds]
+gpu_starved_pct = 50.0
+gpu_idle_autonomy_pct = 2.0
+bcs0_contention_pct = 25.0
+dma_overlap_ms = 2.0
+event_reset_calls = 1000
+event_pool_create_calls = 10
+hot_alloc_calls = 10
+gpu_active_rcs_pct = 15.0
+gpu_active_busy_ms = 1.0
+slpc_stuck_mhz = 650.0
+pl1_freq_drop_ratio = 0.90
+proc_swap_mib = 64.0
+sys_swap_delta_mib = 128.0
+coarse_xpu_max_samples = 3
+
+[hotspot_diagnoses]
+gemm_name_regex = "gemm|matmul|mmq|proj|linear|dp4a|moe_gate|moe_up|moe_down"
+xmx_underutilized_max_pct = 35.0
+send_bound_min_pct = 50.0
+send_bound_max_xmx_pct = 40.0
+eu_stalled_min_pct = 45.0
+eu_idle_min_pct = 35.0
+grf256_mode = 256
+
+[hotspot_diagnoses.fixes]
+LOCAL_MEM_SPILL = "Reduce register pressure or switch GRF mode / tile size to achieve 0 B spill."
+XE_PRIVATE_MEM_HOTSPOT = "Eliminate indexed per-thread private arrays; move to SLM or subgroup registers."
+XE_XMX_ZERO_IN_GEMM = "Route M>=24 GEMMs from XVE dp4a/FMA to XMX dpas/dpasw (OpenCL intel_sub_group_*_split_matrix_mad_k32 or ESIMD dpasw; verify dpas>0 in ocloc disasm)."
+XE_XMX_UNDERUTILIZED = "Use dpasw.8x8 + double-buffered SLM (1 barrier/step) + intel_sub_group_block_read4/8 + uint4 global loads to keep XMX fed."
+XE_XMX_GRF256_OCC_DROP = "Use split_matrix_mad (dpasw) to halve A-matrix GRFs and recover 128-GRF occupancy with 0 B spill."
+XE_SEND_BOUND = "Coalesce global loads to uint4/vload4 and replace scalar SLM reads with intel_sub_group_block_read4/8 (load.slm.d32x32t)."
+XE_EU_STALLED_BOUND = "Hide memory/SLM latency: prefetch, coalesce global loads, or widen SIMD/wavefronts."
+SM_STARVED = "Increase work-group grid parallelism across all 28 Xe-cores."
